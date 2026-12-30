@@ -23,6 +23,7 @@ from .native_ppl_parity import (
     CONSTRAINED_ABS_TOL,
     CONSTRAINED_PARITY_POINTS,
     CONSTRAINED_REL_TOL,
+    ConstrainedLpGrad,
     ConstrainedParamSpec,
     ConstrainedParityReceipt,
     constrained_parity_points,
@@ -240,6 +241,45 @@ def _run_num_bench_probes(
         return json.loads(proc.stdout)
 
 
+def make_num_constrained_lp_grad(
+    case_id: str,
+    num_file: Path,
+    param_specs: tuple[ConstrainedParamSpec, ...],
+    data: dict[str, Any],
+    *,
+    num_bench: Path | None = None,
+) -> ConstrainedLpGrad:
+    """Return a single-point constrained-space `(logp, grad)` evaluator backed by `num_bench`."""
+    bench = find_num_bench() if num_bench is None else Path(num_bench)
+    if bench is None or not bench.is_file():
+        raise FileNotFoundError("num_bench binary not found; build numenomics-engine or set APIN_NUM_BENCH")
+    if any(s.domain == "simplex" for s in param_specs):
+        raise ValueError(
+            f"{case_id}: simplex-manifold `.num` models use stick-breaking tangent pullback; "
+            "use `verify_num_constrained_parity` / `verify_v09_constrained_parity` for 32-point parity."
+        )
+    data_json = num_data_for_case(case_id, data)
+
+    def _eval(theta: np.ndarray) -> tuple[float, np.ndarray]:
+        th = np.asarray(theta, dtype=np.float64).reshape(-1)
+        q = _unconstrain_point_for_num(th, param_specs, case_id=case_id)
+        report = _run_num_bench_probes(bench, num_file, data_json, q[None, :])
+        pr = report["probes"][0]
+        if pr.get("status") != "finite":
+            raise RuntimeError(f"{case_id}: .num probe returned {pr.get('status')}: {pr.get('message')}")
+        lp_c = float(pr["logp"]) - float(pr["log_jac"])
+        g_c = _pullback_num_grad_to_constrained(
+            q,
+            th,
+            np.asarray(pr["grad"], dtype=np.float64),
+            param_specs,
+            case_id=case_id,
+        )
+        return lp_c, g_c
+
+    return _eval
+
+
 def verify_num_constrained_parity(
     case_id: str,
     num_file: Path,
@@ -247,6 +287,7 @@ def verify_num_constrained_parity(
     data: dict[str, Any],
     reference_fn: Any,
     *,
+    reference_ppl: str = "scipy_ref",
     param_names: Sequence[str] = (),
     n_points: int = CONSTRAINED_PARITY_POINTS,
     seed: int = 0,
@@ -304,7 +345,7 @@ def verify_num_constrained_parity(
             reference_fn,
             _cand_fn,
             pts,
-            reference_ppl="scipy_ref",
+            reference_ppl=reference_ppl,
             candidate_ppl="num",
             param_names=param_names,
             rel_tol=rel_tol,
@@ -369,7 +410,7 @@ def verify_num_constrained_parity(
         _ref_pullback,
         _cand_pullback,
         q_pts,
-        reference_ppl="scipy_ref",
+        reference_ppl=reference_ppl,
         candidate_ppl="num",
         rel_tol=rel_tol,
         abs_tol=abs_tol,

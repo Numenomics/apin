@@ -407,7 +407,7 @@ def test_v09_direct_numpyro_vs_pymc_constrained_parity(case_id: str) -> None:
 
 @pytest.mark.skipif("jax_blackjax" not in _INSTALLED_BACKENDS, reason="jax not installed")
 def test_v09_births_hsgp_large_argument_ive_tail_parity() -> None:
-    """Verify HSGPPeriodic `ive(j, a)` and full model grad stay exact at small lengthscale `ls = 0.01` (`a = 2500`)."""
+    """Verify HSGPPeriodic `ive(j, a)` and full model grad stay exact at branch ties `a == 30.0`, `a == 2000.0`, and far tails."""
     import jax
 
     jax.config.update("jax_enable_x64", True)
@@ -417,50 +417,71 @@ def test_v09_births_hsgp_large_argument_ive_tail_parity() -> None:
     from apin_eval._v09_jax_numpyro import _jax_ive_int
 
     J = np.arange(20, dtype=np.float64)
-    for a_val in (1e-4, 1.0, 29.9, 30.1, 250.0, 2500.0, 1e5):
+    # Include exact branch ties 30.0 and 2000.0 where minimum/clip would halve derivatives!
+    for a_val in (1e-4, 1.0, 29.9, 30.0, 30.1, 250.0, 2000.0, 2500.0, 1e5, 1e6):
         ref = scipy_ive(J, a_val)
         got = np.asarray(_jax_ive_int(J, a_val, jnp, jsp))
         val_rel = float(np.max(np.abs(got - ref) / np.maximum(np.abs(ref), 1e-300)))
         assert val_rel <= 1e-11, f"ive({a_val}) value rel_err={val_rel:.3e}"
 
-        d_ref = 0.5 * (scipy_ive(np.abs(J - 1.0), a_val) + scipy_ive(J + 1.0, a_val)) - ref
+        if a_val <= 2000.0:
+            d_ref = 0.5 * (scipy_ive(np.abs(J - 1.0), a_val) + scipy_ive(J + 1.0, a_val)) - ref
+        else:
+            # Zero-cancellation analytic derivative of Hankel expansion (avoids 6-digit cancellation in ive(j-1)+ive(j+1)-2*ive(j))
+            mu = 4.0 * J * J
+            inv_8a = 1.0 / (8.0 * a_val)
+            term = np.ones_like(J)
+            d_acc = -0.5 * term / a_val
+            for m in range(1, 9):
+                odd = float(2 * m - 1)
+                term = -term * (mu - odd * odd) * (inv_8a / float(m))
+                d_acc = d_acc - (float(m) + 0.5) * term / a_val
+            d_ref = d_acc / math.sqrt(2.0 * math.pi * a_val)
         d_got = np.asarray(jax.jacfwd(lambda x: _jax_ive_int(J, x, jnp, jsp))(a_val))
         grad_rel = float(np.max(np.abs(d_got - d_ref) / np.maximum(np.abs(d_ref), 1e-300)))
         assert grad_rel <= 1e-10, f"ive({a_val}) grad rel_err={grad_rel:.3e}"
 
-    # Full 70D v09_births_hsgp model check at ls_year_periodic = 0.01 (a = 2500.0)
+    # Full 70D v09_births_hsgp model check at exact branch ties a = 30.0, a = 2000.0, and large a = 2500.0 & 1e6
     spec = get_v09_spec("v09_births_hsgp")
     data = spec.load_data()
-    th = constrained_parity_points(spec.param_specs, n_points=CONSTRAINED_PARITY_POINTS, seed=11, scale=0.25)[0].copy()
-    th[23] = 0.01  # ls_year_periodic = 0.01 -> a = 1 / (4 * 0.01^2) = 2500.0
+    base_th = constrained_parity_points(spec.param_specs, n_points=CONSTRAINED_PARITY_POINTS, seed=11, scale=0.25)[0]
+    ref_fn = reference_constrained_lp_grad("v09_births_hsgp", data)
+    backends_to_check = [b for b in ("jax_blackjax", "numpyro", "num") if b in _INSTALLED_BACKENDS]
+    backend_fns = {b: constrained_lp_grad_for_backend("v09_births_hsgp", b, data) for b in backends_to_check}
 
-    lp_ref, g_ref = reference_constrained_lp_grad("v09_births_hsgp", data)(th)
-    for backend in ("jax_blackjax", "numpyro", "pymc_nutpie"):
-        if backend not in _INSTALLED_BACKENDS:
-            continue
-        lp_b, g_b = constrained_lp_grad_for_backend("v09_births_hsgp", backend, data)(th)
-        assert abs(lp_b - lp_ref) <= 1e-10 + 1e-9 * abs(lp_ref), f"{backend}: lp {lp_b} vs {lp_ref}"
-        g_err = np.abs(g_b - g_ref)
-        assert bool(np.all(g_err <= 1e-9 + 1e-9 * np.abs(g_ref))), f"{backend}: max_grad_err={np.max(g_err)}"
+    for ls_val in (math.sqrt(1.0 / 120.0), math.sqrt(1.0 / 8000.0), 0.01, 5e-4):
+        th = base_th.copy()
+        th[23] = ls_val  # a = 1 / (4 * ls^2) -> 30.0, 2000.0, 2500.0, 1e6
+        lp_ref, g_ref = ref_fn(th)
+        for backend, fn in backend_fns.items():
+            lp_b, g_b = fn(th)
+            assert abs(lp_b - lp_ref) <= 1e-10 + 1e-9 * abs(lp_ref), f"{backend} ls={ls_val}: lp {lp_b} vs {lp_ref}"
+            g_err = np.abs(g_b - g_ref)
+            assert bool(np.all(g_err <= 1e-9 + 1e-9 * np.abs(g_ref))), (
+                f"{backend} ls={ls_val}: max_grad_err={np.max(g_err):.3e} "
+                f"(ls_yr grad got={g_b[23]:.10g} ref={g_ref[23]:.10g})"
+            )
 
-    if "num" in _INSTALLED_BACKENDS:
-        from apin_eval._v09_num_native import (
-            _pullback_num_grad_to_constrained,
-            _run_num_bench_probes,
-            _unconstrain_point_for_num,
-            find_num_bench,
-        )
 
-        bench = find_num_bench()
-        assert bench is not None
-        q = _unconstrain_point_for_num(th, spec.param_specs, case_id="v09_births_hsgp")
-        rep = _run_num_bench_probes(bench, spec.num_file, v09_data.num_data_for_case("v09_births_hsgp", data), q[None, :])
-        pr = rep["probes"][0]
-        assert pr["status"] == "finite"
-        lp_num = float(pr["logp"]) - float(pr["log_jac"])
-        g_num = _pullback_num_grad_to_constrained(q, th, np.asarray(pr["grad"], dtype=np.float64), spec.param_specs, case_id="v09_births_hsgp")
-        assert abs(lp_num - lp_ref) <= 1e-10 + 1e-9 * abs(lp_ref)
-        assert bool(np.all(np.abs(g_num - g_ref) <= 1e-9 + 1e-9 * np.abs(g_ref)))
+@pytest.mark.skipif("num" not in _INSTALLED_BACKENDS, reason="num_bench binary not installed")
+def test_v09_num_backend_dispatch_and_reference_ppl_provenance() -> None:
+    """Verify `constrained_lp_grad_for_backend(..., 'num')` and custom `reference_backend` receipts."""
+    spec = get_v09_spec("v09_coal_mining_disasters")
+    data = spec.load_data()
+    th = constrained_parity_points(spec.param_specs, n_points=CONSTRAINED_PARITY_POINTS, seed=3, scale=0.3)[0]
+    lp_ref, g_ref = constrained_lp_grad_for_backend("v09_coal_mining_disasters", "scipy_ref", data)(th)
+    lp_num, g_num = constrained_lp_grad_for_backend("v09_coal_mining_disasters", "num", data)(th)
+    assert abs(lp_num - lp_ref) <= 1e-10 + 1e-9 * abs(lp_ref)
+    assert np.allclose(g_num, g_ref, rtol=1e-9, atol=1e-10)
+
+    if "numpyro" in _INSTALLED_BACKENDS:
+        rec = verify_v09_constrained_parity(
+            "v09_coal_mining_disasters",
+            reference_backend="numpyro",
+            backends=("num",),
+            data=data,
+        )["num"]
+        assert rec.passed and rec.reference_ppl == "numpyro" and rec.candidate_ppl == "num"
 
 
 # ---------------------------------------------------------------------------

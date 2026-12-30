@@ -132,15 +132,19 @@ def _sample_log_half_normal(key: Any, sigma: Any, shape: tuple[int, ...], jax: A
 def _jax_ive_int(J: Any, a: Any, jnp: Any, jsp: Any) -> Any:
     """Exact exponentially scaled modified Bessel I_j(a) = exp(-a) I_j(a) for integer j >= 0, all a > 0.
 
-    Three smooth regions with masked branch inputs so reverse-mode AD never sees NaN:
-    - a <= 30.0  : 70-term exact positive power series (< 1e-14 rel err)
+    Three smooth regions with branch-consistent `jnp.where` guards so reverse-mode AD preserves
+    exact derivative `1.0` on the active branch even at exact ties `a == 30.0` and `a == 2000.0`:
+    - a <= 30.0      : 70-term exact positive power series (< 1e-14 rel err)
     - 30 < a <= 2000 : 64-point localized midpoint quadrature on u = sqrt(a)*theta in [0, min(pi*sqrt(a), 9.5)]
-    - a > 2000.0 : 8-term Hankel large-argument asymptotic expansion (< 1e-15 rel err for all a > 2000)
+    - a > 2000.0     : 8-term Hankel large-argument asymptotic expansion (< 1e-15 rel err for all a > 2000)
     """
     J_arr = jnp.asarray(J, dtype=jnp.float64)
+    is_lo = a <= 30.0
+    is_mid = (a > 30.0) & (a <= 2000.0)
+    is_hi = a > 2000.0
 
     # Branch 1: a <= 30.0 (exact positive power series)
-    a_lo = jnp.minimum(a, 30.0)
+    a_lo = jnp.where(is_lo, a, 1.0)
     k = jnp.arange(70, dtype=jnp.float64)[None, :]
     log_half_a = jnp.log(0.5 * a_lo)
     log_terms = (
@@ -152,9 +156,9 @@ def _jax_ive_int(J: Any, a: Any, jnp: Any, jsp: Any) -> Any:
     val_lo = jnp.sum(jnp.exp(log_terms), axis=1)
 
     # Branch 2: 30.0 < a <= 2000.0 (localized midpoint quadrature; zero cancellation)
-    a_mid = jnp.clip(a, 30.0, 2000.0)
+    a_mid = jnp.where(is_mid, a, 100.0)
     sqrt_a_mid = jnp.sqrt(a_mid)
-    u_max = jnp.minimum(jnp.pi * sqrt_a_mid, 9.5)
+    u_max = jnp.where(jnp.pi * sqrt_a_mid < 9.5, jnp.pi * sqrt_a_mid, 9.5)
     n_q = 64
     du = u_max / float(n_q)
     u = (jnp.arange(n_q, dtype=jnp.float64) + 0.5) * du
@@ -164,7 +168,7 @@ def _jax_ive_int(J: Any, a: Any, jnp: Any, jsp: Any) -> Any:
     val_mid = jnp.cos(J_arr[:, None] * theta[None, :]) @ w
 
     # Branch 3: a > 2000.0 (Hankel asymptotic expansion, m = 0..8)
-    a_hi = jnp.maximum(a, 2000.0)
+    a_hi = jnp.where(is_hi, a, 2500.0)
     mu = 4.0 * J_arr * J_arr
     inv_8a = 1.0 / (8.0 * a_hi)
     term = jnp.ones_like(J_arr)
@@ -175,7 +179,7 @@ def _jax_ive_int(J: Any, a: Any, jnp: Any, jsp: Any) -> Any:
         acc = acc + term
     val_hi = acc / jnp.sqrt(2.0 * jnp.pi * a_hi)
 
-    return jnp.where(a <= 30.0, val_lo, jnp.where(a <= 2000.0, val_mid, val_hi))
+    return jnp.where(is_lo, val_lo, jnp.where(is_mid, val_mid, val_hi))
 
 
 def _lp_normal(x: Any, mu: Any, sigma: Any, jnp: Any) -> Any:

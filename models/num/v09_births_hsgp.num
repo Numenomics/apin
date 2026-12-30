@@ -40,45 +40,60 @@ model v09_births_hsgp[
     f_trend = phi_trend @ (s_trend * beta_trend)
 
     // Periodic HSGP (matching PyMC >= 6.5.0 HSGPPeriodic: a = 1 / (4 * ls^2), q2_j = c_j * ive(j, a))
-    // Two-branch exact ive(j, a):
-    //   a <= 30: 70-term exact positive power series
-    //   a >  30: 64-point localized midpoint quadrature on u = sqrt(a)*theta in [0, min(pi*sqrt(a), 9.5)]
+    // Three-region branch-consistent exact ive(j, a) with exact AD even at ties a == 30 and a == 2000:
+    //   a <= 30        : 70-term exact positive power series
+    //   30 < a <= 2000 : 64-point localized midpoint quadrature on u = sqrt(a)*theta in [0, min(pi*sqrt(a), 9.5)]
+    //   a > 2000       : 8-term Hankel large-argument asymptotic expansion (Horner form)
     a_per = 1.0 / (4.0 * ls_year_periodic * ls_year_periodic)
-    a_lo = select(a_per <= 30.0, a_per, 30.0)
+    a_lo = select(a_per <= 30.0, a_per, 1.0)
     log_half_a = log(0.5 * a_lo)
-    a_hi = select(a_per > 30.0, a_per, 30.0)
-    sqrt_a_hi = sqrt(a_hi)
-    pi_sqrt_a = 3.141592653589793 * sqrt_a_hi
-    u_max = select(pi_sqrt_a < 9.5, pi_sqrt_a, 9.5)
-    du_scale = u_max / (64.0 * 3.141592653589793 * sqrt_a_hi)
 
+    a_mid = select(a_per <= 30.0, 100.0, select(a_per <= 2000.0, a_per, 100.0))
+    sqrt_a_mid = sqrt(a_mid)
+    pi_sqrt_a = 3.141592653589793 * sqrt_a_mid
+    u_max = select(pi_sqrt_a < 9.5, pi_sqrt_a, 9.5)
+    du_scale = u_max / (64.0 * 3.141592653589793 * sqrt_a_mid)
+
+    a_hi = select(a_per > 2000.0, a_per, 2500.0)
+    inv_8a = 1.0 / (8.0 * a_hi)
+    inv_sqrt_2pi_a = 1.0 / sqrt(6.283185307179586 * a_hi)
+
+    q2_raw = scan_all j in M_per init 0.0 with |_| {
+        c_per[j] * select(
+            a_per <= 30.0,
+            sum(scan_all k in K_ser init 0.0 with |_| {
+                exp(-a_lo + ive_exp_jk[j, k] * log_half_a - ive_lgamma_jk[j, k])
+            }),
+            select(
+                a_per <= 2000.0,
+                sum(scan_all q in Q_pts init 0.0 with |_| {
+                    cos(j_per[j] * q_mid[q] * u_max / sqrt_a_mid)
+                        * exp(-2.0 * a_mid * square(sin(0.5 * q_mid[q] * u_max / sqrt_a_mid)))
+                        * du_scale
+                }),
+                inv_sqrt_2pi_a * (
+                    1.0 - (4.0 * square(j_per[j]) - 1.0) * inv_8a * (
+                        1.0 - (4.0 * square(j_per[j]) - 9.0) * (inv_8a / 2.0) * (
+                            1.0 - (4.0 * square(j_per[j]) - 25.0) * (inv_8a / 3.0) * (
+                                1.0 - (4.0 * square(j_per[j]) - 49.0) * (inv_8a / 4.0) * (
+                                    1.0 - (4.0 * square(j_per[j]) - 81.0) * (inv_8a / 5.0) * (
+                                        1.0 - (4.0 * square(j_per[j]) - 121.0) * (inv_8a / 6.0) * (
+                                            1.0 - (4.0 * square(j_per[j]) - 169.0) * (inv_8a / 7.0) * (
+                                                1.0 - (4.0 * square(j_per[j]) - 225.0) * (inv_8a / 8.0)
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    }
     s_year = scan_all j in M_per init 0.0 with |_| {
         amplitude_year_periodic * sqrt(
-            select(
-                c_per[j] * select(
-                    a_per <= 30.0,
-                    sum(scan_all k in K_ser init 0.0 with |_| {
-                        exp(-a_lo + ive_exp_jk[j, k] * log_half_a - ive_lgamma_jk[j, k])
-                    }),
-                    sum(scan_all q in Q_pts init 0.0 with |_| {
-                        cos(j_per[j] * q_mid[q] * u_max / sqrt_a_hi)
-                            * exp(-2.0 * a_hi * square(sin(0.5 * q_mid[q] * u_max / sqrt_a_hi)))
-                            * du_scale
-                    })
-                ) > 2.2250738585072014e-308,
-                c_per[j] * select(
-                    a_per <= 30.0,
-                    sum(scan_all k in K_ser init 0.0 with |_| {
-                        exp(-a_lo + ive_exp_jk[j, k] * log_half_a - ive_lgamma_jk[j, k])
-                    }),
-                    sum(scan_all q in Q_pts init 0.0 with |_| {
-                        cos(j_per[j] * q_mid[q] * u_max / sqrt_a_hi)
-                            * exp(-2.0 * a_hi * square(sin(0.5 * q_mid[q] * u_max / sqrt_a_hi)))
-                            * du_scale
-                    })
-                ),
-                2.2250738585072014e-308
-            )
+            select(q2_raw[j] > 2.2250738585072014e-308, q2_raw[j], 2.2250738585072014e-308)
         )
     }
     s_year_sin = scan_all j in M_sin init 0.0 with |_| { s_year[j + 1] }

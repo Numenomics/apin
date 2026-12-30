@@ -24,7 +24,7 @@ from ._v09_jax_numpyro import (
     build_numpyro_model_and_unpacker,
     make_numpyro_constrained_lp_grad,
 )
-from ._v09_num_native import find_num_bench, verify_num_constrained_parity
+from ._v09_num_native import find_num_bench, make_num_constrained_lp_grad, verify_num_constrained_parity
 from ._v09_pymc import build_pymc_model as _build_pymc_model_impl
 from ._v09_pymc import make_pymc_constrained_lp_grad
 from ._v09_scipy_ref import SCIPY_REF_BUILDERS
@@ -479,6 +479,12 @@ def pymc_constrained_lp_grad(case_id: str, data: dict[str, Any] | None = None) -
     return make_pymc_constrained_lp_grad(case_id, d)
 
 
+def num_constrained_lp_grad(case_id: str, data: dict[str, Any] | None = None) -> ConstrainedLpGrad:
+    spec = get_v09_spec(case_id)
+    d = spec.load_data() if data is None else data
+    return make_num_constrained_lp_grad(case_id, spec.num_file, spec.param_specs, d)
+
+
 def constrained_lp_grad_for_backend(
     case_id: str,
     backend: V09Backend,
@@ -486,6 +492,8 @@ def constrained_lp_grad_for_backend(
 ) -> ConstrainedLpGrad:
     if backend == "scipy_ref":
         return reference_constrained_lp_grad(case_id, data)
+    if backend == "num":
+        return num_constrained_lp_grad(case_id, data)
     if backend == "jax_blackjax":
         return jax_constrained_lp_grad(case_id, data)
     if backend == "numpyro":
@@ -524,6 +532,7 @@ def verify_v09_constrained_parity(
                 spec.param_specs,
                 d,
                 ref_fn,
+                reference_ppl=reference_backend,
                 param_names=spec.param_names,
                 n_points=n_points,
                 seed=seed,
@@ -566,6 +575,7 @@ __all__ = [
     "find_num_bench",
     "get_v09_spec",
     "jax_constrained_lp_grad",
+    "num_constrained_lp_grad",
     "numpyro_constrained_lp_grad",
     "pymc_constrained_lp_grad",
     "reference_constrained_lp_grad",

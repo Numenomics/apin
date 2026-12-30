@@ -319,8 +319,19 @@ def make_births_hsgp_ref(data: dict[str, Any]) -> ConstrainedLpGrad:
         d_s_yr[1:] += p_sin * b_sin
         g[22] += float(np.dot(d_s_yr, sqrt_q2))
 
-        # d(ive(j, a))/da = 0.5 * (ive(|j-1|, a) + ive(j+1, a)) - ive(j, a)
-        dive_da = 0.5 * (ive(np.abs(J - 1.0), a) + ive(J + 1.0, a)) - iv_j
+        # d(ive(j, a))/da: exact recurrence for moderate a; exact zero-cancellation Hankel derivative for a > 2000
+        if a <= 2000.0:
+            dive_da = 0.5 * (ive(np.abs(J - 1.0), a) + ive(J + 1.0, a)) - iv_j
+        else:
+            mu = 4.0 * J * J
+            inv_8a = 1.0 / (8.0 * a)
+            term = np.ones_like(J)
+            d_acc = -0.5 * term / a
+            for m in range(1, 9):
+                odd = float(2 * m - 1)
+                term = -term * (mu - odd * odd) * (inv_8a / float(m))
+                d_acc = d_acc - (float(m) + 0.5) * term / a
+            dive_da = d_acc / math.sqrt(2.0 * math.pi * a)
         dq2_da = np.where(active, c_per * dive_da, 0.0)
         da_dls = -0.5 / (ls_yr * ls_yr * ls_yr)
         ds_yr_dls = amp_yr * (0.5 / sqrt_q2) * dq2_da * da_dls
