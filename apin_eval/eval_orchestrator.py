@@ -1575,6 +1575,8 @@ def _run_isolated_inproc_peer(
     target_accept: float | None = None,
     max_treedepth: int | None = None,
     init_radius: float | None = None,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Run an in-process baseline in a child process group so parent OS timeout kills stalled native code."""
     repo_root = Path(__file__).resolve().parents[1]
@@ -1646,6 +1648,21 @@ def _run_isolated_inproc_peer(
             str(out_dir),
         ]
         t0 = time.perf_counter()
+        eff_timeout_s = timeout_s if use_timeout else None
+        if deadline is not None:
+            rem_launch = deadline - float(clock())
+            if rem_launch <= 0.0:
+                return {
+                    "status": "timeout",
+                    "draws": None,
+                    "wall_seconds": 0.0,
+                    "compile_seconds": compile_s,
+                    "total_seconds": float(compile_s),
+                    "evals": 0,
+                    "divergences": None,
+                    "error": f"peer {m} deadline exhausted before subprocess launch",
+                }
+            eff_timeout_s = min(eff_timeout_s, rem_launch) if eff_timeout_s is not None else rem_launch
         proc = subprocess.Popen(
             cmd,
             cwd=str(repo_root),
@@ -1656,7 +1673,7 @@ def _run_isolated_inproc_peer(
             start_new_session=True,
         )
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_s if use_timeout else None)
+            stdout, stderr = proc.communicate(timeout=eff_timeout_s)
         except subprocess.TimeoutExpired:
             _kill_process_group(proc)
             wall_s = time.perf_counter() - t0
@@ -1665,8 +1682,10 @@ def _run_isolated_inproc_peer(
                 "draws": None,
                 "wall_seconds": wall_s,
                 "compile_seconds": compile_s,
+                "total_seconds": float(compile_s) + wall_s,
                 "evals": 0,
-                "error": f"peer {m} timed out after {timeout_s:.1f}s",
+                "divergences": None,
+                "error": f"peer {m} timed out after {(eff_timeout_s or timeout_s):.1f}s",
             }
         elapsed_s = time.perf_counter() - t0
         res_file = out_dir / "result.json"
@@ -1678,6 +1697,7 @@ def _run_isolated_inproc_peer(
                 "wall_seconds": elapsed_s,
                 "compile_seconds": compile_s,
                 "evals": 0,
+                "divergences": None,
                 "error": f"peer subprocess exited with code {proc.returncode}: {tail}",
             }
         out: dict[str, Any] = json.loads(res_file.read_text(encoding="utf-8"))
@@ -1691,10 +1711,13 @@ def _run_isolated_inproc_peer(
         if out.get("total_seconds") is None and out.get("status") not in _NON_APPLICABLE_STATUSES:
             # `wall_s` is strictly non-overlapping sampling wall time; `total = compile + wall`.
             out["total_seconds"] = float(out["compile_seconds"]) + wall_s
-        if use_timeout and wall_s > timeout_s:
+        if (eff_timeout_s is not None and max(elapsed_s, wall_s) > eff_timeout_s) or (
+            deadline is not None and float(clock()) > deadline
+        ):
             out["status"] = "timeout"
             out["draws"] = None
-            out["error"] = f"wall_seconds {wall_s:.1f}s exceeded peer_timeout_seconds {timeout_s:.1f}s"
+            out["divergences"] = None
+            out["error"] = f"elapsed {max(elapsed_s, wall_s):.1f}s exceeded timeout {(eff_timeout_s or timeout_s):.1f}s"
         return out
 
 
@@ -1939,7 +1962,7 @@ def _run_reactive_retry_peer(
         mono_remaining_s = deadline - float(clock())
         reported_remaining_s = total_budget_s - cumulative_wall_s
         remaining_s = min(mono_remaining_s, reported_remaining_s)
-        if attempt_idx > 0 and remaining_s < RETRY_MIN_REMAINING_SECONDS:
+        if remaining_s <= 0.0 or (attempt_idx > 0 and remaining_s < RETRY_MIN_REMAINING_SECONDS):
             if retry_history:
                 retry_history[-1]["stop_reason"] = "budget_exhausted"
             break
@@ -1954,7 +1977,7 @@ def _run_reactive_retry_peer(
 
         attempt_cb = replace(
             cb,
-            peer_timeout_seconds=max(1.0, remaining_s) if attempt_idx == 0 else remaining_s,
+            peer_timeout_seconds=remaining_s,
             peer_max_evals=remaining_peer_evals if total_eval_budget > 0 else cb.peer_max_evals,
         )
         run_kw: dict[str, Any] = {
@@ -1965,6 +1988,8 @@ def _run_reactive_retry_peer(
         }
         if using_default_runner:
             run_kw["charge_cached_compile"] = (attempt_idx == 0)
+            run_kw["deadline"] = deadline
+            run_kw["clock"] = clock
         raw = runner(
             base_method,
             cell,
@@ -2013,6 +2038,27 @@ def _run_reactive_retry_peer(
             "max_rhat": None if rhat is None else (round(rhat, 4) if math.isfinite(rhat) else "inf"),
         }
         retry_history.append(hist_entry)
+
+        now_mono = float(clock())
+        over_wall_budget = (
+            (now_mono > deadline)
+            or ((now_mono - start_mono) > total_budget_s)
+            or (cumulative_wall_s > total_budget_s)
+        )
+        if over_wall_budget and status not in _NON_APPLICABLE_STATUSES:
+            hist_entry["trigger"] = "budget_exhausted"
+            hist_entry["stop_reason"] = "budget_exhausted"
+            last_raw = {
+                **raw,
+                "status": "timeout",
+                "draws": None,
+                "divergences": None,
+                "error": raw.get("error") or f"retry monotonic budget exceeded ({total_budget_s:.1f}s)",
+            }
+            last_total_wall_s = total_wall_s
+            last_sample_wall_s = wall_s
+            break
+
         last_raw = raw
         last_total_wall_s = total_wall_s
         last_sample_wall_s = wall_s
@@ -2089,9 +2135,9 @@ def _run_reactive_retry_peer(
     single_final_sample_wall_s = accepted_sample_wall_s if accepted is not None else last_sample_wall_s
     if final.get("status") not in _NON_APPLICABLE_STATUSES:
         final["compile_seconds"] = float(cumulative_setup_s)
+        final["wall_seconds"] = float(cumulative_sample_wall_s)
         final["sample_seconds"] = float(cumulative_sample_wall_s)
-        final["wall_seconds"] = float(cumulative_wall_s)
-        final["total_seconds"] = float(cumulative_wall_s)
+        final["total_seconds"] = float(cumulative_setup_s + cumulative_sample_wall_s)
         final["evals"] = int(cumulative_evals) if all_evals_present else None
         diag = dict(final.get("diagnostics") or {}) if isinstance(final.get("diagnostics"), Mapping) else {}
         diag.update(
@@ -2118,6 +2164,8 @@ def _run_peer(
     max_treedepth: int | None = None,
     init_radius: float | None = None,
     charge_cached_compile: bool = True,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     retry_base = _retry_base_method(m)
     if retry_base is not None:
@@ -2181,6 +2229,8 @@ def _run_peer(
                 target_accept=target_accept,
                 max_treedepth=max_treedepth,
                 init_radius=init_radius,
+                deadline=deadline,
+                clock=clock,
             )
         return {
             "status": "unavailable",
@@ -2244,12 +2294,30 @@ def _run_peer(
     if m in ("nutpie", "nutpie_low_rank", "walnutpie", "numpyro", "blackjax_smc", "blackjax_nuts"):
         real_so, compile_s = _precompiled_real_so(stan_file)
         eff_compile_s = compile_s if charge_cached_compile else 0.0
+        eff_cb = cb
+        if deadline is not None:
+            rem_after_compile = deadline - float(clock())
+            if rem_after_compile <= 0.0:
+                return {
+                    "status": "timeout",
+                    "draws": None,
+                    "wall_seconds": 0.0,
+                    "compile_seconds": float(eff_compile_s),
+                    "total_seconds": float(eff_compile_s),
+                    "evals": 0,
+                    "divergences": None,
+                    "error": f"peer {m} deadline exhausted during compile",
+                }
+            bound_to = min(cb.peer_timeout_seconds, rem_after_compile) if cb.peer_timeout_seconds > 0 else rem_after_compile
+            eff_cb = replace(cb, peer_timeout_seconds=bound_to)
         return _run_isolated_inproc_peer(
-            m, cell, cb, stan_file, data_file, real_so, eff_compile_s,
+            m, cell, eff_cb, stan_file, data_file, real_so, eff_compile_s,
             stan_target=pdb, plan_private_pack=plan_private_pack,
             target_accept=target_accept,
             max_treedepth=max_treedepth,
             init_radius=init_radius,
+            deadline=deadline,
+            clock=clock,
         )
     if m in ("pathfinder", "cmdstan_pathfinder"):
         from .baselines.cmdstan_pathfinder_adapter import run_cmdstan_pathfinder
@@ -2287,6 +2355,21 @@ def _run_peer(
         exe, compile_s = _precompiled_cmdstan(stan_file, stan_threads=cb.threads > 1)
         if not charge_cached_compile:
             compile_s = 0.0
+        eff_timeout = cb.peer_timeout_seconds
+        if deadline is not None:
+            rem_after_compile = deadline - float(clock())
+            if rem_after_compile <= 0.0:
+                return {
+                    "status": "timeout",
+                    "draws": None,
+                    "wall_seconds": 0.0,
+                    "compile_seconds": float(compile_s),
+                    "total_seconds": float(compile_s),
+                    "evals": None,
+                    "divergences": None,
+                    "error": f"peer {m} deadline exhausted during compile",
+                }
+            eff_timeout = min(eff_timeout, rem_after_compile) if eff_timeout > 0 else rem_after_compile
         eff_chains = 4 if cb.package_defaults else cb.n_chains
         sub, _metrics = run_cmdstan_baseline(
             case_id=cell.case_id,
@@ -2306,7 +2389,7 @@ def _run_peer(
             cpu_cores_pinned=cb.threads,  # num_threads = total TBB pool shared by all chains, never * chains
             prebuilt_binary=exe,
             timing_policy="warm",  # wall = sampling only; the one-off build is compile_seconds
-            timeout_seconds=cb.peer_timeout_seconds,
+            timeout_seconds=eff_timeout,
         )
         draws = None
         if sub.draws is not None:

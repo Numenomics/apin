@@ -1782,11 +1782,13 @@ def test_part_b_7_reactive_practitioner_retry_all_branches_and_wall_accounting()
 
     out1 = co._run_reactive_retry_peer("cmdstan_diag_e", cell, cb_default, Path("m.stan"), Path("d.json"), attempt_runner=runner_clean)
     assert calls_1 == [(None, None, None)]
-    # Exact identity: attempt.total_wall_s == setup_s (1.2) + wall_s (3.5) == 4.7
-    assert out1["wall_seconds"] == pytest.approx(4.7)
+    # Exact identity: compile_seconds == sum(setup_s), wall_seconds == sum(sample wall_s),
+    # total_seconds == compile_seconds + wall_seconds == cumulative_wall_s == 4.7
     assert out1["compile_seconds"] == pytest.approx(1.2)
+    assert out1["wall_seconds"] == pytest.approx(3.5)
     assert out1["sample_seconds"] == pytest.approx(3.5)
     assert out1["total_seconds"] == pytest.approx(4.7)
+    assert out1["total_seconds"] == pytest.approx(out1["compile_seconds"] + out1["wall_seconds"])
     assert out1["diagnostics"]["single_final_wall_s"] == pytest.approx(4.7)
     assert out1["diagnostics"]["single_final_sample_wall_s"] == pytest.approx(3.5)
     assert out1["diagnostics"]["cumulative_wall_s"] == pytest.approx(4.7)
@@ -1805,9 +1807,11 @@ def test_part_b_7_reactive_practitioner_retry_all_branches_and_wall_accounting()
     out2 = co._run_reactive_retry_peer("cmdstan_diag_e", cell, cb_default, Path("m.stan"), Path("d.json"), attempt_runner=runner_fast_crash)
     assert calls_2 == [(None, None, None), (None, None, 0.5)]
     assert out2["status"] == "ok"
-    assert out2["wall_seconds"] == pytest.approx(6.0)  # (1.0 + 0.8) + (0.0 + 4.2)
     assert out2["compile_seconds"] == pytest.approx(1.0)
+    assert out2["wall_seconds"] == pytest.approx(5.0)  # 0.8 + 4.2 sampling
     assert out2["sample_seconds"] == pytest.approx(5.0)
+    assert out2["total_seconds"] == pytest.approx(6.0)  # 1.0 + 5.0
+    assert out2["total_seconds"] == pytest.approx(out2["compile_seconds"] + out2["wall_seconds"])
     assert out2["diagnostics"]["single_final_wall_s"] == pytest.approx(4.2)
     assert out2["diagnostics"]["cumulative_wall_s"] == pytest.approx(6.0)
     assert out2["diagnostics"]["n_attempts"] == 2
@@ -2002,6 +2006,63 @@ def test_r2_p1_2_retry_enforces_monotonic_deadline_and_eval_budget() -> None:
     assert out_eval["diagnostics"]["n_attempts"] == 2
     assert out_eval["diagnostics"]["retry_history"][-1]["stop_reason"] == "eval_budget_exhausted"
 
+    # 3. Compile + sampling pushing past monotonic deadline marks budget_exhausted (NOT a clean pass!).
+    now_over = {"t": 500.0}
+
+    def runner_over_deadline(base, c, budget, sf, df, *, plan=None, target_accept=None, max_treedepth=None, init_radius=None):
+        # Compile (20s) + sampling (15s) = 35s > 30s deadline even though draws look clean!
+        now_over["t"] += 35.0
+        return {
+            "status": "ok",
+            "draws": good_draws,
+            "compile_seconds": 20.0,
+            "wall_seconds": 15.0,
+            "evals": 1000,
+            "divergences": 0,
+            "max_treedepth_pct": 0.0,
+        }
+
+    out_over = co._run_reactive_retry_peer(
+        "cmdstan_diag_e", cell, cb_wall, Path("m.stan"), Path("d.json"),
+        attempt_runner=runner_over_deadline, clock=lambda: now_over["t"],
+    )
+    assert out_over["status"] == "timeout"
+    assert out_over["draws"] is None
+    assert out_over["diagnostics"]["retry_history"][0]["stop_reason"] == "budget_exhausted"
+    assert out_over["diagnostics"]["retry_history"][0]["trigger"] == "budget_exhausted"
+
+    # 4. _run_peer recomputes remaining deadline AFTER compile and strictly bounds subprocess timeout (or aborts if <= 0)!
+    compile_clock = {"t": 100.0}
+    seen_isolated_timeouts: list[float] = []
+
+    def fake_precompile(stan_f: Path) -> tuple[Path, float]:
+        compile_clock["t"] += 12.0  # compile took 12s
+        return stan_f.with_suffix(".so"), 12.0
+
+    def fake_iso(m, c, budget, sf, df, rso, cs, **kw):
+        seen_isolated_timeouts.append(budget.peer_timeout_seconds)
+        return {"status": "ok", "draws": good_draws, "wall_seconds": 1.0, "compile_seconds": cs, "evals": 10, "divergences": 0}
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(co, "_precompiled_real_so", fake_precompile)
+        mp.setattr(co, "_run_isolated_inproc_peer", fake_iso)
+        # Budget 30s -> compile consumes 12s -> subprocess receives strictly remaining 18s (not static 30s!).
+        res_bounded = co._run_peer(
+            "nutpie", cell, cb_wall, Path("m.stan"), Path("d.json"),
+            deadline=130.0, clock=lambda: compile_clock["t"],
+        )
+        assert res_bounded["status"] == "ok"
+        assert seen_isolated_timeouts == [pytest.approx(18.0)]
+
+        # If compile alone exhausts deadline (now=112 + 12 = 124 > deadline=120), subprocess is NOT launched!
+        seen_isolated_timeouts.clear()
+        res_expired = co._run_peer(
+            "nutpie", cell, cb_wall, Path("m.stan"), Path("d.json"),
+            deadline=120.0, clock=lambda: compile_clock["t"],
+        )
+        assert res_expired["status"] == "timeout"
+        assert seen_isolated_timeouts == []
+
 
 def test_r2_p1_3_nutpie_and_retry_timing_exact_algebraic_identities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2065,9 +2126,11 @@ def test_r2_p1_3_nutpie_and_retry_timing_exact_algebraic_identities(
     assert out["diagnostics"]["single_final_wall_s"] == pytest.approx(hist[-1]["total_wall_s"])
     assert out["diagnostics"]["single_final_sample_wall_s"] == pytest.approx(hist[-1]["wall_s"])
     assert out["compile_seconds"] == pytest.approx(7.0)
+    assert out["wall_seconds"] == pytest.approx(25.0)
     assert out["sample_seconds"] == pytest.approx(25.0)
-    assert out["wall_seconds"] == pytest.approx(32.0)
-    assert out["total_seconds"] == pytest.approx(out["compile_seconds"] + out["sample_seconds"])
+    assert out["total_seconds"] == pytest.approx(32.0)
+    assert out["total_seconds"] == pytest.approx(out["compile_seconds"] + out["wall_seconds"])
+    assert out["total_seconds"] == pytest.approx(out["diagnostics"]["cumulative_wall_s"])
 
 
 def test_r2_p1_4_rejects_transposed_extra_vars_and_extra_hmm_rows() -> None:
@@ -2124,6 +2187,29 @@ def test_r2_p1_4_rejects_transposed_extra_vars_and_extra_hmm_rows() -> None:
         pack_v09_posterior_draws(
             "v09_semi_supervised_hmm",
             {"transition_prob": np.ones((2, 3, 4, 3)), "emission_prob": np.ones((2, 3, 3, 10))},
+        )
+
+    # 5. Direct pack_v09_posterior_draws rejects flattened Lorenz (C, N, 90), flattened UCB z (C, N, 12), and unknown extra keys!
+    with pytest.raises(ValueError, match="\\(30, 3\\)"):
+        pack_v09_posterior_draws(
+            "v09_lorenz_bridge",
+            {"innovation_scale": np.ones((2, 3)), "observation_scale": np.ones((2, 3)), "latents": np.ones((2, 3, 90))},
+        )
+    with pytest.raises(ValueError, match="\\(6, 2\\)"):
+        pack_v09_posterior_draws(
+            "v09_ucb_admit_glmm",
+            {
+                "v_mu0": np.ones((2, 3)),
+                "v_mu1": np.ones((2, 3)),
+                "sigma": np.ones((2, 3, 2)),
+                "L_Rho": np.broadcast_to(np.eye(2), (2, 3, 2, 2)).copy(),
+                "z": np.ones((2, 3, 12)),
+            },
+        )
+    with pytest.raises(ValueError, match="unexpected posterior parameter key"):
+        pack_v09_posterior_draws(
+            "v09_coal_mining_disasters",
+            {"early_rate": np.ones((2, 3)), "late_rate": np.ones((2, 3)), "rogue_extra": np.ones((2, 3))},
         )
 
 
@@ -2194,6 +2280,9 @@ def test_r2_p2_6_absent_divergences_key_and_missing_diag_clean_never_silent_fail
     # Valid PSIS pareto_k <= 0.5 with diag_clean=True -> silent_fail; pareto_k > 0.5 -> flagged!
     assert judge_run(base_bad, {"diag_clean": True, "pareto_k": 0.25}).reliability == "silent_fail"
     assert judge_run(base_bad, {"diag_clean": True, "pareto_k": 0.85}).reliability == "flagged"
+    # Positive divergences > 0 MUST NEVER be silent_fail even with pareto_k <= 0.5 and diag_clean=True!
+    assert judge_run(base_bad, {"diag_clean": True, "divergences": 3, "pareto_k": 0.2}).reliability == "flagged"
+    assert judge_run(base_bad, {"diag_clean": True, "divergences": float("nan"), "pareto_k": 0.2}).reliability == "flagged"
 
     # Bakeoff aggregate fallback with missing diag_clean (or diag_clean=None/False) -> NOT flagged silent_fail!
     for dc_val in ("OMIT", None, False):
@@ -2216,8 +2305,9 @@ def test_r2_p2_6_absent_divergences_key_and_missing_diag_clean_never_silent_fail
 
 
 def test_r2_p2_7_v09_reference_pool_rejects_flat_and_single_chain(tmp_path: Path) -> None:
-    """R2 P2 #7: Flat (N, D) and single-chain (1, N, D) v09 reference pools raise ValueError."""
-    from apin_eval.v09_pymc_jax import load_v09_reference_pool
+    """R2 P2 #7: Flat (N, D), single-chain (1, N, D), and identical/aliased pool_a/pool_b v09 pools raise ValueError."""
+    from apin_eval.referee_v2 import RefereeSecret
+    from apin_eval.v09_pymc_jax import build_v09_referee_from_pool, load_v09_reference_pool
 
     # Flat (N, D) pool saved under 'draws'
     d_flat = tmp_path / "flat"
@@ -2232,6 +2322,24 @@ def test_r2_p2_7_v09_reference_pool_rejects_flat_and_single_chain(tmp_path: Path
     np.savez(d_single / "v09_coal_mining_disasters.npz", chains=np.ones((1, 200, 2)))
     with pytest.raises(ValueError, match="C>=2"):
         load_v09_reference_pool("v09_coal_mining_disasters", ref_dir=d_single)
+
+    # Identical/aliased pool_a and pool_b rejected by BOTH load_v09_reference_pool and build_v09_referee_from_pool!
+    rng = np.random.default_rng(77)
+    chains_ok = np.exp(rng.normal(0.0, 0.2, size=(4, 100, 2)))
+    dup_half = chains_ok[:2].reshape(-1, 2)
+    d_dup = tmp_path / "dup_halves"
+    d_dup.mkdir()
+    np.savez(d_dup / "v09_coal_mining_disasters.npz", chains=chains_ok, pool_a=dup_half, pool_b=dup_half.copy())
+    with pytest.raises(ValueError, match="disjoint"):
+        load_v09_reference_pool("v09_coal_mining_disasters", ref_dir=d_dup)
+    with pytest.raises(ValueError, match="disjoint"):
+        build_v09_referee_from_pool(
+            "v09_coal_mining_disasters",
+            {"chains": chains_ok, "pool_a": dup_half, "pool_b": dup_half.copy()},
+            n_draws=100,
+            secret=RefereeSecret(b"k" * 16),
+            n_null=20,
+        )
 
 
 def test_r2_p2_8_walnutpie_raw_telemetry_rejects_empty_nan_and_truncated_arrays(tmp_path: Path) -> None:

@@ -585,11 +585,15 @@ def pack_v09_posterior_draws(case_id: str, posterior: Any) -> np.ndarray:
             return np.asarray(getattr(raw, "values", raw), dtype=np.float64)
         return None
 
-    # Infer (C, N) from the first available site.
+    # Infer (C, N) from the first available site and validate allowed posterior keys.
     first_arr: np.ndarray | None = None
-    keys = list(posterior.data_vars) if hasattr(posterior, "data_vars") else list(posterior.keys())
+    keys = [str(k) for k in (list(posterior.data_vars) if hasattr(posterior, "data_vars") else list(posterior.keys()))]
+    allowed_keys = _allowed_v09_posterior_keys(case_id)
+    unknown_keys = sorted(set(keys) - allowed_keys)
+    if unknown_keys:
+        raise ValueError(f"{case_id}: unexpected posterior parameter key(s) {unknown_keys}; allowed={sorted(allowed_keys)}")
     for k in keys:
-        a = _get(str(k))
+        a = _get(k)
         if a is not None and a.ndim >= 2:
             first_arr = a
             break
@@ -628,37 +632,40 @@ def pack_v09_posterior_draws(case_id: str, posterior: Any) -> np.ndarray:
                 s1 = np.sqrt(c10 * c10 + c11 * c11)
                 derived["sigma"] = np.stack([s0, s1], axis=-1)
                 derived["rho"] = np.where(s1 > 0.0, c10 / s1, 0.0)
+            else:
+                raise ValueError(f"{case_id}: chol must have 3 or 4 trailing entries, got {chol.shape}")
         elif sigma_vec is not None and l_rho is not None:
             if l_rho.ndim != 4 or l_rho.shape[2:] != (2, 2):
                 raise ValueError(f"{case_id}: L_Rho must have trailing shape (2, 2), got {l_rho.shape}")
             derived["sigma"] = sigma_vec
             derived["rho"] = l_rho[..., 1, 0]
         z_arr = _get("z")
-        if z_arr is not None and z_arr.ndim == 4 and z_arr.shape[2:] != (6, 2):
-            raise ValueError(f"{case_id}: z must have trailing shape (6, 2), got {z_arr.shape}")
+        if z_arr is not None:
+            if z_arr.ndim != 4 or z_arr.shape[2:] != (6, 2):
+                raise ValueError(f"{case_id}: z must have exact trailing shape (6, 2), got {z_arr.shape}")
     elif case_id == "v09_semi_supervised_hmm":
         t_mat = _get("transition_prob")
         e_mat = _get("emission_prob")
         if t_mat is not None:
             if t_mat.ndim != 4 or t_mat.shape[2:] != (3, 3):
-                raise ValueError(f"{case_id}: transition_prob must have trailing shape (3, 3), got {t_mat.shape}")
+                raise ValueError(f"{case_id}: transition_prob must have exact trailing shape (3, 3), got {t_mat.shape}")
             for k in range(3):
                 derived[f"transition_prob_{k}"] = t_mat[:, :, k, :]
         if e_mat is not None:
             if e_mat.ndim != 4 or e_mat.shape[2:] != (3, 10):
-                raise ValueError(f"{case_id}: emission_prob must have trailing shape (3, 10), got {e_mat.shape}")
+                raise ValueError(f"{case_id}: emission_prob must have exact trailing shape (3, 10), got {e_mat.shape}")
             for k in range(3):
                 derived[f"emission_prob_{k}"] = e_mat[:, :, k, :]
     elif case_id == "v09_lorenz_bridge":
         lat = _get("latents")
         if lat is not None:
-            if lat.ndim == 4 and lat.shape[2:] != (30, 3):
-                raise ValueError(f"{case_id}: latents must have trailing shape (30, 3), got {lat.shape}")
+            if lat.ndim != 4 or lat.shape[2:] != (30, 3):
+                raise ValueError(f"{case_id}: latents must have exact trailing shape (30, 3), got {lat.shape}")
         else:
             lat0 = _get("latents_0")
             lat_rest = _get("latents_rest")
             if lat0 is not None and lat_rest is not None:
-                if lat0.shape[2:] != (3,) or lat_rest.shape[2:] != (29, 3):
+                if lat0.ndim != 3 or lat0.shape[2:] != (3,) or lat_rest.ndim != 4 or lat_rest.shape[2:] != (29, 3):
                     raise ValueError(
                         f"{case_id}: latents_0/latents_rest shapes {lat0.shape} / {lat_rest.shape} invalid (expected (*, 3) and (*, 29, 3))"
                     )
@@ -671,7 +678,24 @@ def pack_v09_posterior_draws(case_id: str, posterior: Any) -> np.ndarray:
             arr = _get(pspec.name)
         if arr is None:
             raise KeyError(f"{case_id}: missing constrained parameter {pspec.name!r} in posterior keys {keys}")
-        flat = np.asarray(arr, dtype=np.float64).reshape(n_chains, n_draws, -1)
+        arr_np = np.asarray(arr, dtype=np.float64)
+        if arr_np.ndim < 2 or arr_np.shape[:2] != (n_chains, n_draws):
+            raise ValueError(
+                f"{case_id}: parameter {pspec.name!r} leading shape {arr_np.shape[:2]} != {(n_chains, n_draws)}"
+            )
+        trailing = arr_np.shape[2:]
+        if pspec.constrained_size == 1:
+            if trailing not in ((), (1,)):
+                raise ValueError(f"{case_id}: scalar parameter {pspec.name!r} has invalid trailing shape {trailing}")
+        elif not (
+            (case_id == "v09_lorenz_bridge" and pspec.name == "latents" and trailing == (30, 3))
+            or (case_id == "v09_ucb_admit_glmm" and pspec.name == "z" and trailing == (6, 2))
+            or (trailing == (pspec.constrained_size,))
+        ):
+            raise ValueError(
+                f"{case_id}: parameter {pspec.name!r} has invalid trailing shape {trailing}"
+            )
+        flat = arr_np.reshape(n_chains, n_draws, -1)
         if flat.shape[-1] != pspec.constrained_size:
             raise ValueError(
                 f"{case_id}: parameter {pspec.name!r} has size {flat.shape[-1]}, expected {pspec.constrained_size}"
@@ -681,6 +705,22 @@ def pack_v09_posterior_draws(case_id: str, posterior: Any) -> np.ndarray:
     if out.shape != (n_chains, n_draws, spec.constrained_dim):
         raise ValueError(f"{case_id}: packed draws shape {out.shape} != {(n_chains, n_draws, spec.constrained_dim)}")
     return out
+
+
+_V09_EXTRA_ALLOWED_POSTERIOR_KEYS: dict[str, frozenset[str]] = {
+    "v09_ucb_admit_glmm": frozenset(
+        {"v_mu0", "v_mu1", "L_Rho", "chol", "chol_stds", "chol_corr", "chol_cholesky-cov-packed__"}
+    ),
+    "v09_semi_supervised_hmm": frozenset({"transition_prob", "emission_prob"}),
+    "v09_lorenz_bridge": frozenset({"latents_0", "latents_rest"}),
+}
+
+
+def _allowed_v09_posterior_keys(case_id: str) -> set[str]:
+    spec = get_v09_spec(case_id)
+    allowed = {pspec.name for pspec in spec.param_specs}
+    allowed.update(_V09_EXTRA_ALLOWED_POSTERIOR_KEYS.get(case_id, ()))
+    return allowed
 
 
 _DOTTED_NAME_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\.([0-9]+(?:\.[0-9]+)*))?$")
@@ -800,6 +840,23 @@ def repack_v09_native_draws(
     return packed
 
 
+def _validate_v09_pool_halves(label: Any, pool_a: np.ndarray, pool_b: np.ndarray, dim: int) -> None:
+    if (
+        pool_a.ndim != 2
+        or pool_b.ndim != 2
+        or pool_a.shape[0] == 0
+        or pool_b.shape[0] == 0
+        or pool_a.shape[1] != dim
+        or pool_b.shape[1] != dim
+    ):
+        raise ValueError(
+            f"{label}: reference pool halves must be non-empty 2D arrays of dim {dim}, "
+            f"got pool_a={pool_a.shape}, pool_b={pool_b.shape}"
+        )
+    if pool_a.shape == pool_b.shape and np.array_equal(pool_a, pool_b):
+        raise ValueError(f"{label}: pool_a and pool_b must be disjoint (identical/aliased reference halves rejected)")
+
+
 def load_v09_reference_pool(
     case_id: str,
     ref_dir: Path | str | None = None,
@@ -843,18 +900,7 @@ def load_v09_reference_pool(
             half = chains.shape[0] // 2
             pool_a = chains[:half].reshape(-1, chains.shape[-1])
             pool_b = chains[half:].reshape(-1, chains.shape[-1])
-        if (
-            pool_a.ndim != 2
-            or pool_b.ndim != 2
-            or pool_a.shape[0] == 0
-            or pool_b.shape[0] == 0
-            or pool_a.shape[1] != spec.constrained_dim
-            or pool_b.shape[1] != spec.constrained_dim
-        ):
-            raise ValueError(
-                f"{path}: reference pool halves must be non-empty 2D arrays of dim {spec.constrained_dim}, "
-                f"got pool_a={pool_a.shape}, pool_b={pool_b.shape}"
-            )
+        _validate_v09_pool_halves(path, pool_a, pool_b, spec.constrained_dim)
         out: dict[str, Any] = {"pool_a": pool_a, "pool_b": pool_b, "chains": chains}
         if all(k in npz for k in ("asinh_medians", "asinh_scales", "asinh_center", "asinh_cov")):
             stats: dict[str, np.ndarray] = {
@@ -908,8 +954,7 @@ def build_v09_referee_from_pool(
     ref_thresh: np.ndarray | None = None
     pool_a = np.asarray(pool["pool_a"], dtype=np.float64)
     pool_b = np.asarray(pool["pool_b"], dtype=np.float64)
-    if pool_a.ndim != 2 or pool_b.ndim != 2 or pool_a.shape[0] == 0 or pool_b.shape[0] == 0:
-        raise ValueError(f"{case_id}: reference pool_a/pool_b must be non-empty 2D arrays")
+    _validate_v09_pool_halves(case_id, pool_a, pool_b, spec.constrained_dim)
     if shared_reference:
         ref_calib = pool_a
         ref_eval = pool_b

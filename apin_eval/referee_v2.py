@@ -724,25 +724,26 @@ def judge_run(verdict: RunVerdict, diagnostics: Mapping[str, Any]) -> RunVerdict
     divs_unreported = diagnostics.get("divs_unreported") is True
     divs = diagnostics.get("divergences")
     pk = diagnostics.get("pareto_k")
-    has_clean_divs = (
-        not divs_unreported
-        and (
-            (
-                "divergences" in diagnostics
-                and isinstance(divs, (int, float))
-                and not isinstance(divs, bool)
-                and math.isfinite(divs)
-                and divs == 0
-            )
-            or (
-                "pareto_k" in diagnostics
-                and isinstance(pk, (int, float))
-                and not isinstance(pk, bool)
-                and math.isfinite(pk)
-                and pk <= 0.5
-            )
+    has_explicit_divs = "divergences" in diagnostics and divs is not None
+    if has_explicit_divs:
+        # Whenever divergence count is present, it MUST be finite == 0 (never bypassed by pareto_k).
+        has_clean_divs = (
+            not divs_unreported
+            and isinstance(divs, (int, float))
+            and not isinstance(divs, bool)
+            and math.isfinite(divs)
+            and divs == 0
         )
-    )
+    else:
+        # Pure non-MCMC importance-sampling path: no divergence count present, valid PSIS pareto_k <= 0.5.
+        has_clean_divs = (
+            not divs_unreported
+            and "pareto_k" in diagnostics
+            and isinstance(pk, (int, float))
+            and not isinstance(pk, bool)
+            and math.isfinite(pk)
+            and pk <= 0.5
+        )
     affirmative_clean = (diag_clean is True) and has_clean_divs
     return verdict if affirmative_clean else replace(verdict, reliability="flagged")
 
