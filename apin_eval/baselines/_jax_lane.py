@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib
 import math
 import os
+import shlex
 import sys
 import time
 from dataclasses import dataclass
@@ -49,6 +50,14 @@ def resolve_xla_host_device_count(threads: int, n_chains: int | None = None) -> 
     return max(1, min(int(n_chains), n_threads))
 
 
+def _is_int_token(tok: str) -> bool:
+    try:
+        int(tok)
+        return True
+    except ValueError:
+        return False
+
+
 def configure_xla_flags(
     existing: str,
     *,
@@ -57,23 +66,33 @@ def configure_xla_flags(
 ) -> str:
     """Return updated `XLA_FLAGS` with a single `--xla_force_host_platform_device_count` flag.
 
-    Preserves unrelated user flags cleanly in order and strips any duplicate or stale
-    `--xla_force_host_platform_device_count` flags (both `=N` and two-token forms).
+    Uses `shlex.split` / `shlex.join` so quoted arguments containing spaces or flag-like text
+    are preserved intact. Strips duplicate or stale `--xla_force_host_platform_device_count`
+    flags (consuming a following separate token only when it parses as an integer).
     """
     n_dev = max(1, int(device_count))
-    raw_tokens = existing.strip().split() if existing and existing.strip() else []
+    if existing and existing.strip():
+        try:
+            raw_tokens = shlex.split(existing)
+        except ValueError:
+            raw_tokens = existing.strip().split()
+    else:
+        raw_tokens = []
     tokens: list[str] = []
-    skip_next = False
-    for tok in raw_tokens:
-        if skip_next:
-            skip_next = False
-            continue
+    i = 0
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
         if tok == "--xla_force_host_platform_device_count":
-            skip_next = True
+            if i + 1 < len(raw_tokens) and _is_int_token(raw_tokens[i + 1]):
+                i += 2
+            else:
+                i += 1
             continue
         if tok.startswith("--xla_force_host_platform_device_count="):
+            i += 1
             continue
         tokens.append(tok)
+        i += 1
 
     if single_thread_eigen and not any(
         t == "--xla_cpu_multi_thread_eigen" or t.startswith("--xla_cpu_multi_thread_eigen=")
@@ -82,7 +101,7 @@ def configure_xla_flags(
         tokens.append("--xla_cpu_multi_thread_eigen=false")
 
     tokens.append(f"--xla_force_host_platform_device_count={n_dev}")
-    return " ".join(tokens)
+    return shlex.join(tokens)
 
 
 def configure_jax_cpu_env(

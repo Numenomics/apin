@@ -16,6 +16,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import shlex
 import struct
 import subprocess
 import sys
@@ -88,10 +89,33 @@ def test_configure_xla_flags_preserves_existing_and_prevents_duplicates() -> Non
     out3 = _jax_lane.configure_xla_flags(custom, device_count=4)
     out4 = _jax_lane.configure_xla_flags(out3, device_count=4)
     assert out3 == out4
-    assert out3.split() == [
+    assert shlex.split(out3) == [
         "--xla_cpu_multi_thread_eigen=true",
         "--xla_force_host_platform_device_count=4",
     ]
+
+
+def test_configure_xla_flags_preserves_quoted_spans_and_bare_flag_neighbor() -> None:
+    # Quoted path containing spaces and quoted flag-like value must be preserved intact.
+    quoted = (
+        '--xla_dump_to="/tmp/my xla dir" '
+        '--xla_custom_opt="--xla_force_host_platform_device_count=9" '
+        "--xla_force_host_platform_device_count=1"
+    )
+    out_q = _jax_lane.configure_xla_flags(quoted, device_count=4)
+    parsed_q = shlex.split(out_q)
+    assert "--xla_dump_to=/tmp/my xla dir" in parsed_q
+    assert "--xla_custom_opt=--xla_force_host_platform_device_count=9" in parsed_q
+    assert sum(1 for t in parsed_q if t.startswith("--xla_force_host_platform_device_count")) == 1
+    assert "--xla_force_host_platform_device_count=4" in parsed_q
+
+    # Bare --xla_force_host_platform_device_count followed by another flag must NOT eat the next flag.
+    bare = "--xla_force_host_platform_device_count --xla_dump_to=/tmp/keep"
+    out_bare = _jax_lane.configure_xla_flags(bare, device_count=4)
+    parsed_bare = shlex.split(out_bare)
+    assert "--xla_dump_to=/tmp/keep" in parsed_bare
+    assert parsed_bare.count("--xla_force_host_platform_device_count=4") == 1
+    assert "--xla_force_host_platform_device_count" not in parsed_bare
 
 
 def test_isolated_peer_launcher_injects_xla_flags_in_subprocess_env(
@@ -483,11 +507,14 @@ def test_run_numenomics_native_separates_compile_and_sampling_wall_seconds(
     assert res["wall_seconds"] == pytest.approx(1.10)
     assert res["total_seconds"] == pytest.approx(1.35)
     assert res["total_seconds"] == pytest.approx(res["compile_seconds"] + res["wall_seconds"])
+    assert res["compile_seconds_scope"] == "setup_and_compile"
+    assert res["diagnostics"]["compile_seconds_scope"] == "setup_and_compile"
+    assert res["protocol"]["extra"]["compile_seconds_scope"] == "setup_and_compile"
     assert res["warmup_seconds"] == pytest.approx(0.45)
     assert res["sampling_seconds"] == pytest.approx(0.65)
 
 
-def test_run_numenomics_native_clamps_sampling_wall_when_compile_exceeds_raw_wall(
+def test_run_numenomics_native_clamps_compile_seconds_to_raw_wall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     worker = tmp_path / "numenomics-worker"
@@ -529,9 +556,12 @@ def test_run_numenomics_native_clamps_sampling_wall_when_compile_exceeds_raw_wal
         draws_per_chain=4,
     )
     assert res["status"] == "ok"
-    assert res["compile_seconds"] == pytest.approx(0.20)
+    # raw_compile_s (0.20) > raw_wall (0.05): compile_seconds is clamped to raw_wall so total_seconds never exceeds raw_wall.
+    assert res["compile_seconds"] == pytest.approx(0.05)
     assert res["wall_seconds"] == pytest.approx(0.0)
+    assert res["total_seconds"] == pytest.approx(0.05)
     assert res["total_seconds"] == pytest.approx(res["compile_seconds"] + res["wall_seconds"])
+    assert res["compile_seconds_scope"] == "setup_and_compile"
 
 
 # ---------------------------------------------------------------------------
@@ -546,8 +576,8 @@ class _FakeSmcState:
     tempering_param: float
 
 
-def _install_smc_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    recorded: dict[str, Any] = {"smc_calls": [], "init_particles": [], "parity_logp": None}
+def _install_smc_stubs(monkeypatch: pytest.MonkeyPatch, *, real_parity: bool = False) -> dict[str, Any]:
+    recorded: dict[str, Any] = {"smc_calls": [], "init_particles": [], "parity_logps": []}
 
     class _FakeRandom:
         @staticmethod
@@ -610,13 +640,36 @@ def _install_smc_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         raise AssertionError(name)
 
     def _fake_jax_lp_grad(lp, j):
-        recorded["parity_logp"] = lp
-        return lambda x: (float(lp(x)), np.zeros_like(x))
+        recorded["parity_logps"].append(lp)
+
+        def _eval(x: np.ndarray) -> tuple[float, np.ndarray]:
+            arr = np.asarray(x, dtype=np.float64)
+            val = float(lp(arr))
+            eps = 1e-6
+            grad = np.empty_like(arr)
+            for k in range(arr.shape[0]):
+                e = np.zeros_like(arr)
+                e[k] = eps
+                grad[k] = (float(lp(arr + e)) - float(lp(arr - e))) / (2.0 * eps)
+            return val, grad
+
+        return _eval
 
     monkeypatch.setattr(blackjax_smc_adapter, "import_optional", _imp)
-    monkeypatch.setattr(blackjax_smc_adapter, "case_parity_spec", lambda c, d, s: (np.ones((2, d)), 1e-6, 1e-6))
+    monkeypatch.setattr(
+        blackjax_smc_adapter,
+        "case_parity_spec",
+        lambda c, d, s: (
+            _jax_lane.parity_points(d, seed=s) if real_parity else np.ones((2, d)),
+            1e-9 if real_parity else 1e-6,
+            1e-5 if real_parity else 1e-6,
+        ),
+    )
     monkeypatch.setattr(blackjax_smc_adapter, "jax_lp_grad", _fake_jax_lp_grad)
-    monkeypatch.setattr(blackjax_smc_adapter, "require_parity", lambda ref, cand, pts, **kw: SimpleNamespace(passed=True))
+    if real_parity:
+        monkeypatch.setattr(blackjax_smc_adapter, "require_parity", _jax_lane.require_parity)
+    else:
+        monkeypatch.setattr(blackjax_smc_adapter, "require_parity", lambda ref, cand, pts, **kw: SimpleNamespace(passed=True))
     monkeypatch.setattr(blackjax_smc_adapter, "compile_seconds", lambda *a, **kw: 0.01)
     return recorded
 
@@ -656,9 +709,9 @@ def test_blackjax_smc_prior_to_posterior_vs_gaussian_fallback(monkeypatch: pytes
     assert rec_ptp["smc_calls"][0]["loglik"] is true_loglik
     assert sample_calls == [16, 16]
     assert np.allclose(rec_ptp["init_particles"][0], 3.0)
-    # Parity-gated target combines logprior + loglik.
+    # Parity-gated target combines logprior + loglik (first call is parity_logp, second is logp).
     probe = np.array([1.5, -0.5])
-    assert rec_ptp["parity_logp"](probe) == pytest.approx(true_logprior(probe) + true_loglik(probe))
+    assert rec_ptp["parity_logps"][0](probe) == pytest.approx(true_logprior(probe) + true_loglik(probe))
 
     # 2) Native model object exposing `.logprior`, `.loglik`, `.sample_prior` attributes.
     rec_obj = _install_smc_stubs(monkeypatch)
@@ -726,6 +779,45 @@ def test_blackjax_smc_prior_to_posterior_vs_gaussian_fallback(monkeypatch: pytes
         )
 
 
+@pytest.mark.parametrize("bad_kind", ["inf", "nan", "cancellation"])
+def test_blackjax_smc_derived_loglik_endpoint_rejects_bad_logprior(
+    monkeypatch: pytest.MonkeyPatch, bad_kind: str
+) -> None:
+    """Derived `loglik = logp - logprior` must parity-gate `logprior + loglik` and reject inf/NaN/cancellation."""
+    _install_smc_stubs(monkeypatch, real_parity=True)
+
+    def target_logp(z):
+        z = np.asarray(z, dtype=np.float64)
+        return -0.5 * float(np.sum(z**2))
+
+    def target_ref(x):
+        x = np.asarray(x, dtype=np.float64)
+        return -0.5 * float(np.sum(x**2)), -x
+
+    def sample_prior(key, n):
+        return np.zeros((int(n), 2), dtype=np.float64)
+
+    if bad_kind == "inf":
+        bad_logprior = lambda z: float("inf")
+    elif bad_kind == "nan":
+        bad_logprior = lambda z: float("nan")
+    else:
+        # Catastrophic cancellation: (logp(z) - 1e20) + 1e20 == 0.0 != logp(z).
+        bad_logprior = lambda z: 1e20
+
+    with pytest.raises(_jax_lane.ParityGateError):
+        blackjax_smc_adapter.run_blackjax_smc(
+            case_id=f"derived_bad_{bad_kind}",
+            logp=target_logp,
+            dim=2,
+            reference_lp_grad=target_ref,
+            n_particles=8,
+            num_chains=2,
+            logprior_fn=bad_logprior,
+            sample_prior_fn=sample_prior,
+        )
+
+
 # ---------------------------------------------------------------------------
 # 4. Track 1 32-point constrained-space parity receipt helper
 # ---------------------------------------------------------------------------
@@ -754,6 +846,81 @@ def test_constrained_parity_points_respects_all_domains_and_determinism() -> Non
     assert np.allclose(np.sum(simplex, axis=1), 1.0)
     ordered = pts1[:, 8:11]
     assert np.all(np.diff(ordered, axis=1) > 0.0)
+
+
+@pytest.mark.parametrize("k", [2, 3, 5])
+def test_constrained_parity_points_cholesky_corr_valid_factors(k: int) -> None:
+    spec = ConstrainedParamSpec(f"L_omega_{k}", "cholesky_corr", size=k)
+    assert spec.unconstrained_size == k * (k - 1) // 2
+    assert spec.constrained_size == k * k
+    pts = constrained_parity_points((spec,), seed=100 + k)
+    assert pts.shape == (CONSTRAINED_PARITY_POINTS, k * k)
+    # All 32 probes must be pairwise distinct and strictly valid Cholesky correlation factors.
+    pair_linf = np.max(np.abs(pts[:, None, :] - pts[None, :, :]), axis=2)
+    np.fill_diagonal(pair_linf, math.inf)
+    assert float(np.min(pair_linf)) > 1e-6
+
+    for row in pts:
+        mat = row.reshape(k, k)
+        # Positive diagonal
+        assert np.all(np.diag(mat) > 0.0)
+        # Unit row norms
+        assert np.allclose(np.linalg.norm(mat, axis=1), 1.0, atol=1e-14, rtol=0.0)
+        # Strictly lower-triangular (upper triangle == 0)
+        assert np.all(mat[np.triu_indices(k, k=1)] == 0.0)
+        # SPD correlation matrix L L^T with unit diagonal
+        corr = mat @ mat.T
+        assert np.allclose(np.diag(corr), 1.0, atol=1e-14, rtol=0.0)
+        assert np.all(np.linalg.eigvalsh(corr) > 0.0)
+
+
+def test_constrained_parity_enforces_32_distinct_probes_and_componentwise_gradients() -> None:
+    pts32 = constrained_parity_points(2, seed=99)
+
+    def identity_lp_grad(theta: np.ndarray) -> tuple[float, np.ndarray]:
+        return float(-0.5 * np.sum(theta**2)), -theta
+
+    # 1D models (real, 2-simplex, 2x2 cholesky_corr) must also produce 32 pairwise-distinct probes.
+    pts_1d = constrained_parity_points(1, seed=13)
+    rec_1d = require_constrained_parity("dim1_ok", identity_lp_grad, identity_lp_grad, pts_1d)
+    assert rec_1d.passed is True
+
+    # 1) Reject fewer than 32 probes by default.
+    with pytest.raises(ValueError, match="at least 32"):
+        check_constrained_parity("too_few", identity_lp_grad, identity_lp_grad, pts32[:31])
+    with pytest.raises(ValueError, match="at least 32"):
+        require_constrained_parity("too_few", identity_lp_grad, identity_lp_grad, pts32[:8])
+
+    # 2) Reject duplicate probes (exact and near-duplicate).
+    dup_exact = pts32.copy()
+    dup_exact[17] = dup_exact[3]
+    with pytest.raises(ValueError, match="pairwise distinct"):
+        check_constrained_parity("dup_exact", identity_lp_grad, identity_lp_grad, dup_exact)
+
+    dup_near = pts32.copy()
+    dup_near[5] = dup_near[0] + 1e-15
+    with pytest.raises(ValueError, match="pairwise distinct"):
+        check_constrained_parity("dup_near", identity_lp_grad, identity_lp_grad, dup_near)
+
+    # 3) Componentwise gradient check: huge component 1e12 must NOT mask sign flip on component 1.0 vs -1.0.
+    def huge_ref(theta: np.ndarray) -> tuple[float, np.ndarray]:
+        return float(1e12 * theta[0] + theta[1]), np.array([1e12, 1.0], dtype=np.float64)
+
+    def huge_bad_cand(theta: np.ndarray) -> tuple[float, np.ndarray]:
+        return float(1e12 * theta[0] + theta[1]), np.array([1e12, -1.0], dtype=np.float64)
+
+    rec_bad = check_constrained_parity("comp_grad_fail", huge_ref, huge_bad_cand, pts32)
+    assert rec_bad.passed is False
+    assert rec_bad.status == "mismatch"
+    assert rec_bad.max_grad_rel_err >= 2.0
+
+    # Within componentwise tolerance passes cleanly.
+    def huge_ok_cand(theta: np.ndarray) -> tuple[float, np.ndarray]:
+        return float(1e12 * theta[0] + theta[1]), np.array([1e12 * (1.0 + 1e-11), 1.0 + 1e-11], dtype=np.float64)
+
+    rec_ok = require_constrained_parity("comp_grad_ok", huge_ref, huge_ok_cand, pts32)
+    assert rec_ok.passed is True
+    assert rec_ok.status == "pass_exact"
 
 
 def test_constrained_parity_exact_constant_offset_and_mismatch(tmp_path: Path) -> None:

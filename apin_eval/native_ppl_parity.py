@@ -3,14 +3,14 @@
 In Track 1 (`.num`, PyMC+nutpie, NumPyro, BlackJAX), each framework uses its own idiomatic
 unconstrained bijectors, so unconstrained Jacobians are not directly comparable coordinate-wise.
 Every idiomatic PPL implementation of the same Bayesian model must instead match the reference
-joint log-density and gradient in **constrained parameter space** on 32 deterministic interior
-points:
+joint log-density and gradient in **constrained parameter space** on at least 32 pairwise-distinct
+deterministic interior points:
 
-    |(lp_cand(theta) - c) - lp_ref(theta)| <= max(abs_tol, rel_tol * |lp_ref(theta)|)
-    max_j |grad_cand_j(theta) - grad_ref_j(theta)| <= max(abs_tol, rel_tol * max_j |grad_ref_j(theta)|)
+    |(lp_cand(theta) - c) - lp_ref(theta)| <= abs_tol + rel_tol * |lp_ref(theta)|
+    |grad_cand_j(theta) - grad_ref_j(theta)| <= abs_tol + rel_tol * |grad_ref_j(theta)|  (all j)
 
 with default tolerances `rel_tol = 1e-9` and `abs_tol = 1e-10`, where `c` is a single additive
-normalizing/truncation constant shared across all 32 points (zero when `allow_constant_offset=False`).
+normalizing/truncation constant shared across all points (zero when `allow_constant_offset=False`).
 """
 
 from __future__ import annotations
@@ -32,7 +32,16 @@ CONSTRAINED_PARITY_SCHEMA = "apin.constrained_parity_receipts.v1"
 
 ConstrainedLpGrad = Callable[[np.ndarray], tuple[float, np.ndarray]]
 ParityStatus = Literal["pass_exact", "pass_up_to_constant_offset", "mismatch"]
-ParamDomain = Literal["real", "positive", "lower", "upper", "interval", "simplex", "ordered"]
+ParamDomain = Literal[
+    "real",
+    "positive",
+    "lower",
+    "upper",
+    "interval",
+    "simplex",
+    "ordered",
+    "cholesky_corr",
+]
 
 
 class ConstrainedParityError(RuntimeError):
@@ -41,7 +50,13 @@ class ConstrainedParityError(RuntimeError):
 
 @dataclass(frozen=True)
 class ConstrainedParamSpec:
-    """Domain specification for generating strictly interior constrained-space probe coordinates."""
+    """Domain specification for generating strictly interior constrained-space probe coordinates.
+
+    For `"cholesky_corr"`, `size` is the correlation matrix order `K >= 2`; `unconstrained_size`
+    is `K * (K - 1) // 2` and `constrain()` returns the flattened row-major `K * K` lower-triangular
+    unit-row-norm Cholesky correlation factor `L` (`L_{ii} > 0`, `||L_{i,:}||_2 = 1`, `L_{ij} = 0`
+    for `j > i`, SPD `L L^T` with unit diagonal).
+    """
 
     name: str
     domain: ParamDomain = "real"
@@ -52,7 +67,7 @@ class ConstrainedParamSpec:
     def __post_init__(self) -> None:
         if int(self.size) < 1:
             raise ValueError(f"{self.name}: size must be >= 1, got {self.size}")
-        if self.domain in ("simplex", "ordered") and int(self.size) < 2:
+        if self.domain in ("simplex", "ordered", "cholesky_corr") and int(self.size) < 2:
             raise ValueError(f"{self.name}: {self.domain} requires size >= 2, got {self.size}")
         if self.domain == "lower" and self.lower is None:
             raise ValueError(f"{self.name}: lower domain requires `lower` bound")
@@ -64,7 +79,19 @@ class ConstrainedParamSpec:
 
     @property
     def unconstrained_size(self) -> int:
-        return int(self.size) - 1 if self.domain == "simplex" else int(self.size)
+        if self.domain == "simplex":
+            return int(self.size) - 1
+        if self.domain == "cholesky_corr":
+            k = int(self.size)
+            return k * (k - 1) // 2
+        return int(self.size)
+
+    @property
+    def constrained_size(self) -> int:
+        if self.domain == "cholesky_corr":
+            k = int(self.size)
+            return k * k
+        return int(self.size)
 
     def constrain(self, u: np.ndarray) -> np.ndarray:
         """Map an unconstrained slice `u` to a strictly interior constrained vector."""
@@ -98,6 +125,22 @@ class ConstrainedParamSpec:
             if int(self.size) > 1:
                 out[1:] = u[0] + np.cumsum(np.exp(u[1:]))
             return out
+        if self.domain == "cholesky_corr":
+            k = int(self.size)
+            mat = np.zeros((k, k), dtype=np.float64)
+            mat[0, 0] = 1.0
+            pos = 0
+            for i in range(1, k):
+                rem = 1.0
+                for j in range(i):
+                    x = float(np.clip(u[pos], -15.0, 15.0))
+                    pos += 1
+                    z = math.tanh(x)
+                    mat[i, j] = z * math.sqrt(rem)
+                    sech = 1.0 / math.cosh(x)
+                    rem *= sech * sech
+                mat[i, i] = math.sqrt(rem)
+            return mat.reshape(-1)
         raise ValueError(f"unsupported parameter domain {self.domain!r}")
 
 
@@ -118,7 +161,15 @@ def _unconstrained_probes(
     rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0xC0457A1D]))
     g = rng.standard_normal((n, d))
     half = n // 2
-    if half < n:
+    if d == 1:
+        # In 1D a sphere shell collapses to {+/-r}; use deterministic stratified outer-tail
+        # probes so all `n_points` remain strictly pairwise distinct.
+        n_tail = n - half
+        if n_tail > 0:
+            radii = np.linspace(1.0, 2.5, n_tail, dtype=np.float64)
+            signs = np.where((np.arange(n_tail) % 2) == 0, 1.0, -1.0)
+            g[half:, 0] = signs * radii
+    elif half < n:
         norms = np.linalg.norm(g[half:], axis=1, keepdims=True) / math.sqrt(d)
         g[half:] *= 1.5 / np.maximum(norms, 1e-12)
     g *= float(scale)
@@ -258,7 +309,23 @@ class ConstrainedParityReceipt:
 def _within_tol(err: float, ref_scale: float, *, rel_tol: float, abs_tol: float) -> bool:
     if not (math.isfinite(err) and math.isfinite(ref_scale)):
         return False
-    return err <= max(float(abs_tol), float(rel_tol) * abs(float(ref_scale)))
+    return err <= float(abs_tol) + float(rel_tol) * abs(float(ref_scale))
+
+
+def _assert_distinct_points(pts: np.ndarray, *, dup_tol: float = 1e-12) -> None:
+    """Reject duplicate or near-duplicate probe points so all parity probes carry independent signal."""
+    n = int(pts.shape[0])
+    if n <= 1:
+        return
+    if n <= 512:
+        pair_linf = np.max(np.abs(pts[:, None, :] - pts[None, :, :]), axis=2)
+        np.fill_diagonal(pair_linf, math.inf)
+        if float(np.min(pair_linf)) <= dup_tol:
+            raise ValueError("constrained parity points must be pairwise distinct (duplicate probes detected)")
+    else:
+        rounded = np.round(pts / max(dup_tol, 1e-15))
+        if np.unique(rounded, axis=0).shape[0] != n:
+            raise ValueError("constrained parity points must be pairwise distinct (duplicate probes detected)")
 
 
 def check_constrained_parity(
@@ -273,21 +340,23 @@ def check_constrained_parity(
     rel_tol: float = CONSTRAINED_REL_TOL,
     abs_tol: float = CONSTRAINED_ABS_TOL,
     allow_constant_offset: bool = True,
+    min_points: int = CONSTRAINED_PARITY_POINTS,
     seed: int = 0,
     reference_sha256: str | None = None,
     candidate_sha256: str | None = None,
     data_sha256: str | None = None,
 ) -> ConstrainedParityReceipt:
-    """Verify constrained-space log-density + gradient parity across `points` (default 32)."""
+    """Verify constrained-space log-density + componentwise gradient parity across >=32 distinct points."""
     pts = np.asarray(points, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] < 1:
         raise ValueError(f"points must be a 2D array (n_points, dim), got shape {pts.shape}")
     n = int(pts.shape[0])
-    min_n = 2 if allow_constant_offset else 1
+    min_n = max(int(min_points), 2 if allow_constant_offset else 1)
     if n < min_n:
         raise ValueError(f"constrained parity requires at least {min_n} points, got {n}")
     if not np.all(np.isfinite(pts)):
         raise ValueError("constrained parity points must all be finite")
+    _assert_distinct_points(pts)
     if rel_tol < 0.0 or abs_tol < 0.0 or not (math.isfinite(rel_tol) and math.isfinite(abs_tol)):
         raise ValueError(f"tolerances must be non-negative finite floats, got rel={rel_tol}, abs={abs_tol}")
 
@@ -356,12 +425,12 @@ def check_constrained_parity(
         if not _within_tol(raw_abs, abs(lp_r), rel_tol=rel_tol, abs_tol=abs_tol):
             raw_lp_ok = False
 
-        g_abs = float(np.max(np.abs(g_c - g_r)))
-        g_scale = float(np.max(np.abs(g_r)))
-        g_rel = g_abs / max(1.0, g_scale)
+        g_diff = np.abs(g_c - g_r)
+        g_abs = float(np.max(g_diff))
+        g_rel = float(np.max(g_diff / np.maximum(1.0, np.abs(g_r))))
         max_grad_abs = max(max_grad_abs, g_abs)
         max_grad_rel = max(max_grad_rel, g_rel)
-        if not _within_tol(g_abs, g_scale, rel_tol=rel_tol, abs_tol=abs_tol):
+        if not bool(np.all(g_diff <= float(abs_tol) + float(rel_tol) * np.abs(g_r))):
             grad_ok = False
 
     offset = float(np.median(diffs))

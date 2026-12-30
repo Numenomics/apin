@@ -1750,6 +1750,8 @@ def score_cell(
         row["jit_seconds"] = float(raw["jit_seconds"])
     if raw.get("compile_seconds") is not None:
         row["compile_seconds"] = round(float(raw["compile_seconds"]), 4)
+    if raw.get("compile_seconds_scope"):
+        row["compile_seconds_scope"] = str(raw["compile_seconds_scope"])
     sample_sec = raw.get("sample_seconds", row.get("sampling_seconds"))
     if sample_sec is not None:
         row["sample_seconds"] = float(sample_sec)

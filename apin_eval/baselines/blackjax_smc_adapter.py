@@ -215,10 +215,12 @@ def run_blackjax_smc(
         logprior = resolved_logprior
         if resolved_loglik is not None:
             loglik = resolved_loglik
-            parity_logp: Callable[[Any], Any] = lambda z: logprior(z) + loglik(z)
         else:
             loglik = lambda z: logp(z) - logprior(z)
-            parity_logp = logp
+        # Always gate the reconstructed endpoint `logprior(z) + loglik(z)` (density and gradient)
+        # in both explicit-likelihood and derived-likelihood modes so non-finite `logprior` or
+        # catastrophic cancellation in `logp - logprior` is caught before SMC runs.
+        parity_logp: Callable[[Any], Any] = lambda z: logprior(z) + loglik(z)
     else:
         log_norm = -0.5 * dim * math.log(2.0 * math.pi * prior_scale**2)
 
@@ -233,6 +235,8 @@ def run_blackjax_smc(
     pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
     cand = jax_lp_grad(parity_logp, jax)
     parity = require_parity(reference_lp_grad, cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
+    if tempering_mode == "prior_to_posterior" and callable(logp):
+        require_parity(jax_lp_grad(logp, jax), cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
     cached_compile_s = getattr(cand, "compile_seconds", lambda: None)()
     jit_s = float(cached_compile_s) if cached_compile_s is not None else compile_seconds(parity_logp, dim, jax)
 
