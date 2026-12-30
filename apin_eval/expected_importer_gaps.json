@@ -1,0 +1,398 @@
+{
+  "schema": "apin.expected_importer_gaps.v1",
+  "description": "Explicitly tracked, ratcheted white-box importer gaps across the Stan eval corpus (import-stan) and the v09_pymc_jax cross-PPL corpus (import-pymc, import-numpyro). CI fails on any unexpected regression, any parity mismatch (>1e-10), any error-signature drift, or any tracked gap that now passes (tightening the ratchet).",
+  "importers": [
+    "import-stan",
+    "import-pymc",
+    "import-numpyro"
+  ],
+  "gaps": [
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "exact_bimodal_2d",
+      "category": "multivariate_lpdf_in_expr",
+      "reason": "Stan model calls multi_normal_lpdf inside log_mix expression; stan-import only supports scalar normalized lpdf inside expressions.",
+      "error_pattern": "multi_normal_lpdf inside an expression",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "exact_funnel_10d",
+      "category": "index_slice",
+      "reason": "Stan model slices vector with index range (e.g. x[2:D]); .num has no array slice syntax.",
+      "error_pattern": "index range",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "exact_multimodal_4d",
+      "category": "multivariate_lpdf_in_expr",
+      "reason": "Stan model calls multi_normal_lpdf inside log_mix expression; stan-import only supports scalar normalized lpdf inside expressions.",
+      "error_pattern": "multi_normal_lpdf inside an expression",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "exact_student_t_4d",
+      "category": "unsupported_distribution",
+      "reason": "Stan model uses multi_student_t which has no built-in .num distribution family with this parameterization.",
+      "error_pattern": "distribution multi_student_t",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "friends_dyadic_network",
+      "category": "unsupported_function",
+      "reason": "Stan model calls cosh() which has no exact stan-import lowering to .num.",
+      "error_pattern": "function cosh",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "friends_hmm_regime",
+      "category": "vector_literal",
+      "reason": "Stan model uses inline vector literal [a, b] which .num does not support.",
+      "error_pattern": "vector literal",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "friends_horseshoe_sparse",
+      "category": "index_slice",
+      "reason": "Stan model uses index range slices over concatenated parameter vector.",
+      "error_pattern": "index range",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "friends_meas_error_missing",
+      "category": "index_slice",
+      "reason": "Stan model uses index range slices over concatenated parameter vector.",
+      "error_pattern": "index range",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "friends_mrp_crossed_logistic",
+      "category": "index_slice",
+      "reason": "Stan model uses index range slices over concatenated parameter vector.",
+      "error_pattern": "index range",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "friends_weibull_survival",
+      "category": "index_slice",
+      "reason": "Stan model uses index range slices over concatenated parameter vector.",
+      "error_pattern": "index range",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "ill_cond_gaussian_100d",
+      "category": "transformed_param_sampling",
+      "reason": "Stan model places a sampling statement on a transformed parameter rather than a base parameter.",
+      "error_pattern": "sampling statement on a transformed parameter",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "pdb_bym2_offset_only",
+      "category": "transformed_param_sampling",
+      "reason": "Stan model places a sampling statement on a transformed parameter (convolved_re / phi).",
+      "error_pattern": "sampling statement on a transformed parameter",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "pdb_diamonds",
+      "category": "non_unit_for_loop",
+      "reason": "Stan transformed data centers columns with a for loop starting at 2 instead of 1.",
+      "error_pattern": "for loop starting != 1",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "pdb_garch11",
+      "category": "improper_flat_prior",
+      "reason": "Stan model leaves parameter mu with an implicit improper flat prior, which stan-import refuses.",
+      "error_pattern": "parameter mu without a prior",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "pdb_gdsem_heteroscedastic",
+      "category": "mutable_reassignment",
+      "reason": "Stan model mutates local variable nu_y across statements; .num bindings are immutable.",
+      "error_pattern": "reassignment of nu_y",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "pdb_lotka_volterra",
+      "category": "vector_literal",
+      "reason": "Stan ODE model constructs inline vector/array literals not supported by stan-import.",
+      "error_pattern": "vector literal",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "pdb_multinomial_hier",
+      "category": "mutable_reassignment",
+      "reason": "Stan model mutates local variable logits in-place; .num bindings are immutable.",
+      "error_pattern": "reassignment of logits",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "pdb_r2d2m2_multilevel",
+      "category": "index_slice",
+      "reason": "Stan model slices simplex/vector with index range syntax.",
+      "error_pattern": "index range",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "pdb_roaches_zinb",
+      "category": "conditional_branch",
+      "reason": "Stan ZINB model branches on y[i] == 0 using an if statement; stan-import refuses control-flow if.",
+      "error_pattern": "unsupported Stan construct `if`",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "radon_varying_slopes",
+      "category": "unsupported_function",
+      "reason": "Stan twin uses log2() constant helper which has no exact stan-import mapping.",
+      "error_pattern": "function log2",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-stan",
+      "corpus": "stan",
+      "case_id": "student_t_mix_10d",
+      "category": "multivariate_lpdf_in_expr",
+      "reason": "Stan model calls multi_student_t_lpdf inside log_mix expression.",
+      "error_pattern": "multi_student_t_lpdf inside an expression",
+      "tracking_ref": "numenomics:stan-import"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_births_hsgp",
+      "category": "unsupported_pytensor_op",
+      "reason": "PyMC HSGP/HSGPPeriodic builds PyTensor Alloc/Bessel nodes not supported by from_pymc().",
+      "error_pattern": "unsupported PyMC expression node: Alloc",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_brownian_motion_missing",
+      "category": "unsupported_potential",
+      "reason": "Model uses pm.Potential for random-walk transition shift; from_pymc() does not translate pm.Potential.",
+      "error_pattern": "pm.Potential",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_coal_mining_disasters",
+      "category": "unsupported_potential",
+      "reason": "Model uses pm.Potential with logsumexp over changepoints; from_pymc() does not translate pm.Potential.",
+      "error_pattern": "pm.Potential",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_efron_morris_baseball",
+      "category": "unsupported_distribution",
+      "reason": "Model uses pm.Pareto (ParetoRV) which has no exact from_pymc() lowering yet.",
+      "error_pattern": "ParetoRV",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_german_credit_probit",
+      "category": "unsupported_potential",
+      "reason": "Model uses pm.Potential with pm.logcdf for numerically stable probit link; from_pymc() does not translate pm.Potential.",
+      "error_pattern": "pm.Potential",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_lorenz_bridge",
+      "category": "unsupported_potential",
+      "reason": "Model uses pm.Potential for Euler-Maruyama Lorenz-63 transition density; from_pymc() does not translate pm.Potential.",
+      "error_pattern": "pm.Potential",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_semi_supervised_hmm",
+      "category": "unsupported_potential",
+      "reason": "Model uses pytensor.scan + pm.Potential for HMM forward marginalization; from_pymc() does not translate pm.Potential.",
+      "error_pattern": "pm.Potential",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_six_nations_rugby",
+      "category": "unsupported_reduction",
+      "reason": "Model centers team effects via pt.mean(atts_star); from_pymc() only lowers dot-product sums of the form (a * b).sum(axis=-1).",
+      "error_pattern": "only sums of the form",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_synthetic_lgcp",
+      "category": "unsupported_pytensor_op",
+      "reason": "Model computes Cholesky factor of Matern-3/2 kernel via pt.linalg.cholesky (Blockwise{Cholesky}) not supported by from_pymc().",
+      "error_pattern": "Cholesky",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-pymc",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_ucb_admit_glmm",
+      "category": "lkj_chol_dim_inference",
+      "reason": "Model uses non-centered pt.dot(chol, z.T).T instead of MvNormal(..., chol=chol), so from_pymc() cannot infer the dimension of LKJCholeskyCov.",
+      "error_pattern": "cannot tell which dim 'chol'",
+      "tracking_ref": "numenomics:import-pymc"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_births_hsgp",
+      "category": "unsupported_jax_primitive",
+      "reason": "Model constructs spectral frequency arrays via jnp.arange (JAX primitive 'iota') which from_numpyro() does not support.",
+      "error_pattern": "unsupported JAX primitive 'iota'",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_brownian_motion_missing",
+      "category": "index_slice",
+      "reason": "Model slices latent path locs[:-1] / locs[1:] via partial slice not supported by from_numpyro().",
+      "error_pattern": "partial slice",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_coal_mining_disasters",
+      "category": "logsumexp_unnamed_axis",
+      "reason": "Model calls jsp.logsumexp over a closure-captured array without a named last dimension.",
+      "error_pattern": "logsumexp requires a named last dimension",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_efron_morris_baseball",
+      "category": "unsupported_transformed_dist",
+      "reason": "NumPyro Pareto is a TransformedDistribution([ExpTransform, AffineTransform]) not supported by from_numpyro().",
+      "error_pattern": "TransformedDistribution with transforms",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_german_credit_probit",
+      "category": "unsupported_custom_jvp",
+      "reason": "Model calls jax.scipy.special.log_ndtr which lowers to an unsupported custom_jvp_call in from_numpyro().",
+      "error_pattern": "unsupported custom_jvp_call",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_lorenz_bridge",
+      "category": "concat_axis_unsupported",
+      "reason": "Model concatenates latents_0 and latents_rest along axis 0 via jnp.concatenate not supported by from_numpyro().",
+      "error_pattern": "jnp.concatenate along axis 0 is not supported",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_pymc_mmm",
+      "category": "unnamed_contracting_dim",
+      "reason": "Model computes X_lag_0 @ (alpha[0] ** lags) without named contracting dimensions in from_numpyro().",
+      "error_pattern": "matrix product requires operands with named contracting dimensions",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_semi_supervised_hmm",
+      "category": "jax_control_flow",
+      "reason": "Model runs HMM forward algorithm via jax.lax.scan which from_numpyro() rejects.",
+      "error_pattern": "primitive 'scan' is not supported",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_six_nations_rugby",
+      "category": "closure_constant_dims",
+      "reason": "Model indexes team arrays with closure-captured integer index vectors lacking named dims in from_numpyro().",
+      "error_pattern": "constant array of shape (60,) does not match dims ()",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_synthetic_irt",
+      "category": "closure_constant_dims",
+      "reason": "Model indexes student/question arrays with closure-captured integer index vectors lacking named dims in from_numpyro().",
+      "error_pattern": "constant array of shape (30012,) does not match dims ()",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_synthetic_lgcp",
+      "category": "unsupported_jax_primitive",
+      "reason": "Model triggers JAX primitive 'transpose' inside Matern-3/2 Cholesky / MVN graph not supported by from_numpyro().",
+      "error_pattern": "unsupported JAX primitive 'transpose'",
+      "tracking_ref": "numenomics:import-numpyro"
+    },
+    {
+      "importer": "import-numpyro",
+      "corpus": "v09_pymc_jax",
+      "case_id": "v09_ucb_admit_glmm",
+      "category": "unsupported_jax_primitive",
+      "reason": "Model computes (scale_tril @ z.T).T using JAX primitive 'transpose' not supported by from_numpyro().",
+      "error_pattern": "unsupported JAX primitive 'transpose'",
+      "tracking_ref": "numenomics:import-numpyro"
+    }
+  ]
+}

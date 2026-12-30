@@ -80,7 +80,18 @@ test("the source panel shows both languages, their files and the parity check", 
   assert.match(html, /data-copy="num"[\s\S]*data-copy="stan"/);
   assert.match(html, /Open in Playground/);
   assert.match(html, /16 probes, <code>propto=False<\/code>, <code>jacobian=True<\/code>/);
-  assert.match(Source.panel(row("friends_hmm_regime"), bundle), /changed after its last recorded BridgeStan check/);
+  const staleBundle = {
+    ...bundle,
+    models: {
+      ...bundle.models,
+      friends_hmm_regime: {
+        ...bundle.models.friends_hmm_regime,
+        parity: { ...bundle.models.friends_hmm_regime.parity, stale: true },
+      },
+    },
+  };
+  assert.match(Source.panel(row("friends_hmm_regime"), staleBundle), /changed after its last recorded BridgeStan check/);
+  assert.doesNotMatch(Source.panel(row("friends_hmm_regime"), bundle), /changed after its last recorded BridgeStan check/);
   const stanOnly = Source.panel(row("friends_pk_ode_hier"), bundle);
   assert.equal(stanOnly.match(/<pre /g).length, 1);
   assert.doesNotMatch(stanOnly, /Open in Playground/);
