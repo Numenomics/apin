@@ -2063,6 +2063,17 @@ def test_r2_p1_2_retry_enforces_monotonic_deadline_and_eval_budget() -> None:
         assert res_expired["status"] == "timeout"
         assert seen_isolated_timeouts == []
 
+    # 5. Pre-first-attempt deadline exhaustion returns status == "timeout" (never "crash")!
+    ticks = iter([100.0, 140.0])  # start_mono=100.0, deadline=130.0, pre-attempt-0 clock()=140.0 -> expired!
+    out_pre = co._run_reactive_retry_peer(
+        "cmdstan_diag_e", cell, cb_wall, Path("m.stan"), Path("d.json"),
+        attempt_runner=lambda *a, **kw: pytest.fail("must not launch attempt 0 after deadline"),
+        clock=lambda: next(ticks),
+    )
+    assert out_pre["status"] == "timeout"
+    assert out_pre["draws"] is None
+    assert out_pre["diagnostics"]["n_attempts"] == 0
+
 
 def test_r2_p1_3_nutpie_and_retry_timing_exact_algebraic_identities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2129,8 +2140,25 @@ def test_r2_p1_3_nutpie_and_retry_timing_exact_algebraic_identities(
     assert out["wall_seconds"] == pytest.approx(25.0)
     assert out["sample_seconds"] == pytest.approx(25.0)
     assert out["total_seconds"] == pytest.approx(32.0)
-    assert out["total_seconds"] == pytest.approx(out["compile_seconds"] + out["wall_seconds"])
-    assert out["total_seconds"] == pytest.approx(out["diagnostics"]["cumulative_wall_s"])
+    assert out["total_seconds"] == out["compile_seconds"] + out["wall_seconds"]
+    assert out["total_seconds"] == out["diagnostics"]["cumulative_wall_s"]
+
+    # 3. Exact bit-for-bit `==` identity even on binary-inexact floats (0.1, 0.2, 0.3)!
+    ulp_attempts = [
+        {"status": "ok", "draws": good_draws, "compile_seconds": 0.1, "wall_seconds": 0.2, "evals": 100, "divergences": 3, "max_treedepth_pct": 0.0},
+        {"status": "ok", "draws": good_draws, "compile_seconds": 0.2, "wall_seconds": 0.3, "evals": 200, "divergences": 1, "max_treedepth_pct": 0.0},
+        {"status": "ok", "draws": good_draws, "compile_seconds": 0.3, "wall_seconds": 0.1, "evals": 300, "divergences": 0, "max_treedepth_pct": 0.0},
+    ]
+    ulp_idx = {"i": 0}
+
+    def runner_ulp(*a, **kw):
+        row = ulp_attempts[ulp_idx["i"]]
+        ulp_idx["i"] += 1
+        return row
+
+    out_ulp = co._run_reactive_retry_peer("numpyro", cell, cb, stan, tmp_path / "d.json", attempt_runner=runner_ulp)
+    assert out_ulp["total_seconds"] == out_ulp["compile_seconds"] + out_ulp["wall_seconds"]
+    assert out_ulp["total_seconds"] == out_ulp["diagnostics"]["cumulative_wall_s"]
 
 
 def test_r2_p1_4_rejects_transposed_extra_vars_and_extra_hmm_rows() -> None:

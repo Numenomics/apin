@@ -1950,6 +1950,7 @@ def _run_reactive_retry_peer(
     last_raw: dict[str, Any] | None = None
     last_total_wall_s = 0.0
     last_sample_wall_s = 0.0
+    budget_exhausted_before_attempt = False
 
     for attempt_idx in range(5):
         eff_ta = 0.80 if cur_ta is None else float(cur_ta)
@@ -1965,6 +1966,8 @@ def _run_reactive_retry_peer(
         if remaining_s <= 0.0 or (attempt_idx > 0 and remaining_s < RETRY_MIN_REMAINING_SECONDS):
             if retry_history:
                 retry_history[-1]["stop_reason"] = "budget_exhausted"
+            else:
+                budget_exhausted_before_attempt = True
             break
 
         remaining_peer_evals = 0
@@ -2008,7 +2011,7 @@ def _run_reactive_retry_peer(
         total_wall_s = setup_s + wall_s
         cumulative_setup_s += setup_s
         cumulative_sample_wall_s += wall_s
-        cumulative_wall_s += total_wall_s
+        cumulative_wall_s = float(cumulative_setup_s) + float(cumulative_sample_wall_s)
 
         raw_ev = raw.get("evals")
         if raw_ev is None:
@@ -2130,21 +2133,36 @@ def _run_reactive_retry_peer(
         hist_entry["trigger"] = "ladder_exhausted"
         break
 
-    final = dict(accepted if accepted is not None else (last_raw or {"status": "crash", "error": "retry produced no attempts"}))
+    if accepted is not None:
+        final = dict(accepted)
+    elif last_raw is not None:
+        final = dict(last_raw)
+    elif budget_exhausted_before_attempt:
+        final = {
+            "status": "timeout",
+            "draws": None,
+            "divergences": None,
+            "error": f"retry budget exhausted before attempt 0 ({total_budget_s:.1f}s)",
+        }
+    else:
+        final = {"status": "crash", "draws": None, "divergences": None, "error": "retry produced no attempts"}
     single_final_wall_s = accepted_total_wall_s if accepted is not None else last_total_wall_s
     single_final_sample_wall_s = accepted_sample_wall_s if accepted is not None else last_sample_wall_s
     if final.get("status") not in _NON_APPLICABLE_STATUSES:
-        final["compile_seconds"] = float(cumulative_setup_s)
-        final["wall_seconds"] = float(cumulative_sample_wall_s)
-        final["sample_seconds"] = float(cumulative_sample_wall_s)
-        final["total_seconds"] = float(cumulative_setup_s + cumulative_sample_wall_s)
+        compile_s_tot = float(cumulative_setup_s)
+        wall_s_tot = float(cumulative_sample_wall_s)
+        cumulative_wall_s = compile_s_tot + wall_s_tot
+        final["compile_seconds"] = compile_s_tot
+        final["wall_seconds"] = wall_s_tot
+        final["sample_seconds"] = wall_s_tot
+        final["total_seconds"] = cumulative_wall_s
         final["evals"] = int(cumulative_evals) if all_evals_present else None
         diag = dict(final.get("diagnostics") or {}) if isinstance(final.get("diagnostics"), Mapping) else {}
         diag.update(
             single_final_wall_s=float(single_final_wall_s),
             single_final_sample_wall_s=float(single_final_sample_wall_s),
-            cumulative_setup_s=float(cumulative_setup_s),
-            cumulative_wall_s=float(cumulative_wall_s),
+            cumulative_setup_s=compile_s_tot,
+            cumulative_wall_s=cumulative_wall_s,
             n_attempts=len(retry_history),
             retry_history=retry_history,
         )
