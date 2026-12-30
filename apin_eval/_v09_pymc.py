@@ -50,21 +50,35 @@ def build_pymc_model(
                 X_lag[c, lag:, lag] = x_sc[: T - lag, c]
         lags = np.arange(l_max, dtype=np.float64)
 
-        with pm.Model() as model:
+        with pm.Model(
+            coords={
+                "T": range(T),
+                "C_ch": range(2),
+                "K_ctrl": range(int(C.shape[1])),
+                "K_four": range(int(F.shape[1])),
+                "L": range(l_max),
+            }
+        ) as model:
+            X_lag_0_d = pm.Data("X_lag_0", X_lag[0], dims=("T", "L"))
+            X_lag_1_d = pm.Data("X_lag_1", X_lag[1], dims=("T", "L"))
+            C_d = pm.Data("C", C, dims=("T", "K_ctrl"))
+            F_d = pm.Data("F", F, dims=("T", "K_four"))
+            lags_d = pm.Data("lags", lags, dims="L")
+            prior_sigma_d = pm.Data("prior_sigma", prior_sigma, dims="C_ch")
             intercept = pm.Normal("intercept", mu=0.5, sigma=0.2, **kw)
-            alpha = pm.Beta("adstock_alpha", alpha=1.0, beta=3.0, shape=2, **kw)
-            lam = pm.Gamma("saturation_lam", alpha=3.0, beta=1.0, shape=2, **kw)
-            beta = pm.HalfNormal("saturation_beta", sigma=prior_sigma, shape=2, **kw)
-            gamma_c = pm.Normal("gamma_control", mu=0.0, sigma=0.05, shape=3, **kw)
-            gamma_f = pm.Laplace("gamma_fourier", mu=0.0, b=0.2, shape=4, **kw)
+            alpha = pm.Beta("adstock_alpha", alpha=1.0, beta=3.0, dims="C_ch", **kw)
+            lam = pm.Gamma("saturation_lam", alpha=3.0, beta=1.0, dims="C_ch", **kw)
+            beta = pm.HalfNormal("saturation_beta", sigma=prior_sigma_d, dims="C_ch", **kw)
+            gamma_c = pm.Normal("gamma_control", mu=0.0, sigma=0.05, dims="K_ctrl", **kw)
+            gamma_f = pm.Laplace("gamma_fourier", mu=0.0, b=0.2, dims="K_four", **kw)
             sigma = pm.HalfNormal("sigma", sigma=6.0, **kw)
 
-            a0 = pt.dot(X_lag[0], alpha[0] ** lags)
-            a1 = pt.dot(X_lag[1], alpha[1] ** lags)
+            a0 = pt.dot(X_lag_0_d, alpha[0] ** lags_d)
+            a1 = pt.dot(X_lag_1_d, alpha[1] ** lags_d)
             m0 = beta[0] * pt.tanh(0.5 * lam[0] * a0)
             m1 = beta[1] * pt.tanh(0.5 * lam[1] * a1)
-            mu = intercept + m0 + m1 + pt.dot(C, gamma_c) + pt.dot(F, gamma_f)
-            pm.Normal("y", mu=mu, sigma=sigma, observed=y_s)
+            mu = intercept + m0 + m1 + pt.dot(C_d, gamma_c) + pt.dot(F_d, gamma_f)
+            pm.Normal("y", mu=mu, sigma=sigma, observed=y_s, dims="T")
 
         def to_point(th: np.ndarray) -> dict[str, Any]:
             return {
@@ -90,13 +104,21 @@ def build_pymc_model(
         m_per = int(data["m_periodic"])
         period = float(data["period"])
 
-        with pm.Model() as model:
+        with pm.Model(
+            coords={
+                "N": range(len(y)),
+                "M_tr": range(m_tr),
+                "M_per": range(m_per),
+                "M_sin": range(m_per - 1),
+                "Dow": range(6),
+            }
+        ) as model:
             amp_tr = pm.HalfNormal("amplitude_trend", sigma=1.0, **kw)
             ls_tr = pm.LogNormal("ls_trend", mu=ls_tr_mu, sigma=1.0, **kw)
             cov_tr = amp_tr * pm.gp.cov.ExpQuad(1, ls=ls_tr)
             gp_tr = pm.gp.HSGP(m=[m_tr], c=c_tr, cov_func=cov_tr)
             phi_tr, sqrt_psd_tr = gp_tr.prior_linearized(X=x_col)
-            b_tr = pm.Normal("beta_trend", mu=0.0, sigma=1.0, shape=m_tr, **kw)
+            b_tr = pm.Normal("beta_trend", mu=0.0, sigma=1.0, dims="M_tr", **kw)
             f_tr = pt.dot(phi_tr, sqrt_psd_tr * b_tr)
 
             amp_yr = pm.HalfNormal("amplitude_year_periodic", sigma=1.0, **kw)
@@ -104,14 +126,14 @@ def build_pymc_model(
             cov_yr = pm.gp.cov.Periodic(1, period=period, ls=ls_yr)
             gp_yr = pm.gp.HSGPPeriodic(m=m_per, scale=amp_yr, cov_func=cov_yr)
             (phi_cos, phi_sin), psd_yr = gp_yr.prior_linearized(X=x_col)
-            b_cos = pm.Normal("beta_year_cos", mu=0.0, sigma=1.0, shape=m_per, **kw)
-            b_sin = pm.Normal("beta_year_sin", mu=0.0, sigma=1.0, shape=m_per - 1, **kw)
+            b_cos = pm.Normal("beta_year_cos", mu=0.0, sigma=1.0, dims="M_per", **kw)
+            b_sin = pm.Normal("beta_year_sin", mu=0.0, sigma=1.0, dims="M_sin", **kw)
             f_yr = pt.dot(phi_cos, psd_yr * b_cos) + pt.dot(phi_sin[:, 1:], psd_yr[1:] * b_sin)
 
-            b_dow_nm = pm.Normal("b_dow_no_monday", mu=0.0, sigma=1.0, shape=6, **kw)
+            b_dow_nm = pm.Normal("b_dow_no_monday", mu=0.0, sigma=1.0, dims="Dow", **kw)
             b_dow = pt.concatenate([pt.zeros(1), b_dow_nm])
             sigma = pm.HalfNormal("sigma", sigma=0.5, **kw)
-            pm.Normal("y", mu=f_tr + f_yr + b_dow[dow], sigma=sigma, observed=y)
+            pm.Normal("y", mu=f_tr + f_yr + b_dow[dow], sigma=sigma, observed=y, dims="N")
 
         def to_point(th: np.ndarray) -> dict[str, Any]:
             return {
@@ -135,17 +157,19 @@ def build_pymc_model(
         home_score = np.asarray(data["home_score"], dtype=np.int64)
         away_score = np.asarray(data["away_score"], dtype=np.int64)
 
-        with pm.Model() as model:
+        with pm.Model(coords={"T": range(T), "N": range(len(home_score))}) as model:
+            home_idx_d = pm.Data("home_idx", home_idx, dims="N")
+            away_idx_d = pm.Data("away_idx", away_idx, dims="N")
             home = pm.Normal("home", mu=0.0, sigma=1.0, **kw)
             sd_att = pm.HalfNormal("sd_att", sigma=2.0, **kw)
             sd_def = pm.HalfNormal("sd_def", sigma=2.0, **kw)
             intercept = pm.Normal("intercept", mu=3.0, sigma=1.0, **kw)
-            atts_star = pm.Normal("atts_star", mu=0.0, sigma=sd_att, shape=T, **kw)
-            defs_star = pm.Normal("defs_star", mu=0.0, sigma=sd_def, shape=T, **kw)
+            atts_star = pm.Normal("atts_star", mu=0.0, sigma=sd_att, dims="T", **kw)
+            defs_star = pm.Normal("defs_star", mu=0.0, sigma=sd_def, dims="T", **kw)
             atts = atts_star - pt.mean(atts_star)
             defs = defs_star - pt.mean(defs_star)
-            pm.Poisson("home_points", mu=pt.exp(intercept + home + atts[home_idx] + defs[away_idx]), observed=home_score)
-            pm.Poisson("away_points", mu=pt.exp(intercept + atts[away_idx] + defs[home_idx]), observed=away_score)
+            pm.Poisson("home_points", mu=pt.exp(intercept + home + atts[home_idx_d] + defs[away_idx_d]), observed=home_score, dims="N")
+            pm.Poisson("away_points", mu=pt.exp(intercept + atts[away_idx_d] + defs[home_idx_d]), observed=away_score, dims="N")
 
         def to_point(th: np.ndarray) -> dict[str, Any]:
             return {
@@ -187,12 +211,13 @@ def build_pymc_model(
         y = np.asarray(data["y"], dtype=np.int64)
         P = int(data["P"])
 
-        with pm.Model() as model:
+        with pm.Model(coords={"N": range(len(y)), "P": range(P)}) as model:
+            X_d = pm.Data("X", X, dims=("N", "P"))
             g_scale = pm.Gamma("global_scale", alpha=0.5, beta=0.5, **kw)
-            loc_scales = pm.Gamma("local_scales", alpha=0.5, beta=0.5, shape=P, **kw)
-            u_w = pm.Normal("unscaled_weights", mu=0.0, sigma=1.0, shape=P, **kw)
+            loc_scales = pm.Gamma("local_scales", alpha=0.5, beta=0.5, dims="P", **kw)
+            u_w = pm.Normal("unscaled_weights", mu=0.0, sigma=1.0, dims="P", **kw)
             w = u_w * loc_scales * g_scale
-            pm.Bernoulli("y", logit_p=pt.dot(X, w), observed=y)
+            pm.Bernoulli("y", logit_p=pt.dot(X_d, w), observed=y, dims="N")
 
         def to_point(th: np.ndarray) -> dict[str, Any]:
             return {
@@ -208,11 +233,12 @@ def build_pymc_model(
         at_bats = np.asarray(data["at_bats"], dtype=np.int64)
         hits = np.asarray(data["hits"], dtype=np.int64)
 
-        with pm.Model() as model:
+        with pm.Model(coords={"N": range(N)}) as model:
+            at_bats_d = pm.Data("at_bats", at_bats, dims="N")
             m = pm.Uniform("m", lower=0.0, upper=1.0, **kw)
             kappa = pm.Pareto("kappa", alpha=1.5, m=1.0, **kw)
-            phi = pm.Beta("phi", alpha=m * kappa, beta=(1.0 - m) * kappa, shape=N, **kw)
-            pm.Binomial("hits", n=at_bats, p=phi, observed=hits)
+            phi = pm.Beta("phi", alpha=m * kappa, beta=(1.0 - m) * kappa, dims="N", **kw)
+            pm.Binomial("hits", n=at_bats_d, p=phi, observed=hits, dims="N")
 
         def to_point(th: np.ndarray) -> dict[str, Any]:
             return {"m": float(th[0]), "kappa": float(th[1]), "phi": th[2 : 2 + N]}
@@ -370,12 +396,14 @@ def build_pymc_model(
         q_ids = np.asarray(data["question_ids"], dtype=np.int64)
         correct = np.asarray(data["correct"], dtype=np.int64)
 
-        with pm.Model() as model:
+        with pm.Model(coords={"S": range(n_s), "Q": range(n_q), "N": range(len(correct))}) as model:
+            s_ids_d = pm.Data("student_ids", s_ids, dims="N")
+            q_ids_d = pm.Data("question_ids", q_ids, dims="N")
             mean_ab = pm.Normal("mean_student_ability", mu=0.75, sigma=1.0, **kw)
-            stud_ab = pm.Normal("centered_student_ability", mu=0.0, sigma=1.0, shape=n_s, **kw)
-            q_diff = pm.Normal("question_difficulty", mu=0.0, sigma=1.0, shape=n_q, **kw)
-            logits = stud_ab[s_ids] - q_diff[q_ids] + mean_ab
-            pm.Bernoulli("correct", logit_p=logits, observed=correct)
+            stud_ab = pm.Normal("centered_student_ability", mu=0.0, sigma=1.0, dims="S", **kw)
+            q_diff = pm.Normal("question_difficulty", mu=0.0, sigma=1.0, dims="Q", **kw)
+            logits = stud_ab[s_ids_d] - q_diff[q_ids_d] + mean_ab
+            pm.Bernoulli("correct", logit_p=logits, observed=correct, dims="N")
 
         def to_point(th: np.ndarray) -> dict[str, Any]:
             return {
@@ -394,16 +422,19 @@ def build_pymc_model(
         mean_log_int = float(data["mean_log_intensity"])
         eye_N = np.eye(N, dtype=np.float64)
 
-        with pm.Model() as model:
+        with pm.Model(coords={"N": range(N)}) as model:
+            dist_mat_d = pm.Data("dist_mat", dist_mat, dims=("N", "N"))
+            log_extents_d = pm.Data("log_extents", log_extents, dims="N")
+            eye_N_d = pm.Data("eye_N", eye_N, dims=("N", "N"))
             amp = pm.LogNormal("amplitude", mu=-1.0, sigma=0.5, **kw)
             ls = pm.LogNormal("length_scale", mu=-1.0, sigma=1.0, **kw)
             a = amp + 0.001
             ell = ls + 0.001
-            u = SQRT_3 * dist_mat / ell
-            K = (a * a) * (1.0 + u) * pt.exp(-u) + 1e-6 * eye_N
+            u = SQRT_3 * dist_mat_d / ell
+            K = (a * a) * (1.0 + u) * pt.exp(-u) + 1e-6 * eye_N_d
             L = pt.linalg.cholesky(K)
-            log_int = pm.MvNormal("log_intensity", mu=np.full(N, mean_log_int), chol=L, **kw)
-            pm.Poisson("counts", mu=pt.exp(log_extents + log_int), observed=counts)
+            log_int = pm.MvNormal("log_intensity", mu=np.full(N, mean_log_int), chol=L, dims="N", **kw)
+            pm.Poisson("counts", mu=pt.exp(log_extents_d + log_int), observed=counts, dims="N")
 
         def to_point(th: np.ndarray) -> dict[str, Any]:
             return {

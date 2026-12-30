@@ -513,7 +513,7 @@
       "case_id": "friends_hmm_regime",
       "model": "friends_hmm_regime",
       "stan_sha256": "d7c815488e7e93a1",
-      "num_sha256": "db466ae3238c3e0f",
+      "num_sha256": "16cbc592a86a30a2",
       "data_sha256": "0a9988dbeb269b76",
       "unc_dim": 42,
       "native_reduced_dim": 42,
@@ -521,10 +521,10 @@
       "c_trunc_nats": 0.0,
       "tol": 1e-10,
       "n_probes": 8,
-      "max_lp_abs_err": 4.547473508864641e-13,
-      "max_lp_rel_err": 3.78518822382825e-16,
-      "max_grad_abs_err": 3.888089850079268e-11,
-      "max_grad_rel_err": 8.155803718194222e-14,
+      "max_lp_abs_err": 2.0463630789890885e-12,
+      "max_lp_rel_err": 1.7176449242347962e-15,
+      "max_grad_abs_err": 3.865352482534945e-11,
+      "max_grad_rel_err": 8.108108959608292e-14,
       "max_theta_err": 0.0,
       "native_fd_max_rel_err": null,
       "native_vs_bb_max_err": 0.0,
@@ -535,7 +535,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `vector literal` on line 23: `.num` has no `[a, b]` or `{a, b}` literal; pass the values as data",
       "passed": true,
-      "elapsed_s": 82.489
+      "elapsed_s": 2.328
     },
     {
       "case_id": "friends_weibull_survival",
