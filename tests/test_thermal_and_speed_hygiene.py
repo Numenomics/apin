@@ -309,13 +309,159 @@ def test_main_file_is_spawnable_and_parse_cpu_ids_arg(
         assert tt._main_file_is_spawnable() is False
 
     assert tt._parse_cpu_ids_arg(None) is None
-    assert tt._parse_cpu_ids_arg("  ") is None
     assert tt._parse_cpu_ids_arg("0,2,4,6") == [0, 2, 4, 6]
     assert tt._parse_cpu_ids_arg("0-2,6,2") == [0, 1, 2, 6]
-    with pytest.raises(ValueError):
-        tt._parse_cpu_ids_arg("3-1")
-    with pytest.raises(ValueError):
-        tt._parse_cpu_ids_arg("-1")
+    for bad_cpus in ("", "  ", ",", "0,,2", "0,", ",0", "3-1", "-1", "a-b", "0-1-2", "foo"):
+        with pytest.raises(ValueError):
+            tt._parse_cpu_ids_arg(bad_cpus)
+
+
+def test_steady_state_prewarm_cli_and_api_reject_malformed_args(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sys_mock = tmp_path / "no_sys"
+
+    # CLI rejects malformed --cpus and non-finite / negative --seconds with non-zero exit code.
+    bad_cli_invocations = [
+        ["--cpus", "", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", ",", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "0,,2", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "3-1", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "-1", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "a-b", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "0", "--seconds", "nan", "--sys-root", str(sys_mock)],
+        ["--cpus", "0", "--seconds", "inf", "--sys-root", str(sys_mock)],
+        ["--cpus", "0", "--seconds", "-inf", "--sys-root", str(sys_mock)],
+        ["--cpus", "0", "--seconds", "-1", "--sys-root", str(sys_mock)],
+    ]
+    for argv in bad_cli_invocations:
+        with pytest.raises(SystemExit) as exc_info:
+            tt.main(argv)
+        assert exc_info.value.code != 0
+        _ = capsys.readouterr()
+
+    # Python API also rejects negative/non-finite seconds and empty/negative explicit cpu_ids.
+    for bad_sec in (float("nan"), float("inf"), float("-inf"), -0.5, -1.0):
+        with pytest.raises(ValueError, match="finite non-negative"):
+            tt.run_steady_state_prewarm([0], seconds=bad_sec, sys_root=sys_mock)
+    with pytest.raises(ValueError, match="empty"):
+        tt.run_steady_state_prewarm([], seconds=0.0, sys_root=sys_mock)
+    with pytest.raises(ValueError, match="negative CPU id"):
+        tt.run_steady_state_prewarm([-1], seconds=0.0, sys_root=sys_mock)
+
+
+def test_steady_state_prewarm_recursion_guard_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "__main__", SimpleNamespace(__file__="<stdin>"))
+    monkeypatch.setenv(tt._PREWARM_SUBPROCESS_ENV_GUARD, "1")
+
+    popen_called = False
+
+    def fail_if_popen(*args: Any, **kwargs: Any) -> Any:
+        nonlocal popen_called
+        popen_called = True
+        raise AssertionError("subprocess.Popen must not be called when recursion guard is set")
+
+    monkeypatch.setattr(tt.subprocess, "Popen", fail_if_popen)
+
+    with pytest.raises(RuntimeError, match="already inside delegated subprocess"):
+        tt.run_steady_state_prewarm([0], seconds=0.1, sys_root=tmp_path / "no_sys")
+    with pytest.raises(RuntimeError, match="refusing recursive"):
+        tt._run_steady_state_prewarm_subprocess((0,), 0.1, sys_root=tmp_path / "no_sys")
+    assert popen_called is False
+
+
+def test_steady_state_prewarm_subprocess_timeout_and_interrupt_kill_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_popen = subprocess.Popen
+    seen_start_new_session: list[bool] = []
+    seen_env_guards: list[str | None] = []
+
+    def _wait_for_pid_file(path: Path, deadline_s: float = 5.0) -> int:
+        end = time.monotonic() + deadline_s
+        while time.monotonic() < end:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8").strip()
+                if text.isdigit():
+                    return int(text)
+            time.sleep(0.02)
+        raise AssertionError(f"grandchild PID file {path} was not written in time")
+
+    def _pid_is_gone(pid: int, deadline_s: float = 2.0) -> bool:
+        end = time.monotonic() + deadline_s
+        while time.monotonic() < end:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.02)
+        return False
+
+    # 1. Timeout path: child spawns a SIGTERM-ignoring grandchild in the same process group.
+    #    Bounded wait must time out, SIGTERM/SIGKILL the entire process group, reap child, and raise RuntimeError.
+    gc_pid_timeout = tmp_path / "gc_timeout.pid"
+    sleeper_script = (
+        "import pathlib, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "gc = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+        f"pathlib.Path({str(gc_pid_timeout)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n"
+    )
+    spawned_procs: list[subprocess.Popen[str]] = []
+
+    def fake_popen_timeout(cmd: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        seen_start_new_session.append(bool(kwargs.get("start_new_session")))
+        seen_env_guards.append((kwargs.get("env") or {}).get(tt._PREWARM_SUBPROCESS_ENV_GUARD))
+        proc = real_popen([sys.executable, "-c", sleeper_script], **kwargs)
+        spawned_procs.append(proc)
+        _wait_for_pid_file(gc_pid_timeout)
+        return proc
+
+    monkeypatch.setattr(tt.subprocess, "Popen", fake_popen_timeout)
+    with pytest.raises(RuntimeError, match="timed out"):
+        tt._run_steady_state_prewarm_subprocess(
+            (0,), 0.1, sys_root=tmp_path / "no_sys", timeout_s=0.15
+        )
+    assert seen_start_new_session == [True]
+    assert seen_env_guards == ["1"]
+    assert spawned_procs[-1].poll() is not None
+    assert _pid_is_gone(int(gc_pid_timeout.read_text(encoding="utf-8").strip()))
+
+    # 2. Interruption path (KeyboardInterrupt during communicate): entire process group including
+    #    grandchild must be terminated and KeyboardInterrupt re-raised cleanly.
+    gc_pid_interrupt = tmp_path / "gc_interrupt.pid"
+    sleeper_interrupt = (
+        "import pathlib, signal, subprocess, sys, time\n"
+        "gc = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+        f"pathlib.Path({str(gc_pid_interrupt)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n"
+    )
+    interrupt_procs: list[subprocess.Popen[str]] = []
+
+    def fake_popen_interrupt(cmd: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        seen_start_new_session.append(bool(kwargs.get("start_new_session")))
+        proc = real_popen([sys.executable, "-c", sleeper_interrupt], **kwargs)
+        interrupt_procs.append(proc)
+        _wait_for_pid_file(gc_pid_interrupt)
+
+        def raise_kb(*_a: Any, **_kw: Any) -> tuple[str, str]:
+            raise KeyboardInterrupt("simulated ctrl-c")
+
+        proc.communicate = raise_kb  # type: ignore[method-assign]
+        return proc
+
+    monkeypatch.setattr(tt.subprocess, "Popen", fake_popen_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="simulated ctrl-c"):
+        tt._run_steady_state_prewarm_subprocess(
+            (0,), 0.1, sys_root=tmp_path / "no_sys", timeout_s=5.0
+        )
+    assert seen_start_new_session == [True, True]
+    assert interrupt_procs[-1].poll() is not None
+    assert _pid_is_gone(int(gc_pid_interrupt.read_text(encoding="utf-8").strip()))
 
 
 def test_steady_state_prewarm_cli_python_c_and_stdin_heredoc(tmp_path: Path) -> None:
