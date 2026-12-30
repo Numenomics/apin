@@ -133,8 +133,8 @@ CheckStatus = Literal["pass", "unsupported", "mismatch", "error", "skipped"]
 
 
 _ABS_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.:/-])"
-    r"(?:/(?:home|Users|tmp|var|private|opt|usr|etc|root|mnt|srv|run)/[^\s'\",;)\]}]+"
+    r"(?<![A-Za-z0-9_.:/\\-])"
+    r"(?:/[^\s'\",;)\]}:/]+(?:/[^\s'\",;)\]}:/]+)+"
     r"|[A-Za-z]:\\[^\s'\",;)\]}]+)"
 )
 
@@ -257,7 +257,7 @@ class BackendParityRow:
     max_lp_rel_err: float | None = None
     max_grad_rel_err: float | None = None
     max_theta_err: float | None = None
-    c_trunc_nats: float = 0.0
+    c_trunc_nats: float | None = 0.0
     n_points: int = 0
     tol: float = DEFAULT_PARITY_TOL
     error: str | None = None
@@ -877,7 +877,7 @@ def verify_stan_receipts_integrity(
                 max_lp_rel_err=lp_rel,
                 max_grad_rel_err=g_rel,
                 max_theta_err=th_err,
-                c_trunc_nats=c_nats if c_nats is not None else 0.0,
+                c_trunc_nats=c_nats,
                 n_points=int(r.get("n_probes", 0)),
                 tol=tol,
                 source="receipt",

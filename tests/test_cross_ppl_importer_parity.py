@@ -272,20 +272,23 @@ def test_malformed_receipt_fields_serialize_with_allow_nan_false(tmp_path: Path)
     assert report.backend_rows[0].max_lp_rel_err is None
     assert report.backend_rows[0].max_grad_rel_err is None
     assert report.backend_rows[0].max_theta_err is None
+    assert report.backend_rows[0].c_trunc_nats is None
     rendered = json.dumps(report.to_json(), allow_nan=False)
     parsed = json.loads(rendered)
     assert parsed["backend_rows"][0]["max_lp_rel_err"] is None
     assert parsed["backend_rows"][0]["max_grad_rel_err"] is None
     assert parsed["backend_rows"][0]["max_theta_err"] is None
+    assert parsed["backend_rows"][0]["c_trunc_nats"] is None
 
 
 def test_failure_reports_redact_absolute_paths_in_json_and_markdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P2 #5 regression: missing absolute receipt paths and binding error paths are redacted in JSON & Markdown."""
+    """P2 #5 regression: any multi-segment POSIX absolute path is redacted while URLs & repo paths survive."""
     missing_receipts = tmp_path / "secret_workstation_dir" / "parity_receipts.json"
     fake_binding_err = BrokenOptionalBindingError(
-        "broken numenomics Python binding (workspace): failed loading /home/alice/private_env/lib/_numenomics.so"
+        "broken numenomics Python binding (workspace): failed loading /home/alice/private_env/lib/_numenomics.so "
+        "and /workspace/alice/private/file (see https://github.com/Numenomics/apin and models/num/blr.num)"
     )
     monkeypatch.setattr(ip, "resolve_runtime_tools", lambda **_kw: (_ for _ in ()).throw(fake_binding_err))
 
@@ -301,10 +304,13 @@ def test_failure_reports_redact_absolute_paths_in_json_and_markdown(
 
     for rendered in (raw_json, raw_md):
         assert "/home/alice" not in rendered
+        assert "/workspace/alice/private/file" not in rendered
         assert "secret_workstation_dir" not in rendered
         assert str(tmp_path) not in rendered
         assert str(Path.home()) not in rendered
         assert "<redacted-path>" in rendered
+        assert "https://github.com/Numenomics/apin" in rendered
+        assert "models/num/blr.num" in rendered
 
 
 def test_stan_receipts_reject_contradictory_or_invalid_ported_fields(tmp_path: Path) -> None:
