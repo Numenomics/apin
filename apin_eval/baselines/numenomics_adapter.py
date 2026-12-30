@@ -115,6 +115,10 @@ DIAGNOSTIC_SUMMARY_FIELDS: tuple[str, ...] = (
     "jax_execution_mode",
     "jax_pmap_fallback",
     "tempering_mode",
+    "single_final_wall_s",
+    "cumulative_wall_s",
+    "n_attempts",
+    "retry_history",
 )
 THREAD_ENV_VARS: tuple[str, ...] = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "RAYON_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 

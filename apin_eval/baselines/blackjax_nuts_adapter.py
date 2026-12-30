@@ -43,8 +43,14 @@ def _strip_static_nuts_params(params: Any) -> Any:
     return params
 
 
-def _window_adaptation_kwargs(fn: Any, *, is_mass_matrix_diagonal: bool, target_accept_prob: float) -> dict[str, Any]:
-    """Forward `is_mass_matrix_diagonal` and `target_acceptance_rate` when supported by `window_adaptation`."""
+def _window_adaptation_kwargs(
+    fn: Any,
+    *,
+    is_mass_matrix_diagonal: bool,
+    target_accept_prob: float,
+    max_tree_depth: int,
+) -> dict[str, Any]:
+    """Forward `is_mass_matrix_diagonal`, `target_acceptance_rate`, and `max_num_doublings` to `window_adaptation`."""
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -56,6 +62,8 @@ def _window_adaptation_kwargs(fn: Any, *, is_mass_matrix_diagonal: bool, target_
         kw["is_mass_matrix_diagonal"] = bool(is_mass_matrix_diagonal)
     if "target_acceptance_rate" in pnames or has_var_kw:
         kw["target_acceptance_rate"] = float(target_accept_prob)
+    if "max_num_doublings" in pnames or has_var_kw:
+        kw["max_num_doublings"] = int(max_tree_depth)
     return kw
 
 
@@ -102,6 +110,7 @@ def run_blackjax_nuts(
     target_accept_prob: float = 0.8,
     is_mass_matrix_diagonal: bool = True,
     max_tree_depth: int = 10,
+    init_radius: float = 2.0,
     init_max_tries: int = 100,
 ) -> JaxPeerRun:
     """Gate `logp` against `reference_lp_grad` (when provided), then run BlackJAX window-adapted NUTS."""
@@ -160,6 +169,7 @@ def run_blackjax_nuts(
             blackjax.window_adaptation,
             is_mass_matrix_diagonal=bool(is_mass_matrix_diagonal),
             target_accept_prob=float(target_accept_prob),
+            max_tree_depth=int(max_tree_depth),
         )
         nuts_static_kw = _nuts_kernel_kwargs(blackjax.nuts, max_tree_depth=int(max_tree_depth))
         td_step_thresh = ((1 << int(max_tree_depth)) - 1) if int(max_tree_depth) >= 2 else 2
@@ -204,7 +214,7 @@ def run_blackjax_nuts(
             n_chains=n,
             dim=int(dim),
             seed=int(seed),
-            radius=2.0,
+            radius=float(init_radius),
             max_tries=int(init_max_tries),
         )
         init_positions = jnp.asarray(init_np, dtype=jnp.float64)

@@ -431,6 +431,49 @@ def _trace_phase_costs(trace, *, cores=1):
     return costs
 
 
+def _nutpie_sample_extra_kwargs(
+    sample_fn: Any,
+    *,
+    low_rank: bool = False,
+    target_accept: float | None = None,
+    maxdepth: int | None = None,
+    init_radius: float | None = None,
+) -> dict[str, Any]:
+    """Resolve version-safe optional kwargs (`low_rank`, `target_accept`, `maxdepth`, `init_radius`) for `nutpie.sample`."""
+    try:
+        sig = inspect.signature(sample_fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = False
+
+    extra: dict[str, Any] = {}
+    if low_rank:
+        if "low_rank_modified_mass_matrix" in params:
+            extra["low_rank_modified_mass_matrix"] = True
+        elif "adaptation" in params:
+            extra["adaptation"] = "low_rank"
+        elif has_var_kw:
+            extra["low_rank_modified_mass_matrix"] = True
+        else:
+            raise RuntimeError(
+                "installed `nutpie.sample` supports neither `low_rank_modified_mass_matrix` nor `adaptation='low_rank'`"
+            )
+    if target_accept is not None:
+        if "target_accept" in params or has_var_kw:
+            extra["target_accept"] = float(target_accept)
+    if maxdepth is not None:
+        if "maxdepth" in params or has_var_kw:
+            extra["maxdepth"] = int(maxdepth)
+        elif "max_treedepth" in params:
+            extra["max_treedepth"] = int(maxdepth)
+    if init_radius is not None:
+        if "init_radius" in params:
+            extra["init_radius"] = float(init_radius)
+    return extra
+
+
 def run_metered_stan_peer(
     peer: Any,
     *,
@@ -445,6 +488,10 @@ def run_metered_stan_peer(
     cores: int = 1,
     real_so: Path | str | None = None,
     bridgestan_module: Any | None = None,
+    low_rank: bool = False,
+    target_accept: float | None = None,
+    maxdepth: int | None = None,
+    init_radius: float | None = None,
 ) -> MeteredSampleResult:
     """Sample a Stan bundle with a nutpie-family peer whose model library is the meter.
 
@@ -485,6 +532,15 @@ def run_metered_stan_peer(
         sample_kw["tune"] = int(tune)
     if draws is not None:
         sample_kw["draws"] = int(draws)
+    sample_kw.update(
+        _nutpie_sample_extra_kwargs(
+            peer.sample,
+            low_rank=low_rank,
+            target_accept=target_accept,
+            maxdepth=maxdepth,
+            init_radius=init_radius,
+        )
+    )
     t1 = time.perf_counter()
     trace = peer.sample(compiled, **sample_kw)
     sample_s = time.perf_counter() - t1
@@ -534,24 +590,34 @@ def _scoped_stan_threads(cores: int) -> Iterator[None]:
             os.environ["STAN_NUM_THREADS"] = prev
 
 
-def _extract_walnutpie_divergences(result: Any) -> int | None:
-    """Extract divergences from a walnutpie result only when actually exposed; never fabricate 0."""
+def _extract_walnutpie_divergences(result: Any, *, expected_chains: int | None = None) -> int | None:
+    """Extract divergences from a walnutpie result only when ALL chains expose valid counts; never fabricate 0."""
     import numpy as np
 
     if result is None:
         return None
     for attr in ("divergences", "num_divergent", "n_divergent"):
         val = getattr(result, attr, None)
-        if val is not None and not isinstance(val, bool):
+        if isinstance(val, (int, float, np.number)) and not isinstance(val, bool) and np.isfinite(val):
             return int(val)
-    if isinstance(result, (list, tuple)) and result:
+    if isinstance(result, (list, tuple)):
+        chain_objs = result
+    else:
+        maybe_chains = getattr(result, "chains", None)
+        chain_objs = maybe_chains if isinstance(maybe_chains, (list, tuple)) else ()
+    if chain_objs:
+        if expected_chains is not None and len(chain_objs) != int(expected_chains):
+            return None
         for attr in ("divergences", "num_divergent", "n_divergent"):
-            vals = [getattr(o, attr, None) for o in result]
-            if any(v is not None and not isinstance(v, bool) for v in vals):
-                return int(sum(int(v or 0) for v in vals))
-        if all(hasattr(o, "get") and hasattr(o, "raw_parameters") for o in result):
-            if all("divergent__" in getattr(o, "raw_parameters", ()) for o in result):
-                return int(sum(np.sum(np.asarray(o.get("divergent__")) > 0) for o in result))
+            vals = [getattr(o, attr, None) for o in chain_objs]
+            if vals and all(
+                isinstance(v, (int, float, np.number)) and not isinstance(v, bool) and np.isfinite(v)
+                for v in vals
+            ):
+                return int(sum(int(v) for v in vals))
+        if all(hasattr(o, "get") and hasattr(o, "raw_parameters") for o in chain_objs):
+            if all("divergent__" in getattr(o, "raw_parameters", ()) for o in chain_objs):
+                return int(sum(np.sum(np.asarray(o.get("divergent__")) > 0) for o in chain_objs))
     return None
 
 
@@ -622,8 +688,8 @@ def _run_walnuts_metered(
         per_chain.append(arr[:, -len(names):] if arr.shape[1] > len(names) else arr)
     n = min(a.shape[0] for a in per_chain)
     x = np.stack([a[:n] for a in per_chain])
-    # Report divergences only when walnutpie actually exposes them; never hardcode 0.
-    divergences = _extract_walnutpie_divergences(outs)
+    # Report divergences only when ALL chains expose valid counts; never hardcode 0.
+    divergences = _extract_walnutpie_divergences(outs, expected_chains=chains)
     phase_kw: dict[str, Any] = {}
     phase_agg = sum if int(cores) <= 1 else max
     for field_name, attrs in (
@@ -635,19 +701,28 @@ def _run_walnuts_metered(
             if vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in vals):
                 phase_kw[field_name] = float(phase_agg(float(v) for v in vals))
                 break
-    for attr in ("max_treedepth_hits", "maxdepth_reached", "n_max_treedepth"):
-        vals = [getattr(o, attr, None) for o in outs]
-        if any(v is not None and not isinstance(v, bool) for v in vals):
-            hits = int(
-                sum(
-                    int(np.sum(np.asarray(v) > 0)) if np.ndim(v) > 0 else int(v or 0)
-                    for v in vals
-                    if v is not None
+    expected_ok = (chains is None) or (len(outs) == int(chains))
+    if expected_ok and outs:
+        def _valid_td(v: Any) -> bool:
+            if v is None or isinstance(v, bool):
+                return False
+            if np.ndim(v) == 0:
+                return isinstance(v, (int, float, np.number)) and bool(np.isfinite(v))
+            arr = np.asarray(v)
+            return arr.size > 0 and bool(np.all(np.isfinite(arr)))
+
+        for attr in ("max_treedepth_hits", "maxdepth_reached", "n_max_treedepth"):
+            vals = [getattr(o, attr, None) for o in outs]
+            if vals and all(_valid_td(v) for v in vals):
+                hits = int(
+                    sum(
+                        int(np.sum(np.asarray(v) > 0)) if np.ndim(v) > 0 else int(v)
+                        for v in vals
+                    )
                 )
-            )
-            n_post = int(x.shape[0] * x.shape[1])
-            phase_kw["max_treedepth_hits"] = hits
-            if n_post > 0:
-                phase_kw["max_treedepth_pct"] = round(100.0 * hits / n_post, 4)
-            break
+                n_post = int(x.shape[0] * x.shape[1])
+                phase_kw["max_treedepth_hits"] = hits
+                if n_post > 0:
+                    phase_kw["max_treedepth_pct"] = round(100.0 * hits / n_post, 4)
+                break
     return MeteredSampleResult(x, names, meter.ledger(), compile_s, sample_s, divergences, **phase_kw)

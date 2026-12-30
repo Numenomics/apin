@@ -27,6 +27,7 @@ from apin_eval import eval_orchestrator as co
 
 CPU_DEFAULT_PEERS: tuple[str, ...] = (
     "nutpie",
+    "nutpie_low_rank",
     "walnutpie",
     "cmdstan_diag_e",
     "cmdstan_dense_e",
@@ -145,19 +146,29 @@ def _seed_diag_clean_for_silent_fail(
     s_clean: Any,
     s_rhat: Any,
     s_divs: Any,
+    *,
+    divs_unreported: bool = False,
 ) -> bool:
-    """Return True iff an individual seed has clean diagnostics (diag_clean not False, R-hat <= 1.01, divs == 0)."""
-    if s_clean is False:
+    """Return True iff an individual seed has affirmative clean diagnostics for silent_fail.
+
+    Requires `not divs_unreported`, `s_clean is True`, finite `s_rhat <= 1.01`, AND a real
+    non-None divergence count `s_divs == 0`. Missing divergence evidence or `s_clean is None`
+    never qualifies as a verified silent failure.
+    """
+    if divs_unreported or s_clean is not True:
         return False
     has_rhat = isinstance(s_rhat, (int, float)) and not isinstance(s_rhat, bool) and math.isfinite(s_rhat)
-    if s_rhat is not None and not has_rhat:
+    if not has_rhat or s_rhat > 1.01:
         return False
-    if has_rhat and s_rhat > 1.01:
+    if (
+        s_divs is None
+        or isinstance(s_divs, bool)
+        or not isinstance(s_divs, (int, float))
+        or not math.isfinite(s_divs)
+        or s_divs != 0
+    ):
         return False
-    if s_divs is not None:
-        if isinstance(s_divs, bool) or not isinstance(s_divs, (int, float)) or not math.isfinite(s_divs) or s_divs != 0:
-            return False
-    return (s_clean is True) or has_rhat
+    return True
 
 
 def _seed_failed_accuracy(
@@ -278,7 +289,9 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
                     s_divs = divs_list[idx] if idx < len(divs_list) else None
                     if _seed_failed_accuracy(
                         s_rung, s_rel, s_bess, has_rung=(idx < len(rung_list))
-                    ) and _seed_diag_clean_for_silent_fail(s_clean, s_rhat, s_divs):
+                    ) and _seed_diag_clean_for_silent_fail(
+                        s_clean, s_rhat, s_divs, divs_unreported=divs_unreported
+                    ):
                         silent_seed_indices.append(idx)
                 if silent_seed_indices:
                     first = silent_seed_indices[0]
@@ -307,16 +320,20 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
                                 if isinstance(flag_rhat, (int, float)) and math.isfinite(flag_rhat)
                                 else None
                             ),
-                            "divs": 0 if flag_divs is None else int(flag_divs),
+                            "divs": None if flag_divs is None else int(flag_divs),
                             "reliability": v.get("reliability"),
                             "silent_fail_seeds": silent_seed_indices,
                         }
                     )
             elif (
-                rhat is not None
+                not divs_unreported
+                and rhat is not None
                 and math.isfinite(rhat)
                 and rhat <= 1.01
-                and (divs is None or divs == 0)
+                and divs is not None
+                and not isinstance(divs, bool)
+                and math.isfinite(divs)
+                and divs == 0
                 and bess is not None
                 and (bess <= 15.0 or v.get("reliability") == "silent_fail")
             ):
@@ -327,7 +344,7 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
                         "access_contract": contract,
                         "bias_ess": round(float(bess), 2),
                         "max_rhat": round(float(rhat), 4),
-                        "divs": 0 if divs is None else int(divs),
+                        "divs": int(divs),
                         "reliability": v.get("reliability"),
                     }
                 )

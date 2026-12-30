@@ -707,14 +707,30 @@ def judge_run(verdict: RunVerdict, diagnostics: Mapping[str, Any]) -> RunVerdict
     """Combine the accuracy of a completed run with its `run_diagnostics`.
 
     A run that did not converge is `flagged` even when it is accurate, because nobody without
-    the reference could rely on it. Divergences alone do not overrule measured accuracy, but an
-    inaccurate run that reports them did not fail silently. The measured rung stays as it is.
+    the reference could rely on it. Divergences alone do not overrule measured accuracy.
+    An inaccurate completed run is classified as `"silent_fail"` ONLY with affirmative clean
+    diagnostics (`diag_clean is True`, divergences not unreported, and `divergences == 0` when
+    a divergence count is present); missing or failed diagnostics (`diag_clean is None` or
+    `False`, or `divs_unreported=True`) are classified as `"flagged"`, never `"silent_fail"`.
     """
     if verdict.status != "ok":
         return verdict
     accurate = verdict.reliability == "ok"
-    warned = diagnostics.get("converged") is False or (not accurate and diagnostics.get("diag_clean") is False)
-    return replace(verdict, reliability="flagged") if warned else verdict
+    if accurate:
+        return replace(verdict, reliability="flagged") if diagnostics.get("converged") is False else verdict
+    diag_clean = diagnostics.get("diag_clean")
+    divs_unreported = diagnostics.get("divs_unreported") is True
+    divs = diagnostics.get("divergences")
+    has_clean_divs = (
+        not divs_unreported
+        and (
+            (isinstance(divs, (int, float)) and not isinstance(divs, bool) and math.isfinite(divs) and divs == 0)
+            or ("pareto_k" in diagnostics and diagnostics.get("pareto_k") is not None)
+            or ("divergences" not in diagnostics)
+        )
+    )
+    affirmative_clean = (diag_clean is True) and has_clean_divs
+    return verdict if affirmative_clean else replace(verdict, reliability="flagged")
 
 
 def raw_importance_split_reference_risk(f_hat, f_a, log_w_a, f_b, log_w_b, log_c0):
@@ -1115,7 +1131,7 @@ class RefereeV2:
             stats, z = self._stats(x, w)
             f_means = self.functionals.means(z, w)
         except (ValueError, FloatingPointError) as exc:
-            return RunVerdict("invalid", 0, empty_stats, no_pass, 0, 0, None, "silent_fail", str(exc))
+            return RunVerdict("invalid", 0, empty_stats, no_pass, 0, 0, None, "error", str(exc))
 
         passes: dict[str, bool] = {}
         n_rung = 0

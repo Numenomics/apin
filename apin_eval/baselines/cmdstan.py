@@ -307,6 +307,7 @@ def run_cmdstan_baseline(
     metric: str = "diag_e",
     adapt_delta: float | None = None,
     max_treedepth: int | None = None,
+    init_radius: float | None = None,
     save_warmup: bool = False,
     cmdstan_path: str | Path | None = None,
     prebuilt_binary: str | Path | None = None,
@@ -339,6 +340,7 @@ def run_cmdstan_baseline(
             ("metric", metric),
             ("adapt_delta", "default(0.8)" if adapt_delta is None else f"{float(adapt_delta):g}"),
             ("max_treedepth", "default(10)" if max_treedepth is None else str(int(max_treedepth))),
+            ("init_radius", "default(2)" if init_radius is None else f"{float(init_radius):g}"),
             ("save_warmup", "1" if save_warmup else "0"),
         ),
     )
@@ -404,6 +406,8 @@ def run_cmdstan_baseline(
                 "output",
                 f"file={out_prefix}",
             ]
+            if init_radius is not None:
+                run_cmd.append(f"init={float(init_radius):g}")
             if stan_threads:
                 run_cmd.append(f"num_threads={int(cpu_cores_pinned)}")
             if data_file is not None:

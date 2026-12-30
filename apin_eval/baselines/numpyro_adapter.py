@@ -134,6 +134,7 @@ def run_numpyro_nuts(
     cpu_cores_pinned: int = 1,
     target_accept_prob: float = 0.8,
     max_tree_depth: int = 10,
+    init_radius: float = 2.0,
     init_max_tries: int = 100,
 ) -> JaxPeerRun:
     """Run NumPyro NUTS via either idiomatic `model=` or `potential_fn = -logp`.
@@ -184,6 +185,7 @@ def run_numpyro_nuts(
             ("xla_host_device_count_requested", str(jax_env["requested_device_count"])),
             ("target_accept_prob", str(float(target_accept_prob))),
             ("max_tree_depth", str(int(max_tree_depth))),
+            ("init_radius", str(float(init_radius))),
             ("interface", "native_model" if model is not None else "potential_fn"),
         ),
     )
@@ -241,7 +243,7 @@ def run_numpyro_nuts(
             }
             init_to_uniform = getattr(infer, "init_to_uniform", None)
             if callable(init_to_uniform):
-                nuts_kw["init_strategy"] = init_to_uniform(radius=2.0)
+                nuts_kw["init_strategy"] = init_to_uniform(radius=float(init_radius))
             kernel = infer.NUTS(model, **nuts_kw)
         else:
             kernel = infer.NUTS(
@@ -267,7 +269,7 @@ def run_numpyro_nuts(
                 n_chains=n_chains,
                 dim=int(dim),
                 seed=int(seed),
-                radius=2.0,
+                radius=float(init_radius),
                 max_tries=int(init_max_tries),
             )
             init = init_pts if n_chains > 1 else init_pts[0]

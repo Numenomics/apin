@@ -23,7 +23,7 @@ import numpy as np
 
 from ..contracts import AccessContract, RunSubmission
 from . import BaselineProtocolMetadata, TimingPolicy
-from ._meter import _flatten_posterior, _select_posterior_draws, _trace_phase_costs
+from ._meter import _flatten_posterior, _nutpie_sample_extra_kwargs, _select_posterior_draws, _trace_phase_costs
 
 
 class NutpieUnavailableError(RuntimeError):
@@ -426,10 +426,26 @@ def _metered_run(
     cpu_cores_pinned: int,
     git_sha: str | None,
     bridgestan_module: Any | None,
+    low_rank: bool = False,
+    target_accept: float | None = None,
+    maxdepth: int | None = None,
+    init_radius: float | None = None,
 ) -> MeteredPeerRun:
     from ._meter import ApinMeter, run_metered_stan_peer
 
     budget_evals = 0 if max_evals is None else max(0, int(max_evals))
+    extra_meta: list[tuple[str, str]] = [
+        ("mode", "metered_bridgestan_c_abi"),
+        ("max_evals", str(budget_evals)),
+    ]
+    if low_rank:
+        extra_meta.append(("adaptation", "low_rank"))
+    if target_accept is not None:
+        extra_meta.append(("target_accept", f"{float(target_accept):g}"))
+    if maxdepth is not None:
+        extra_meta.append(("maxdepth", str(int(maxdepth))))
+    if init_radius is not None:
+        extra_meta.append(("init_radius", f"{float(init_radius):g}"))
     protocol = BaselineProtocolMetadata(
         adapter=adapter,
         access_contract="whitebox",
@@ -439,7 +455,7 @@ def _metered_run(
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile="cpu-1" if int(cpu_cores_pinned) == 1 else "cpu-N",
         parent_clock_used=True,
-        extra=(("mode", "metered_bridgestan_c_abi"), ("max_evals", str(budget_evals))),
+        extra=tuple(extra_meta),
     )
     t0 = time.perf_counter()
     try:
@@ -456,6 +472,10 @@ def _metered_run(
             cores=cpu_cores_pinned,
             real_so=real_so,
             bridgestan_module=bridgestan_module,
+            low_rank=low_rank,
+            target_accept=target_accept,
+            maxdepth=maxdepth,
+            init_radius=init_radius,
         )
     except Exception as exc:
         wall = time.perf_counter() - t0
@@ -525,6 +545,10 @@ def run_nutpie_metered_stan(
     cpu_cores_pinned: int = 1,
     nutpie_module: Any | None = None,
     bridgestan_module: Any | None = None,
+    low_rank: bool = False,
+    target_accept: float | None = None,
+    maxdepth: int | None = None,
+    init_radius: float | None = None,
 ) -> MeteredPeerRun:
     """Run nutpie on a Stan bundle through `libapin_meter.so` (`StanLibrary` = the meter).
 
@@ -534,7 +558,7 @@ def run_nutpie_metered_stan(
     """
     nutpie = nutpie_module if nutpie_module is not None else _import_nutpie()
     return _metered_run(
-        "nutpie",
+        "nutpie_low_rank" if low_rank else "nutpie",
         nutpie,
         case_id=case_id,
         stan_file=stan_file,
@@ -551,6 +575,10 @@ def run_nutpie_metered_stan(
         cpu_cores_pinned=cpu_cores_pinned,
         git_sha=None,
         bridgestan_module=bridgestan_module,
+        low_rank=low_rank,
+        target_accept=target_accept,
+        maxdepth=maxdepth,
+        init_radius=init_radius,
     )
 
 
@@ -569,6 +597,10 @@ def run_pymc_nutpie(
     cpu_cores_pinned: int = 1,
     nutpie_module: Any | None = None,
     extract_draws_fn: Callable[[Any], np.ndarray] | None = None,
+    low_rank: bool = False,
+    target_accept: float | None = None,
+    maxdepth: int | None = None,
+    init_radius: float | None = None,
 ) -> dict[str, Any]:
     """Compile a PyMC model with `nutpie.compile_pymc_model` and sample via `nutpie.sample`.
 
@@ -607,6 +639,15 @@ def run_pymc_nutpie(
             sample_kw["tune"] = int(tune)
         if draws is not None:
             sample_kw["draws"] = int(draws)
+        sample_kw.update(
+            _nutpie_sample_extra_kwargs(
+                nutpie.sample,
+                low_rank=low_rank,
+                target_accept=target_accept,
+                maxdepth=maxdepth,
+                init_radius=init_radius,
+            )
+        )
 
         t_s0 = time.perf_counter()
         trace = nutpie.sample(compiled, **sample_kw)

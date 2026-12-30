@@ -296,10 +296,10 @@ def test_secret_never_serialized_and_rungs_capped(referees: dict[str, RefereeV2]
     assert set(ref.summary_json()["null"]["thresholds"]) == {str(n) for n in ref.ladder}
     tgt = targets["gauss_2d"]
     rng = np.random.default_rng(3)
-    # Duplicating draws to exceed N is invalid (silent_fail), never a higher rung.
+    # Duplicating draws to exceed N is invalid (loud error, never silent_fail) and never a higher rung.
     dup = np.vstack([tgt.sample_exact(rng, N)] * 2)  # type: ignore[attr-defined]
     v = ref.evaluate_run(dup)
-    assert v.status == "invalid" and v.n_rel == 0 and v.reliability == "silent_fail"
+    assert v.status == "invalid" and v.n_rel == 0 and v.reliability == "error"
     # Chain-major (C, N, D) input is accepted and capped at N.
     v3 = ref.evaluate_run(tgt.sample_exact(rng, N).reshape(4, N // 4, 2))  # type: ignore[attr-defined]
     assert v3.status == "ok" and v3.n_rel <= N
@@ -320,7 +320,7 @@ def test_weighted_runs_and_conformal_threshold(referees: dict[str, RefereeV2], t
     for k in ("T1_location", "T4_mmd2", "T5_domain"):
         assert v_eq.stats[k] == pytest.approx(v_none.stats[k], rel=1e-9, abs=1e-12)
     bad = ref.evaluate_run(x, np.full(N, np.nan))
-    assert bad.status == "invalid" and bad.reliability == "silent_fail"
+    assert bad.status == "invalid" and bad.reliability == "error"
     assert conformal_threshold(np.arange(1.0, 51.0), 0.99) == math.inf  # ceil(51 * 0.99) = 51 > 50
     assert conformal_threshold(np.arange(1.0, 201.0), 0.99) == 199.0
 

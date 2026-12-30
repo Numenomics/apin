@@ -42,7 +42,7 @@ import time
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -58,9 +58,10 @@ RUN_SCHEMA = "apin.run.v1"
 DRIFT_LIMIT = 0.05
 RUN_JSON_MAX_BYTES = 400_000
 DEFAULT_COLAB_BIN = Path.home() / ".local" / "bin" / "colab"
-BASELINE_METHODS: tuple[str, ...] = ("nutpie", "walnutpie", "pathfinder", "numpyro", "blackjax_nuts", "blackjax_smc")
+BASELINE_METHODS: tuple[str, ...] = ("nutpie", "nutpie_low_rank", "walnutpie", "pathfinder", "numpyro", "blackjax_nuts", "blackjax_smc")
 PEER_METHODS: tuple[str, ...] = (
     "nutpie",
+    "nutpie_low_rank",
     "walnutpie",
     "cmdstan_diag_e",
     "cmdstan_dense_e",
@@ -71,10 +72,31 @@ PEER_METHODS: tuple[str, ...] = (
     "stanli",
 )
 # Track 1 native-PPL peers (zero Stan / BridgeStan requirement) plus legacy explicit-only peers.
-_TRACK1_PEERS: tuple[str, ...] = ("pymc_nutpie",)
+_TRACK1_PEERS: tuple[str, ...] = ("pymc_nutpie", "pymc_nutpie_low_rank")
 _LEGACY_CPU_PEERS: tuple[str, ...] = ("cmdstan_pathfinder",)
 # Only these adapters pass peer_max_evals to the BridgeStan meter.
-_CAPPED_PEERS = frozenset({"nutpie", "walnutpie"})
+_CAPPED_PEERS = frozenset({"nutpie", "nutpie_low_rank", "walnutpie"})
+# Base NUTS peers that support strictly self-diagnostic Reactive Practitioner Retry (`<base>_retry`).
+_RETRY_BASE_METHODS = frozenset({
+    "cmdstan_diag_e",
+    "cmdstan_dense_e",
+    "nutpie",
+    "nutpie_low_rank",
+    "numpyro",
+    "blackjax_nuts",
+    "pymc_nutpie",
+    "pymc_nutpie_low_rank",
+})
+RETRY_DEFAULT_MAX_SECONDS = 600.0
+RETRY_MIN_REMAINING_SECONDS = 15.0
+
+
+def _retry_base_method(m: str) -> str | None:
+    if m.endswith("_retry"):
+        base = m[:-6]
+        if base in _RETRY_BASE_METHODS:
+            return base
+    return None
 DEFAULT_N_CHAINS = 4
 DEFAULT_SOTA_N_DRAWS = 4000
 DEFAULT_THREADS = 1
@@ -322,7 +344,12 @@ def make_plan(
     if int(bud["n_chains"]) < 1 or int(bud["threads"]) < 1:
         raise ValueError(f"budget n_chains and threads must be >= 1, got {bud['n_chains']} / {bud['threads']}")
     if int(bud["peer_max_evals"]) > 0:
-        uncapped = sorted(set(methods).intersection((*PEER_METHODS, *_TRACK1_PEERS, *_LEGACY_CPU_PEERS)) - _CAPPED_PEERS)
+        known_peers = set((*PEER_METHODS, *_TRACK1_PEERS, *_LEGACY_CPU_PEERS))
+        uncapped = sorted(
+            m
+            for m in methods
+            if ((_retry_base_method(m) or m) in known_peers) and ((_retry_base_method(m) or m) not in _CAPPED_PEERS)
+        )
         if uncapped:
             raise ValueError(
                 f"peer_max_evals cannot be enforced for {', '.join(uncapped)}. "
@@ -690,6 +717,18 @@ class RefereeCache:
                 self._refs[case_id] = get_posteriordb_target(case_id).referee(
                     int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), self.n_null,
                 )
+            elif case_id.startswith("v09_"):
+                from .v09_pymc_jax import load_v09_referee
+
+                self._refs[case_id] = load_v09_referee(
+                    case_id,
+                    int(self.plan["n_draws"]),
+                    bench_secret(self.plan["plan_id"]),
+                    seed=17,
+                    n_null=self.n_null,
+                    ref_dir=self.plan.get("v09_ref_dir"),
+                    shared_reference=not _uses_block_references(self.plan),
+                )
             elif is_friends_case(case_id) or has_reference_pool(case_id):
                 self._refs[case_id] = load_or_bootstrap_friends_referee(
                     case_id,
@@ -720,6 +759,15 @@ class RefereeCache:
             return self._get_private_target(cid).block_references(ref, n)
         if cid in ALL_PDB_CASE_IDS:
             return get_posteriordb_target(cid).block_references(ref, n)
+        if cid.startswith("v09_"):
+            from .v09_pymc_jax import load_v09_reference_pool
+
+            pool = load_v09_reference_pool(cid, ref_dir=self.plan.get("v09_ref_dir"))
+            if pool is None:
+                raise FileNotFoundError(
+                    f"{cid}: no v09_pymc_jax reference pool found (set APIN_V09_REF_DIR or plan['v09_ref_dir'])"
+                )
+            return ref.block_references(n, pool_b=pool["pool_b"])
         if has_reference_pool(cid):
             pool = load_friends_reference_pool(cid, ref_dir=self.plan.get("friends_ref_dir"))
             return ref.block_references(n, pool_b=pool["pool_b"])
@@ -962,7 +1010,13 @@ def _numenomics_mode(m: str) -> bool | None:
 
 
 def is_peer_method(m: str) -> bool:
-    return m in PEER_METHODS or m in _TRACK1_PEERS or m in _LEGACY_CPU_PEERS or _is_numenomics_method(m)
+    return (
+        m in PEER_METHODS
+        or m in _TRACK1_PEERS
+        or m in _LEGACY_CPU_PEERS
+        or _retry_base_method(m) is not None
+        or _is_numenomics_method(m)
+    )
 
 
 class pinned_to:
@@ -1125,8 +1179,11 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
     seed = int(req["seed"])
     peer_max_evals = int(req["peer_max_evals"])
     package_defaults = bool(req.get("package_defaults", False))
+    req_target_accept = float(req["target_accept"]) if req.get("target_accept") is not None else None
+    req_max_treedepth = int(req["max_treedepth"]) if req.get("max_treedepth") is not None else None
+    req_init_radius = float(req["init_radius"]) if req.get("init_radius") is not None else None
 
-    if m == "pymc_nutpie":
+    if m in ("pymc_nutpie", "pymc_nutpie_low_rank"):
         from .baselines.nutpie_adapter import run_pymc_nutpie
 
         data = json.loads(data_file.read_text(encoding="utf-8")) if (data_file is not None and data_file.is_file()) else None
@@ -1140,13 +1197,18 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             seed=seed,
             run_id=cell_seed,
             cpu_cores_pinned=threads,
+            low_rank=(m == "pymc_nutpie_low_rank"),
+            target_accept=req_target_accept,
+            maxdepth=req_max_treedepth,
+            init_radius=req_init_radius,
         )
 
     if m in _CAPPED_PEERS:
         from .baselines import nutpie_adapter, walnutpie_adapter
 
-        fn = nutpie_adapter.run_nutpie_metered_stan if m == "nutpie" else walnutpie_adapter.run_walnutpie_metered_stan
-        if m == "nutpie":
+        is_nutpie_family = m in ("nutpie", "nutpie_low_rank")
+        fn = nutpie_adapter.run_nutpie_metered_stan if is_nutpie_family else walnutpie_adapter.run_walnutpie_metered_stan
+        if is_nutpie_family:
             # Match the standard practitioner schedule (4 x (1,000 warmup + 1,000 draws))
             # across nutpie, CmdStan, Stanli, and NumPyro; nutpie's upstream default is
             # 6 x (400 + 1,000), which is only used if `nutpie_package_defaults=True`.
@@ -1160,6 +1222,14 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             peer_chains = n_chains
             peer_draws = draws_per_chain
             peer_tune = None if package_defaults else warmup
+        extra_call_kw: dict[str, Any] = {}
+        if is_nutpie_family:
+            extra_call_kw.update(
+                low_rank=(m == "nutpie_low_rank"),
+                target_accept=req_target_accept,
+                maxdepth=req_max_treedepth,
+                init_radius=req_init_radius,
+            )
         r = fn(
             case_id=case_id,
             stan_file=stan_file,
@@ -1172,6 +1242,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             seed=seed,
             run_id=cell_seed,
             cpu_cores_pinned=threads,
+            **extra_call_kw,
         )
         from .baselines._meter import total_metered_evals
 
@@ -1291,6 +1362,9 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                     seed=seed,
                     run_id=cell_seed,
                     cpu_cores_pinned=threads,
+                    target_accept_prob=0.8 if req_target_accept is None else req_target_accept,
+                    max_tree_depth=10 if req_max_treedepth is None else req_max_treedepth,
+                    init_radius=2.0 if req_init_radius is None else req_init_radius,
                 )
             else:
                 u_target = _jax_lane.jax_bundle_logp(case_id, data)
@@ -1310,6 +1384,9 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                         seed=seed,
                         run_id=cell_seed,
                         cpu_cores_pinned=threads,
+                        target_accept_prob=0.8 if req_target_accept is None else req_target_accept,
+                        max_tree_depth=10 if req_max_treedepth is None else req_max_treedepth,
+                        init_radius=2.0 if req_init_radius is None else req_init_radius,
                     )
                 else:
                     from .baselines.blackjax_smc_adapter import run_blackjax_smc
@@ -1354,6 +1431,9 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                     seed=seed,
                     run_id=cell_seed,
                     cpu_cores_pinned=threads,
+                    target_accept_prob=0.8 if req_target_accept is None else req_target_accept,
+                    max_tree_depth=10 if req_max_treedepth is None else req_max_treedepth,
+                    init_radius=2.0 if req_init_radius is None else req_init_radius,
                 )
             elif m == "blackjax_nuts":
                 from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
@@ -1369,6 +1449,9 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                     seed=seed,
                     run_id=cell_seed,
                     cpu_cores_pinned=threads,
+                    target_accept_prob=0.8 if req_target_accept is None else req_target_accept,
+                    max_tree_depth=10 if req_max_treedepth is None else req_max_treedepth,
+                    init_radius=2.0 if req_init_radius is None else req_init_radius,
                 )
             else:
                 from .baselines.blackjax_smc_adapter import run_blackjax_smc
@@ -1489,6 +1572,9 @@ def _run_isolated_inproc_peer(
     cmd_override: Sequence[str] | None = None,
     stan_target: Any = None,
     plan_private_pack: Mapping[str, Any] | None = None,
+    target_accept: float | None = None,
+    max_treedepth: int | None = None,
+    init_radius: float | None = None,
 ) -> dict[str, Any]:
     """Run an in-process baseline in a child process group so parent OS timeout kills stalled native code."""
     repo_root = Path(__file__).resolve().parents[1]
@@ -1544,6 +1630,9 @@ def _run_isolated_inproc_peer(
                     "is_stan_target": bool(stan_target is not None or cell.case_id in ALL_PDB_CASE_IDS or cell.case_id.startswith("priv_")),
                     "param_names": list(stan_target.param_names) if stan_target is not None else None,
                     "plan_private_pack_ctx": {"private_pack": dict(plan_private_pack)} if plan_private_pack else None,
+                    "target_accept": target_accept,
+                    "max_treedepth": max_treedepth,
+                    "init_radius": init_radius,
                 }
             ),
             encoding="utf-8",
@@ -1748,6 +1837,211 @@ def _extract_worker_provenance(
     return git_sha, worker_sha
 
 
+def _self_max_rhat(draws: Any) -> float | None:
+    """Compute own split max-R-hat strictly from an attempt's draws (zero reference access)."""
+    if draws is None:
+        return None
+    try:
+        arr = np.asarray(draws, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim != 3 or arr.shape[0] < 2 or arr.shape[1] < 4 or arr.size == 0 or not np.isfinite(arr).all():
+        return None
+    from .diagnostics import rank_normalized_split_rhat
+
+    rh = float(rank_normalized_split_rhat(arr).max_rhat)
+    return rh if math.isfinite(rh) else None
+
+
+def _run_reactive_retry_peer(
+    base_method: str,
+    cell: Cell,
+    cb: CellBudget,
+    stan_file: Path,
+    data_file: Path,
+    *,
+    plan: Mapping[str, Any] | None = None,
+    attempt_runner: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run strictly self-diagnostic Reactive Practitioner Retry (`<base>_retry`) on a NUTS peer.
+
+    Inspects ONLY each attempt's own diagnostics (`status`, `wall_seconds`, `divergences`,
+    `max_treedepth_pct`, own split `max_rhat` computed on that attempt's draws) — ZERO access
+    to `RefereeCache` or ground truth.
+
+    Ladder:
+    - Attempt 0: documented defaults (`target_accept=0.80, max_treedepth=10, init_radius=default`).
+    - Fast crash (`status in ('crash', 'error')` with `wall_s < 5.0`): retry with `init_radius=0.5`.
+    - Max-treedepth saturation (`max_treedepth_pct >= 5.0` and `divergences in (None, 0)`):
+      retry with `target_accept=0.80, max_treedepth=12`.
+    - Divergences (`divergences > 0`) or non-convergence (`max_rhat > 1.05`):
+      retry with `target_accept=0.95, max_treedepth=10`, then if still `divergences > 0` or
+      `max_rhat > 1.05`, escalate to `target_accept=0.99, max_treedepth=12`.
+    - Cumulative wall-clock cap defaults to `600s` (or configured `peer_timeout_seconds` /
+      `max_seconds` when positive); stops cleanly if remaining budget `< 15s`.
+    """
+    runner = attempt_runner if attempt_runner is not None else _run_peer
+    if cb.peer_timeout_seconds > 0.0 and math.isfinite(cb.peer_timeout_seconds):
+        total_budget_s = float(cb.peer_timeout_seconds)
+    elif cb.max_seconds > 0.0 and math.isfinite(cb.max_seconds):
+        total_budget_s = float(cb.max_seconds)
+    else:
+        total_budget_s = float(RETRY_DEFAULT_MAX_SECONDS)
+
+    # Active knobs: Attempt 0 uses package defaults (None overrides -> 0.80 / 10 / default).
+    cur_ta: float | None = None
+    cur_td: int | None = None
+    cur_init: float | None = None
+    tried_configs: set[tuple[float, int, float | None]] = set()
+    retry_history: list[dict[str, Any]] = []
+    cumulative_wall_s = 0.0
+    first_compile_s: float | None = None
+    all_evals_present = True
+    cumulative_evals = 0
+    accepted: dict[str, Any] | None = None
+    accepted_wall_s = 0.0
+    last_raw: dict[str, Any] | None = None
+    last_wall_s = 0.0
+
+    for attempt_idx in range(5):
+        eff_ta = 0.80 if cur_ta is None else float(cur_ta)
+        eff_td = 10 if cur_td is None else int(cur_td)
+        cfg_key = (round(eff_ta, 4), eff_td, None if cur_init is None else round(float(cur_init), 4))
+        if cfg_key in tried_configs:
+            break
+        tried_configs.add(cfg_key)
+
+        remaining_s = total_budget_s - cumulative_wall_s
+        if attempt_idx > 0 and remaining_s < RETRY_MIN_REMAINING_SECONDS:
+            if retry_history:
+                retry_history[-1]["stop_reason"] = "budget_exhausted"
+            break
+
+        attempt_cb = replace(cb, peer_timeout_seconds=max(1.0, remaining_s))
+        raw = runner(
+            base_method,
+            cell,
+            attempt_cb,
+            stan_file,
+            data_file,
+            plan=plan,
+            target_accept=cur_ta,
+            max_treedepth=cur_td,
+            init_radius=cur_init,
+        )
+        status = str(raw.get("status", "crash"))
+        wall_s = float(raw.get("wall_seconds") or 0.0)
+        if not math.isfinite(wall_s) or wall_s < 0.0:
+            wall_s = 0.0
+        cumulative_wall_s += wall_s
+        if first_compile_s is None and raw.get("compile_seconds") is not None:
+            first_compile_s = float(raw["compile_seconds"])
+        raw_ev = raw.get("evals")
+        if raw_ev is None:
+            all_evals_present = False
+        else:
+            cumulative_evals += int(raw_ev)
+
+        divs_raw = raw.get("divergences")
+        divs = int(divs_raw) if isinstance(divs_raw, (int, float)) and not isinstance(divs_raw, bool) and math.isfinite(divs_raw) else None
+        td_pct_raw = raw.get("max_treedepth_pct")
+        td_pct = float(td_pct_raw) if isinstance(td_pct_raw, (int, float)) and not isinstance(td_pct_raw, bool) and math.isfinite(td_pct_raw) else None
+        rhat = _self_max_rhat(raw.get("draws")) if status == "ok" else None
+
+        hist_entry: dict[str, Any] = {
+            "attempt": attempt_idx,
+            "target_accept": eff_ta,
+            "max_treedepth": eff_td,
+            "init_radius": cur_init,
+            "status": status,
+            "wall_s": round(wall_s, 4),
+            "divergences": divs,
+            "max_treedepth_pct": None if td_pct is None else round(td_pct, 4),
+            "max_rhat": None if rhat is None else round(rhat, 4),
+        }
+        retry_history.append(hist_entry)
+        last_raw = raw
+        last_wall_s = wall_s
+        if status == "ok":
+            accepted = raw
+            accepted_wall_s = wall_s
+
+        if status in _NON_APPLICABLE_STATUSES:
+            hist_entry["trigger"] = "unavailable"
+            break
+        if status == "timeout":
+            hist_entry["trigger"] = "timeout"
+            break
+
+        # Clean convergence on this attempt -> done!
+        if (
+            status == "ok"
+            and divs == 0
+            and (td_pct is None or td_pct < 5.0)
+            and (rhat is None or rhat <= 1.05)
+        ):
+            hist_entry["trigger"] = "clean_pass"
+            break
+
+        # Fast init crash (< 5.0s) -> retry once with tighter init_radius=0.5.
+        if status in ("crash", "error"):
+            if wall_s < 5.0 and cur_init is None:
+                hist_entry["trigger"] = "fast_crash_init_0.5"
+                cur_init = 0.5
+                continue
+            hist_entry["trigger"] = "crash_stop"
+            break
+
+        # Saturation without divergences -> raise max_treedepth to 12 at default 0.80.
+        if (
+            td_pct is not None
+            and td_pct >= 5.0
+            and (divs is None or divs == 0)
+            and eff_td < 12
+            and eff_ta <= 0.80
+        ):
+            hist_entry["trigger"] = "treedepth_saturation_0.80_12"
+            cur_ta = 0.80
+            cur_td = 12
+            continue
+
+        # Divergences or elevated R-hat -> 0.95/10 -> 0.99/12 escalation ladder.
+        has_div_or_rhat = (divs is not None and divs > 0) or (rhat is not None and rhat > 1.05)
+        if has_div_or_rhat:
+            if eff_ta < 0.95:
+                hist_entry["trigger"] = "escalate_0.95_10"
+                cur_ta = 0.95
+                cur_td = 10
+                continue
+            if eff_ta < 0.99 or eff_td < 12:
+                hist_entry["trigger"] = "escalate_0.99_12"
+                cur_ta = 0.99
+                cur_td = 12
+                continue
+        hist_entry["trigger"] = "ladder_exhausted"
+        break
+
+    final = dict(accepted if accepted is not None else (last_raw or {"status": "crash", "error": "retry produced no attempts"}))
+    single_final_wall_s = accepted_wall_s if accepted is not None else last_wall_s
+    if final.get("status") not in _NON_APPLICABLE_STATUSES:
+        final["wall_seconds"] = float(cumulative_wall_s)
+        if first_compile_s is not None:
+            final["compile_seconds"] = float(first_compile_s)
+            final["total_seconds"] = float(first_compile_s) + float(cumulative_wall_s)
+        elif final.get("total_seconds") is not None:
+            final["total_seconds"] = float(cumulative_wall_s)
+        final["evals"] = int(cumulative_evals) if all_evals_present else None
+        diag = dict(final.get("diagnostics") or {}) if isinstance(final.get("diagnostics"), Mapping) else {}
+        diag.update(
+            single_final_wall_s=float(single_final_wall_s),
+            cumulative_wall_s=float(cumulative_wall_s),
+            n_attempts=len(retry_history),
+            retry_history=retry_history,
+        )
+        final["diagnostics"] = diag
+    return final
+
+
 def _run_peer(
     m: str,
     cell: Cell,
@@ -1756,11 +2050,17 @@ def _run_peer(
     data_file: Path,
     *,
     plan: Mapping[str, Any] | None = None,
+    target_accept: float | None = None,
+    max_treedepth: int | None = None,
+    init_radius: float | None = None,
 ) -> dict[str, Any]:
+    retry_base = _retry_base_method(m)
+    if retry_base is not None:
+        return _run_reactive_retry_peer(retry_base, cell, cb, stan_file, data_file, plan=plan)
     pdb = _resolve_stan_target(cell.case_id, plan)
     plan_private_pack = plan.get("private_pack") if isinstance(plan, Mapping) and isinstance(plan.get("private_pack"), Mapping) else None
     if cell.case_id.startswith("v09_"):
-        from .v09_pymc_jax import get_v09_spec
+        from .v09_pymc_jax import get_v09_spec, repack_v09_native_draws
         from .v09_pymc_jax_data import num_data_for_case
 
         spec = get_v09_spec(cell.case_id)
@@ -1792,6 +2092,9 @@ def _run_peer(
                 worker_cpu=cb.cpus[0] if cb.cpus else None,
                 config_file=cb.numenomics_config,
             )
+            if out.get("status") == "ok" and out.get("draws") is not None:
+                out["draws"] = repack_v09_native_draws(cell.case_id, out["draws"], out.get("trace_names"))
+                out.pop("trace_names", None)
             out["constrained"] = True
             out["worker_sha256"] = _file_sha256(worker_path)
             out["numenomics_git_sha"] = _resolve_numenomics_git_sha(worker_path)
@@ -1799,7 +2102,7 @@ def _run_peer(
             if isinstance(diag_raw, Mapping) and diag_raw.get("n_divergent") is not None:
                 out["divergences"] = int(diag_raw["n_divergent"])
             return out
-        if m in ("pymc_nutpie", "numpyro", "blackjax_nuts", "blackjax_smc"):
+        if m in ("pymc_nutpie", "pymc_nutpie_low_rank", "numpyro", "blackjax_nuts", "blackjax_smc"):
             return _run_isolated_inproc_peer(
                 m,
                 cell,
@@ -1810,15 +2113,18 @@ def _run_peer(
                 0.0,
                 stan_target=None,
                 plan_private_pack=plan_private_pack,
+                target_accept=target_accept,
+                max_treedepth=max_treedepth,
+                init_radius=init_radius,
             )
         return {
             "status": "unavailable",
             "error": f"{m} requires a Stan model (not applicable to Track 1 {cell.case_id})",
         }
-    if m == "pymc_nutpie":
+    if m in ("pymc_nutpie", "pymc_nutpie_low_rank"):
         return {
             "status": "unavailable",
-            "error": f"pymc_nutpie requires a PyMC model (no PyMC model registered for {cell.case_id})",
+            "error": f"{m} requires a PyMC model (no PyMC model registered for {cell.case_id})",
         }
     if cell.case_id == "pdb_arma11" and m == "blackjax_smc":
         return {
@@ -1870,11 +2176,14 @@ def _run_peer(
             m, cell, cb, stan_file, data_file, stan_file, 0.0,
             stan_target=pdb, plan_private_pack=plan_private_pack,
         )
-    if m in ("nutpie", "walnutpie", "numpyro", "blackjax_smc", "blackjax_nuts"):
+    if m in ("nutpie", "nutpie_low_rank", "walnutpie", "numpyro", "blackjax_smc", "blackjax_nuts"):
         real_so, compile_s = _precompiled_real_so(stan_file)
         return _run_isolated_inproc_peer(
             m, cell, cb, stan_file, data_file, real_so, compile_s,
             stan_target=pdb, plan_private_pack=plan_private_pack,
+            target_accept=target_accept,
+            max_treedepth=max_treedepth,
+            init_radius=init_radius,
         )
     if m in ("pathfinder", "cmdstan_pathfinder"):
         from .baselines.cmdstan_pathfinder_adapter import run_cmdstan_pathfinder
@@ -1923,6 +2232,9 @@ def _run_peer(
             samples=None if cb.package_defaults else cb.draws_per_chain,
             seed=cb.seed,
             metric="dense_e" if m == "cmdstan_dense_e" else "diag_e",
+            adapt_delta=target_accept,
+            max_treedepth=max_treedepth,
+            init_radius=init_radius,
             cpu_cores_pinned=cb.threads,  # num_threads = total TBB pool shared by all chains, never * chains
             prebuilt_binary=exe,
             timing_policy="warm",  # wall = sampling only; the one-off build is compile_seconds
@@ -2099,12 +2411,23 @@ def score_cell(
                         raise ValueError("empty, malformed or non-finite draws")
                 else:
                     mapped = pdb.constrain(x, receipt.bs)
+            elif isinstance(receipt, V09Bundle):
+                if raw.get("trace_names") is not None:
+                    from .v09_pymc_jax import repack_v09_native_draws
+
+                    mapped = repack_v09_native_draws(receipt.case_id, x, raw["trace_names"])
+                else:
+                    mapped = x if raw.get("constrained") else receipt.z_to_u(x.reshape(-1, x.shape[-1])).reshape(x.shape)
+                if mapped.shape[-1] != receipt.constrained_dim:
+                    raise ValueError(
+                        f"{receipt.case_id}: draws dim {mapped.shape[-1]} != canonical constrained_dim {receipt.constrained_dim}"
+                    )
             else:
                 mapped = x if raw.get("constrained") else receipt.z_to_u(x.reshape(-1, x.shape[-1])).reshape(x.shape)
             if not np.isfinite(mapped).all():
                 raise ValueError("non-finite transformed draws")
             u = mapped
-        except (TypeError, ValueError, FloatingPointError, OverflowError) as exc:
+        except (KeyError, TypeError, ValueError, FloatingPointError, OverflowError) as exc:
             row["error"] = str(exc)[:200]
     bnn_scored = None
     if u is not None:
