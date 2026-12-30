@@ -85,6 +85,7 @@ jobs:
           uv run python -m unittest discover -s eval/tests
           uv run python eval/scripts/export_v05_apin_release.py --check
           uv run python eval/scripts/export_v08_apin_release.py --check
+          uv run python eval/scripts/export_v081_apin_release.py --check
       - name: Validate Codex index
         run: uv run apin codex validate
       - name: Check submodule pin reachability

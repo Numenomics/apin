@@ -160,8 +160,8 @@ _ROW_FIELDS = {
         warmup_s weight_rhat whitebox_active whitebox_funnel_edges whitebox_schur_eliminated worst_bias_share worst_es
     """),
     **_fields("label", """
-        access_contract arena backend cascade_version case_id comparator contrast_mode evals_source family grade
-        hardware_used hero lane method method_summary obs_kind ok output_contract precision provenance reliability
+        access_contract arena backend cascade_version case_id comparator contrast_mode evals_scope evals_source family
+        grade hardware_used hero lane method method_summary obs_kind ok output_contract precision provenance reliability
         routing_kernel rungs schedule skip_reason split status target track whitebox_lift_level workload
         worst_group
     """),
