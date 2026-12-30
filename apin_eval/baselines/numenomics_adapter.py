@@ -116,6 +116,8 @@ DIAGNOSTIC_SUMMARY_FIELDS: tuple[str, ...] = (
     "jax_pmap_fallback",
     "tempering_mode",
     "single_final_wall_s",
+    "single_final_sample_wall_s",
+    "cumulative_setup_s",
     "cumulative_wall_s",
     "n_attempts",
     "retry_history",

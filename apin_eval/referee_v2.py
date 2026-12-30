@@ -699,7 +699,8 @@ def run_diagnostics(
                     min_ess_bulk=round(float(ess_b), 2) if math.isfinite(ess_b) else None,
                     min_ess_tail=round(float(ess_t), 2) if math.isfinite(ess_t) else None,
                     converged=converged, diag_clean=diag_clean,
-                    divs_unreported=bool(divergences is None))
+                    divs_unreported=bool(divergences is None),
+                    **({"divergences": int(divergences)} if divergences is not None else {}))
     return {"converged": None, "diag_clean": None}
 
 
@@ -709,9 +710,10 @@ def judge_run(verdict: RunVerdict, diagnostics: Mapping[str, Any]) -> RunVerdict
     A run that did not converge is `flagged` even when it is accurate, because nobody without
     the reference could rely on it. Divergences alone do not overrule measured accuracy.
     An inaccurate completed run is classified as `"silent_fail"` ONLY with affirmative clean
-    diagnostics (`diag_clean is True`, divergences not unreported, and `divergences == 0` when
-    a divergence count is present); missing or failed diagnostics (`diag_clean is None` or
-    `False`, or `divs_unreported=True`) are classified as `"flagged"`, never `"silent_fail"`.
+    diagnostics (`diag_clean is True`, `divs_unreported` not True, AND either an explicit
+    non-None finite `divergences == 0` OR a valid PSIS `pareto_k <= 0.5`). An absent
+    `"divergences"` key or missing/failed diagnostics (`diag_clean is None` or `False`, or
+    `divs_unreported=True`) are classified as `"flagged"`, never `"silent_fail"`.
     """
     if verdict.status != "ok":
         return verdict
@@ -721,12 +723,24 @@ def judge_run(verdict: RunVerdict, diagnostics: Mapping[str, Any]) -> RunVerdict
     diag_clean = diagnostics.get("diag_clean")
     divs_unreported = diagnostics.get("divs_unreported") is True
     divs = diagnostics.get("divergences")
+    pk = diagnostics.get("pareto_k")
     has_clean_divs = (
         not divs_unreported
         and (
-            (isinstance(divs, (int, float)) and not isinstance(divs, bool) and math.isfinite(divs) and divs == 0)
-            or ("pareto_k" in diagnostics and diagnostics.get("pareto_k") is not None)
-            or ("divergences" not in diagnostics)
+            (
+                "divergences" in diagnostics
+                and isinstance(divs, (int, float))
+                and not isinstance(divs, bool)
+                and math.isfinite(divs)
+                and divs == 0
+            )
+            or (
+                "pareto_k" in diagnostics
+                and isinstance(pk, (int, float))
+                and not isinstance(pk, bool)
+                and math.isfinite(pk)
+                and pk <= 0.5
+            )
         )
     )
     affirmative_clean = (diag_clean is True) and has_clean_divs

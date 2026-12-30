@@ -471,6 +471,10 @@ def _nutpie_sample_extra_kwargs(
     if init_radius is not None:
         if "init_radius" in params:
             extra["init_radius"] = float(init_radius)
+        else:
+            raise NotImplementedError(
+                "installed `nutpie.sample` does not support `init_radius` tighter-init retry"
+            )
     return extra
 
 
@@ -590,15 +594,23 @@ def _scoped_stan_threads(cores: int) -> Iterator[None]:
             os.environ["STAN_NUM_THREADS"] = prev
 
 
-def _extract_walnutpie_divergences(result: Any, *, expected_chains: int | None = None) -> int | None:
-    """Extract divergences from a walnutpie result only when ALL chains expose valid counts; never fabricate 0."""
+def _extract_walnutpie_divergences(
+    result: Any,
+    *,
+    expected_chains: int | None = None,
+    expected_draws_per_chain: int | None = None,
+) -> int | None:
+    """Extract divergences from a walnutpie result only when ALL chains expose valid complete counts.
+
+    Never fabricates `0` from missing chains, empty arrays, NaN/Inf entries, or truncated chains.
+    """
     import numpy as np
 
     if result is None:
         return None
     for attr in ("divergences", "num_divergent", "n_divergent"):
         val = getattr(result, attr, None)
-        if isinstance(val, (int, float, np.number)) and not isinstance(val, bool) and np.isfinite(val):
+        if isinstance(val, (int, float, np.number)) and not isinstance(val, bool) and np.isfinite(val) and val >= 0:
             return int(val)
     if isinstance(result, (list, tuple)):
         chain_objs = result
@@ -611,13 +623,27 @@ def _extract_walnutpie_divergences(result: Any, *, expected_chains: int | None =
         for attr in ("divergences", "num_divergent", "n_divergent"):
             vals = [getattr(o, attr, None) for o in chain_objs]
             if vals and all(
-                isinstance(v, (int, float, np.number)) and not isinstance(v, bool) and np.isfinite(v)
+                isinstance(v, (int, float, np.number)) and not isinstance(v, bool) and np.isfinite(v) and v >= 0
                 for v in vals
             ):
                 return int(sum(int(v) for v in vals))
         if all(hasattr(o, "get") and hasattr(o, "raw_parameters") for o in chain_objs):
             if all("divergent__" in getattr(o, "raw_parameters", ()) for o in chain_objs):
-                return int(sum(np.sum(np.asarray(o.get("divergent__")) > 0) for o in chain_objs))
+                per_chain_counts: list[int] = []
+                for o in chain_objs:
+                    raw_col = o.get("divergent__")
+                    if raw_col is None:
+                        return None
+                    arr = np.asarray(raw_col)
+                    if arr.ndim == 0 or arr.size == 0:
+                        return None
+                    if expected_draws_per_chain is not None and arr.size != int(expected_draws_per_chain):
+                        return None
+                    arr_f = arr.astype(np.float64, copy=False)
+                    if not np.all(np.isfinite(arr_f)) or np.any(arr_f < 0):
+                        return None
+                    per_chain_counts.append(int(np.sum(arr_f > 0)))
+                return int(sum(per_chain_counts))
     return None
 
 
@@ -688,8 +714,10 @@ def _run_walnuts_metered(
         per_chain.append(arr[:, -len(names):] if arr.shape[1] > len(names) else arr)
     n = min(a.shape[0] for a in per_chain)
     x = np.stack([a[:n] for a in per_chain])
-    # Report divergences only when ALL chains expose valid counts; never hardcode 0.
-    divergences = _extract_walnutpie_divergences(outs, expected_chains=chains)
+    # Report divergences only when ALL chains expose valid complete counts; never hardcode 0.
+    divergences = _extract_walnutpie_divergences(
+        outs, expected_chains=chains, expected_draws_per_chain=n
+    )
     phase_kw: dict[str, Any] = {}
     phase_agg = sum if int(cores) <= 1 else max
     for field_name, attrs in (
@@ -702,21 +730,28 @@ def _run_walnuts_metered(
                 phase_kw[field_name] = float(phase_agg(float(v) for v in vals))
                 break
     expected_ok = (chains is None) or (len(outs) == int(chains))
-    if expected_ok and outs:
+    if expected_ok and outs and n > 0:
         def _valid_td(v: Any) -> bool:
             if v is None or isinstance(v, bool):
                 return False
             if np.ndim(v) == 0:
-                return isinstance(v, (int, float, np.number)) and bool(np.isfinite(v))
+                return (
+                    isinstance(v, (int, float, np.number))
+                    and bool(np.isfinite(v))
+                    and 0 <= int(v) <= n
+                )
             arr = np.asarray(v)
-            return arr.size > 0 and bool(np.all(np.isfinite(arr)))
+            if arr.size != n:
+                return False
+            arr_f = arr.astype(np.float64, copy=False)
+            return bool(np.all(np.isfinite(arr_f))) and bool(np.all(arr_f >= 0))
 
         for attr in ("max_treedepth_hits", "maxdepth_reached", "n_max_treedepth"):
             vals = [getattr(o, attr, None) for o in outs]
             if vals and all(_valid_td(v) for v in vals):
                 hits = int(
                     sum(
-                        int(np.sum(np.asarray(v) > 0)) if np.ndim(v) > 0 else int(v)
+                        int(np.sum(np.asarray(v, dtype=np.float64) > 0)) if np.ndim(v) > 0 else int(v)
                         for v in vals
                     )
                 )

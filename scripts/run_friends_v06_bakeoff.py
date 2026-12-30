@@ -327,6 +327,7 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
                     )
             elif (
                 not divs_unreported
+                and (v.get("diag_clean") is True or (bool(clean_list) and any(x is True for x in clean_list)))
                 and rhat is not None
                 and math.isfinite(rhat)
                 and rhat <= 1.01

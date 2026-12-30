@@ -1358,7 +1358,7 @@ def test_p1_2_repack_v09_native_draws_exact_coordinate_identity_all_13_models() 
     # Fail-closed checks: missing trace_names, missing coordinate, wrong dim.
     with pytest.raises(ValueError, match="trace_names"):
         repack_v09_native_draws("v09_lorenz_bridge", np.ones((2, 3, 92)), None)
-    with pytest.raises(ValueError, match="expected 90"):
+    with pytest.raises(ValueError, match="expected exact shape \\(30, 3\\)"):
         bad_names = ["innovation_scale", "observation_scale"] + [
             f"latents.{r}.{c}" for c in range(1, 4) for r in range(1, 31) if not (r == 15 and c == 2)
         ]
@@ -1782,9 +1782,14 @@ def test_part_b_7_reactive_practitioner_retry_all_branches_and_wall_accounting()
 
     out1 = co._run_reactive_retry_peer("cmdstan_diag_e", cell, cb_default, Path("m.stan"), Path("d.json"), attempt_runner=runner_clean)
     assert calls_1 == [(None, None, None)]
-    assert out1["wall_seconds"] == pytest.approx(3.5)
-    assert out1["diagnostics"]["single_final_wall_s"] == pytest.approx(3.5)
-    assert out1["diagnostics"]["cumulative_wall_s"] == pytest.approx(3.5)
+    # Exact identity: attempt.total_wall_s == setup_s (1.2) + wall_s (3.5) == 4.7
+    assert out1["wall_seconds"] == pytest.approx(4.7)
+    assert out1["compile_seconds"] == pytest.approx(1.2)
+    assert out1["sample_seconds"] == pytest.approx(3.5)
+    assert out1["total_seconds"] == pytest.approx(4.7)
+    assert out1["diagnostics"]["single_final_wall_s"] == pytest.approx(4.7)
+    assert out1["diagnostics"]["single_final_sample_wall_s"] == pytest.approx(3.5)
+    assert out1["diagnostics"]["cumulative_wall_s"] == pytest.approx(4.7)
     assert out1["diagnostics"]["n_attempts"] == 1
     assert out1["diagnostics"]["retry_history"][0]["trigger"] == "clean_pass"
 
@@ -1795,14 +1800,16 @@ def test_part_b_7_reactive_practitioner_retry_all_branches_and_wall_accounting()
         calls_2.append((target_accept, max_treedepth, init_radius))
         if len(calls_2) == 1:
             return {"status": "crash", "draws": None, "wall_seconds": 0.8, "compile_seconds": 1.0, "evals": 0, "divergences": None, "error": "init fail"}
-        return {"status": "ok", "draws": good_draws, "wall_seconds": 4.2, "compile_seconds": 1.0, "evals": 900, "divergences": 0, "max_treedepth_pct": 0.0}
+        return {"status": "ok", "draws": good_draws, "wall_seconds": 4.2, "compile_seconds": 0.0, "evals": 900, "divergences": 0, "max_treedepth_pct": 0.0}
 
     out2 = co._run_reactive_retry_peer("cmdstan_diag_e", cell, cb_default, Path("m.stan"), Path("d.json"), attempt_runner=runner_fast_crash)
     assert calls_2 == [(None, None, None), (None, None, 0.5)]
     assert out2["status"] == "ok"
-    assert out2["wall_seconds"] == pytest.approx(5.0)
+    assert out2["wall_seconds"] == pytest.approx(6.0)  # (1.0 + 0.8) + (0.0 + 4.2)
+    assert out2["compile_seconds"] == pytest.approx(1.0)
+    assert out2["sample_seconds"] == pytest.approx(5.0)
     assert out2["diagnostics"]["single_final_wall_s"] == pytest.approx(4.2)
-    assert out2["diagnostics"]["cumulative_wall_s"] == pytest.approx(5.0)
+    assert out2["diagnostics"]["cumulative_wall_s"] == pytest.approx(6.0)
     assert out2["diagnostics"]["n_attempts"] == 2
     assert out2["diagnostics"]["retry_history"][0]["trigger"] == "fast_crash_init_0.5"
 
@@ -1882,7 +1889,7 @@ def test_part_b_7_reactive_practitioner_retry_all_branches_and_wall_accounting()
         return {"status": "ok", "draws": good_draws, "wall_seconds": 15.0, "evals": 1000, "divergences": 4, "max_treedepth_pct": 0.0}
 
     out6 = co._run_reactive_retry_peer("cmdstan_diag_e", cell, cb_tight, Path("m.stan"), Path("d.json"), attempt_runner=runner_budget)
-    assert calls_6 == [25.0]  # 25.0 - 15.0 = 10.0 < 15.0 -> stopped cleanly before attempt 1!
+    assert calls_6 == pytest.approx([25.0], abs=0.05)  # 25.0 - 15.0 = 10.0 < 15.0 -> stopped cleanly before attempt 1!
     assert out6["diagnostics"]["n_attempts"] == 1
     assert out6["diagnostics"]["retry_history"][0]["stop_reason"] == "budget_exhausted"
 
@@ -1898,5 +1905,391 @@ def test_part_b_7_reactive_practitioner_retry_all_branches_and_wall_accounting()
     assert scored["diagnostics"]["cumulative_wall_s"] == pytest.approx(35.0)
     assert scored["diagnostics"]["n_attempts"] == 3
     assert len(scored["diagnostics"]["retry_history"]) == 3
+
+
+# ---------------------------------------------------------------------------
+# Astra R2 Fixes — 4 P1s + 4 P2s Regression Suite
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_1_nutpie_refuses_fake_init_radius_retry() -> None:
+    """R2 P1 #1: nutpie* never silently drops init_radius or repeats an identical seeded attempt."""
+    from apin_eval.baselines import _meter
+
+    # 1. _nutpie_sample_extra_kwargs raises NotImplementedError if sample_fn lacks init_radius.
+    def sample_no_init_radius(compiled, *, chains=4, tune=1000, draws=1000, cores=1, seed=1, progress_bar=False):
+        pass
+
+    with pytest.raises(NotImplementedError, match="init_radius"):
+        _meter._nutpie_sample_extra_kwargs(sample_no_init_radius, init_radius=0.5)
+
+    # 2. _run_reactive_retry_peer refuses to repeat identical attempt on fast crash for nutpie*.
+    cb = co.CellBudget(
+        n_draws=400, n_chains=4, threads=4, draws_per_chain=100,
+        max_evals=0, max_seconds=600.0, warmup=100, seed=1, cpus=(0, 1, 2, 3),
+        peer_max_evals=0, peer_timeout_seconds=600.0,
+    )
+    for base in ("nutpie", "nutpie_low_rank", "pymc_nutpie", "pymc_nutpie_low_rank"):
+        cell = co.Cell("b0000-m0", 0, "exact_bimodal_2d", 0, f"{base}_retry", 0)
+        calls: list[Any] = []
+
+        def _crash_fast(b, c, budget, sf, df, *, plan=None, target_accept=None, max_treedepth=None, init_radius=None):
+            calls.append((b, target_accept, max_treedepth, init_radius))
+            return {"status": "crash", "draws": None, "wall_seconds": 0.4, "evals": 0, "divergences": None, "error": "bad init"}
+
+        out = co._run_reactive_retry_peer(base, cell, cb, Path("m.stan"), Path("d.json"), attempt_runner=_crash_fast)
+        assert len(calls) == 1, f"{base} must NOT silently rerun an identical seeded attempt!"
+        assert out["status"] == "crash"
+        h0 = out["diagnostics"]["retry_history"][0]
+        assert h0["trigger"] == "fast_crash_init_unsupported"
+        assert "unsupported_reason" in h0 and "init_radius" in h0["unsupported_reason"]
+
+
+def test_r2_p1_2_retry_enforces_monotonic_deadline_and_eval_budget() -> None:
+    """R2 P1 #2: Retry enforces monotonic wall-clock deadline (incl. compile/overhead) and remaining peer_max_evals."""
+    rng = np.random.default_rng(11)
+    good_draws = rng.normal(0.0, 1.0, size=(4, 100, 2))
+    cell = co.Cell("b0000-m0", 0, "exact_bimodal_2d", 0, "nutpie_retry", 0)
+
+    # 1. Monotonic wall-clock deadline catches compile/subprocess overhead even when reported wall_s is tiny!
+    now = {"t": 1000.0}
+
+    def fake_clock() -> float:
+        return now["t"]
+
+    cb_wall = co.CellBudget(
+        n_draws=400, n_chains=4, threads=4, draws_per_chain=100,
+        max_evals=0, max_seconds=30.0, warmup=100, seed=1, cpus=(0, 1, 2, 3),
+        peer_max_evals=0, peer_timeout_seconds=30.0,
+    )
+    wall_calls: list[float] = []
+
+    def runner_with_overhead(base, c, budget, sf, df, *, plan=None, target_accept=None, max_treedepth=None, init_radius=None):
+        wall_calls.append(budget.peer_timeout_seconds)
+        # Attempt 0 reports only 2.0s sampling, but 18.0s real monotonic time elapsed (compile + spawn + teardown)!
+        now["t"] += 18.0
+        return {"status": "ok", "draws": good_draws, "wall_seconds": 2.0, "compile_seconds": 0.0, "evals": 500, "divergences": 5, "max_treedepth_pct": 0.0}
+
+    out_wall = co._run_reactive_retry_peer(
+        "nutpie", cell, cb_wall, Path("m.stan"), Path("d.json"),
+        attempt_runner=runner_with_overhead, clock=fake_clock,
+    )
+    # Monotonic remaining = 30.0 - 18.0 = 12.0s < 15.0s -> stops cleanly before Attempt 1!
+    assert wall_calls == [30.0]
+    assert out_wall["diagnostics"]["n_attempts"] == 1
+    assert out_wall["diagnostics"]["retry_history"][0]["stop_reason"] == "budget_exhausted"
+
+    # 2. Eval budget decrements remaining peer_max_evals across attempts and stops when exhausted!
+    cb_eval = co.CellBudget(
+        n_draws=400, n_chains=4, threads=4, draws_per_chain=100,
+        max_evals=0, max_seconds=600.0, warmup=100, seed=1, cpus=(0, 1, 2, 3),
+        peer_max_evals=2500, peer_timeout_seconds=600.0,
+    )
+    seen_eval_caps: list[int] = []
+
+    def runner_evals(base, c, budget, sf, df, *, plan=None, target_accept=None, max_treedepth=None, init_radius=None):
+        seen_eval_caps.append(budget.peer_max_evals)
+        if len(seen_eval_caps) == 1:
+            return {"status": "ok", "draws": good_draws, "wall_seconds": 2.0, "evals": 1500, "divergences": 4, "max_treedepth_pct": 0.0}
+        return {"status": "ok", "draws": good_draws, "wall_seconds": 2.0, "evals": 1000, "divergences": 2, "max_treedepth_pct": 0.0}
+
+    out_eval = co._run_reactive_retry_peer(
+        "nutpie", cell, cb_eval, Path("m.stan"), Path("d.json"), attempt_runner=runner_evals,
+    )
+    # Attempt 0 gets 2500 -> consumes 1500; Attempt 1 gets remaining 1000 -> consumes 1000 -> Attempt 2 blocked!
+    assert seen_eval_caps == [2500, 1000]
+    assert out_eval["evals"] == 2500
+    assert out_eval["diagnostics"]["n_attempts"] == 2
+    assert out_eval["diagnostics"]["retry_history"][-1]["stop_reason"] == "eval_budget_exhausted"
+
+
+def test_r2_p1_3_nutpie_and_retry_timing_exact_algebraic_identities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 P1 #3: Non-overlapping setup/wall timing and exact algebraic identities in nutpie & retry."""
+    from apin_eval.baselines import _meter, nutpie_adapter
+
+    # 1. _metered_run keeps sub.wall_seconds strictly equal to res.sample_seconds (excluding compile_seconds).
+    fake_res = _meter.MeteredSampleResult(
+        draws=np.ones((2, 4, 1)),
+        param_names=("x",),
+        counts={"log_density": 0, "log_density_gradient": 50},
+        compile_seconds=0.45,
+        sample_seconds=1.25,
+        divergences=0,
+    )
+    monkeypatch.setattr(_meter, "run_metered_stan_peer", lambda *a, **kw: fake_res)
+    stan = tmp_path / "m.stan"
+    stan.write_text("parameters { real x; } model { x ~ std_normal(); }", encoding="utf-8")
+    mrun = nutpie_adapter.run_nutpie_metered_stan(
+        case_id="timing_id",
+        stan_file=stan,
+        nutpie_module=SimpleNamespace(__version__="0.14.0"),
+    )
+    assert mrun.compile_seconds == pytest.approx(0.45)
+    assert mrun.sample_seconds == pytest.approx(1.25)
+    assert mrun.submission.wall_seconds == pytest.approx(1.25)  # strictly excludes 0.45s compile/setup!
+
+    # 2. Retry sums each attempt's true setup_s + wall_s with exact identities across multi-attempt escalations.
+    rng = np.random.default_rng(13)
+    good_draws = rng.normal(0.0, 1.0, size=(4, 100, 2))
+    cell = co.Cell("b0000-m0", 0, "exact_bimodal_2d", 0, "numpyro_retry", 0)
+    cb = co.CellBudget(
+        n_draws=400, n_chains=4, threads=4, draws_per_chain=100,
+        max_evals=0, max_seconds=600.0, warmup=100, seed=1, cpus=(0, 1, 2, 3),
+        peer_max_evals=0, peer_timeout_seconds=600.0,
+    )
+    per_attempt = [
+        {"status": "ok", "draws": good_draws, "compile_seconds": 3.0, "wall_seconds": 5.0, "evals": 1000, "divergences": 4, "max_treedepth_pct": 0.0},
+        {"status": "ok", "draws": good_draws, "compile_seconds": 1.5, "wall_seconds": 8.0, "evals": 2000, "divergences": 1, "max_treedepth_pct": 0.0},
+        {"status": "ok", "draws": good_draws, "compile_seconds": 2.5, "wall_seconds": 12.0, "evals": 3000, "divergences": 0, "max_treedepth_pct": 0.0},
+    ]
+    idx_box = {"i": 0}
+
+    def runner_alg(*a, **kw):
+        row = per_attempt[idx_box["i"]]
+        idx_box["i"] += 1
+        return row
+
+    out = co._run_reactive_retry_peer("numpyro", cell, cb, stan, tmp_path / "d.json", attempt_runner=runner_alg)
+    hist = out["diagnostics"]["retry_history"]
+    assert len(hist) == 3
+    for h, src in zip(hist, per_attempt):
+        assert h["setup_s"] == pytest.approx(src["compile_seconds"])
+        assert h["wall_s"] == pytest.approx(src["wall_seconds"])
+        assert h["total_wall_s"] == pytest.approx(h["setup_s"] + h["wall_s"])
+    expected_cum = sum(h["total_wall_s"] for h in hist)
+    assert expected_cum == pytest.approx(32.0)  # (3+5) + (1.5+8) + (2.5+12)
+    assert out["diagnostics"]["cumulative_wall_s"] == pytest.approx(expected_cum)
+    assert out["diagnostics"]["cumulative_setup_s"] == pytest.approx(7.0)
+    assert out["diagnostics"]["single_final_wall_s"] == pytest.approx(hist[-1]["total_wall_s"])
+    assert out["diagnostics"]["single_final_sample_wall_s"] == pytest.approx(hist[-1]["wall_s"])
+    assert out["compile_seconds"] == pytest.approx(7.0)
+    assert out["sample_seconds"] == pytest.approx(25.0)
+    assert out["wall_seconds"] == pytest.approx(32.0)
+    assert out["total_seconds"] == pytest.approx(out["compile_seconds"] + out["sample_seconds"])
+
+
+def test_r2_p1_4_rejects_transposed_extra_vars_and_extra_hmm_rows() -> None:
+    """R2 P1 #4: repack_v09_native_draws & pack_v09_posterior_draws reject transposed shapes, extra vars, and extra HMM rows."""
+    from apin_eval.v09_pymc_jax import pack_v09_posterior_draws, repack_v09_native_draws
+
+    # 1. Transposed Lorenz (3x30 instead of 30x3) must fail in BOTH repack & pack!
+    lorenz_transposed_names = ["innovation_scale", "observation_scale"] + [
+        f"latents.{r}.{c}" for c in range(1, 31) for r in range(1, 4)
+    ]
+    with pytest.raises(ValueError, match="expected exact shape \\(30, 3\\)"):
+        repack_v09_native_draws("v09_lorenz_bridge", np.ones((2, 3, len(lorenz_transposed_names))), lorenz_transposed_names)
+    with pytest.raises(ValueError, match="\\(30, 3\\)"):
+        pack_v09_posterior_draws(
+            "v09_lorenz_bridge",
+            {"innovation_scale": np.ones((2, 3)), "observation_scale": np.ones((2, 3)), "latents": np.ones((2, 3, 3, 30))},
+        )
+
+    # 2. Transposed UCB z (2x6 instead of 6x2) must fail in BOTH repack & pack!
+    ucb_transposed_names = (
+        ["v_mu0", "v_mu1", "sigma.1", "sigma.2", "L_Rho.1.1", "L_Rho.2.1", "L_Rho.1.2", "L_Rho.2.2"]
+        + [f"z.{r}.{c}" for c in range(1, 7) for r in range(1, 3)]
+    )
+    with pytest.raises(ValueError, match="expected exact shape \\(6, 2\\)"):
+        repack_v09_native_draws("v09_ucb_admit_glmm", np.ones((2, 3, len(ucb_transposed_names))), ucb_transposed_names)
+    with pytest.raises(ValueError, match="\\(6, 2\\)"):
+        pack_v09_posterior_draws(
+            "v09_ucb_admit_glmm",
+            {
+                "v_mu0": np.ones((2, 3)),
+                "v_mu1": np.ones((2, 3)),
+                "sigma": np.ones((2, 3, 2)),
+                "L_Rho": np.broadcast_to(np.eye(2), (2, 3, 2, 2)).copy(),
+                "z": np.ones((2, 3, 2, 6)),
+            },
+        )
+
+    # 3. Extra unexpected variable must raise ValueError!
+    with pytest.raises(ValueError, match="variable set mismatch"):
+        repack_v09_native_draws(
+            "v09_coal_mining_disasters",
+            np.ones((2, 3, 3)),
+            ["early_rate", "late_rate", "rogue_var"],
+        )
+
+    # 4. Extra HMM row (4x3 transition_prob instead of 3x3) must fail in BOTH repack & pack!
+    hmm_extra_row_names = (
+        [f"transition_prob.{r}.{c}" for c in range(1, 4) for r in range(1, 5)]
+        + [f"emission_prob.{r}.{c}" for c in range(1, 11) for r in range(1, 4)]
+    )
+    with pytest.raises(ValueError, match="expected exact shape \\(3, 3\\)"):
+        repack_v09_native_draws("v09_semi_supervised_hmm", np.ones((2, 3, len(hmm_extra_row_names))), hmm_extra_row_names)
+    with pytest.raises(ValueError, match="\\(3, 3\\)"):
+        pack_v09_posterior_draws(
+            "v09_semi_supervised_hmm",
+            {"transition_prob": np.ones((2, 3, 4, 3)), "emission_prob": np.ones((2, 3, 3, 10))},
+        )
+
+
+def test_r2_p2_5_stuck_constant_chains_not_clean_pass_and_unknown_divs_no_td_escalation() -> None:
+    """R2 P2 #5: Distinct constant chains (Rhat=inf) never get clean_pass; divs=None never triggers td-only escalation."""
+    import math
+
+    rng = np.random.default_rng(19)
+    good_draws = rng.normal(0.0, 1.0, size=(4, 100, 2))
+    # 4 stuck constant chains at distinct locations -> within-chain variance == 0 -> Rhat == inf!
+    stuck_draws = np.stack([np.full((100, 2), float(c)) for c in range(4)])
+    assert not math.isfinite(co._self_max_rhat(stuck_draws))
+
+    cell = co.Cell("b0000-m0", 0, "exact_bimodal_2d", 0, "cmdstan_diag_e_retry", 0)
+    cb = co.CellBudget(
+        n_draws=400, n_chains=4, threads=4, draws_per_chain=100,
+        max_evals=0, max_seconds=600.0, warmup=100, seed=1, cpus=(0, 1, 2, 3),
+        peer_max_evals=0, peer_timeout_seconds=600.0,
+    )
+
+    # 1. Distinct constant chains with divs=0 must NOT receive clean_pass; must escalate to 0.95/10!
+    calls_stuck: list[tuple[Any, Any]] = []
+
+    def runner_stuck(base, c, budget, sf, df, *, plan=None, target_accept=None, max_treedepth=None, init_radius=None):
+        calls_stuck.append((target_accept, max_treedepth))
+        if len(calls_stuck) == 1:
+            return {"status": "ok", "draws": stuck_draws, "wall_seconds": 2.0, "evals": 100, "divergences": 0, "max_treedepth_pct": 0.0}
+        return {"status": "ok", "draws": good_draws, "wall_seconds": 3.0, "evals": 200, "divergences": 0, "max_treedepth_pct": 0.0}
+
+    out_stuck = co._run_reactive_retry_peer("cmdstan_diag_e", cell, cb, Path("m.stan"), Path("d.json"), attempt_runner=runner_stuck)
+    assert calls_stuck == [(None, None), (0.95, 10)]
+    assert out_stuck["diagnostics"]["retry_history"][0]["trigger"] == "escalate_0.95_10"
+    assert out_stuck["diagnostics"]["retry_history"][0]["max_rhat"] == "inf"
+
+    # 2. divs=None with high treedepth saturation (25%) must NOT fire the divs==0 treedepth-only escalation!
+    calls_unknown_divs: list[tuple[Any, Any]] = []
+
+    def runner_unknown_divs(base, c, budget, sf, df, *, plan=None, target_accept=None, max_treedepth=None, init_radius=None):
+        calls_unknown_divs.append((target_accept, max_treedepth))
+        return {"status": "ok", "draws": good_draws, "wall_seconds": 2.0, "evals": 100, "divergences": None, "max_treedepth_pct": 25.0}
+
+    out_unk = co._run_reactive_retry_peer("cmdstan_diag_e", cell, cb, Path("m.stan"), Path("d.json"), attempt_runner=runner_unknown_divs)
+    assert calls_unknown_divs == [(None, None)]
+    assert out_unk["diagnostics"]["retry_history"][0]["trigger"] != "treedepth_saturation_0.80_12"
+    assert out_unk["diagnostics"]["retry_history"][0]["trigger"] != "clean_pass"
+
+
+def test_r2_p2_6_absent_divergences_key_and_missing_diag_clean_never_silent_fail() -> None:
+    """R2 P2 #6: Absent 'divergences' key in judge_run and missing diag_clean in bakeoff aggregate never silent_fail."""
+    from apin_eval.referee_v2 import RunVerdict, judge_run
+    from scripts.run_friends_v06_bakeoff import format_gap_table
+
+    base_bad = RunVerdict(
+        status="ok",
+        n_draws=200,
+        stats={},
+        rung_passes={"Coarse": False},
+        n_rung=0,
+        n_rel=0,
+        rung=None,
+        reliability="silent_fail",
+    )
+    # Absent "divergences" key (even with diag_clean=True and no pareto_k) -> flagged, NEVER silent_fail!
+    assert judge_run(base_bad, {"diag_clean": True, "converged": True}).reliability == "flagged"
+    assert judge_run(base_bad, {"diag_clean": True, "divs_unreported": False}).reliability == "flagged"
+    # Explicit divergences=0 with diag_clean=True -> silent_fail!
+    assert judge_run(base_bad, {"diag_clean": True, "divs_unreported": False, "divergences": 0}).reliability == "silent_fail"
+    # Valid PSIS pareto_k <= 0.5 with diag_clean=True -> silent_fail; pareto_k > 0.5 -> flagged!
+    assert judge_run(base_bad, {"diag_clean": True, "pareto_k": 0.25}).reliability == "silent_fail"
+    assert judge_run(base_bad, {"diag_clean": True, "pareto_k": 0.85}).reliability == "flagged"
+
+    # Bakeoff aggregate fallback with missing diag_clean (or diag_clean=None/False) -> NOT flagged silent_fail!
+    for dc_val in ("OMIT", None, False):
+        cell: dict[str, Any] = {
+            "n": 4,
+            "status": {"ok": 4},
+            "access_contract": "whitebox",
+            "reliability": "silent_fail",
+            "bias_ess": {"bias_ess": 4.0},
+            "median_wall_s": 1.0,
+            "median_evals": 1000,
+            "median_max_rhat": 1.002,
+            "median_divs": 0.0,
+        }
+        if dc_val != "OMIT":
+            cell["diag_clean"] = dc_val
+        doc = {"case_ids": ["c1"], "methods": ["nutpie"], "per_case": {"c1": {"nutpie": cell}}}
+        _, flags = format_gap_table(doc)
+        assert flags == [], f"diag_clean={dc_val!r} should not flag silent_fail"
+
+
+def test_r2_p2_7_v09_reference_pool_rejects_flat_and_single_chain(tmp_path: Path) -> None:
+    """R2 P2 #7: Flat (N, D) and single-chain (1, N, D) v09 reference pools raise ValueError."""
+    from apin_eval.v09_pymc_jax import load_v09_reference_pool
+
+    # Flat (N, D) pool saved under 'draws'
+    d_flat = tmp_path / "flat"
+    d_flat.mkdir()
+    np.savez(d_flat / "v09_coal_mining_disasters.npz", draws=np.ones((200, 2)))
+    with pytest.raises(ValueError, match="C>=2"):
+        load_v09_reference_pool("v09_coal_mining_disasters", ref_dir=d_flat)
+
+    # Single-chain (1, N, D) pool saved under 'chains'
+    d_single = tmp_path / "single"
+    d_single.mkdir()
+    np.savez(d_single / "v09_coal_mining_disasters.npz", chains=np.ones((1, 200, 2)))
+    with pytest.raises(ValueError, match="C>=2"):
+        load_v09_reference_pool("v09_coal_mining_disasters", ref_dir=d_single)
+
+
+def test_r2_p2_8_walnutpie_raw_telemetry_rejects_empty_nan_and_truncated_arrays(tmp_path: Path) -> None:
+    """R2 P2 #8: Empty, NaN, and truncated walnutpie raw telemetry arrays yield None (never 0)."""
+    from apin_eval.baselines import _meter
+
+    def _raw_chain(div_arr: Any, td_arr: Any | None = None, n_draws: int = 4) -> Any:
+        ns = SimpleNamespace(
+            raw_parameters=("divergent__", "x"),
+            data=np.ones((n_draws, 2)),
+            get=lambda k, _d=div_arr: _d if k == "divergent__" else np.ones(n_draws),
+        )
+        if td_arr is not None:
+            ns.maxdepth_reached = td_arr
+        return ns
+
+    # Empty array -> None (not 0!)
+    assert _meter._extract_walnutpie_divergences([_raw_chain(np.array([])), _raw_chain(np.zeros(4))], expected_chains=2, expected_draws_per_chain=4) is None
+    # NaN divergence array -> None (not 0!)
+    assert _meter._extract_walnutpie_divergences([_raw_chain(np.array([0.0, np.nan, 0.0, 0.0])), _raw_chain(np.zeros(4))], expected_chains=2, expected_draws_per_chain=4) is None
+    # Truncated chain array (len 2 != expected 4) -> None (not 0!)
+    assert _meter._extract_walnutpie_divergences([_raw_chain(np.zeros(2)), _raw_chain(np.zeros(4))], expected_chains=2, expected_draws_per_chain=4) is None
+    # Complete finite arrays -> exact sum!
+    assert _meter._extract_walnutpie_divergences([_raw_chain(np.array([0, 1, 0, 0])), _raw_chain(np.array([1, 0, 1, 0]))], expected_chains=2, expected_draws_per_chain=4) == 3
+
+    # End-to-end _run_walnuts_metered rejects truncated & NaN treedepth arrays as None.
+    class _FakeMeter:
+        path = tmp_path / "libapin_meter.so"
+
+        def reset_counts(self) -> None:
+            pass
+
+        def ledger(self) -> dict[str, int]:
+            return {"log_density": 0, "log_density_gradient": 100}
+
+    def _run_raw(chains_objs: list[Any]) -> Any:
+        fake_peer = SimpleNamespace(walnuts_stan=lambda *a, **kw: chains_objs)
+        fake_bs = SimpleNamespace(StanModel=lambda *a, **kw: SimpleNamespace(param_names=lambda: ["x"]))
+        return _meter._run_walnuts_metered(
+            fake_peer, _FakeMeter(), tmp_path / "real.so", {}, 0.0,
+            chains=2, tune=5, draws=4, seed=1, cores=1, bridgestan_module=fake_bs,
+        )
+
+    res_nan = _run_raw([
+        _raw_chain(np.array([0.0, np.nan, 0.0, 0.0]), td_arr=np.array([0.0, np.nan, 0.0, 0.0])),
+        _raw_chain(np.zeros(4), td_arr=np.zeros(4)),
+    ])
+    assert res_nan.divergences is None
+    assert res_nan.max_treedepth_hits is None
+    assert res_nan.max_treedepth_pct is None
+
+    res_trunc = _run_raw([
+        _raw_chain(np.zeros(2), td_arr=np.zeros(2)),
+        _raw_chain(np.zeros(4), td_arr=np.zeros(4)),
+    ])
+    assert res_trunc.divergences is None
+    assert res_trunc.max_treedepth_hits is None
+    assert res_trunc.max_treedepth_pct is None
+
 
 

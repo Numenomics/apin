@@ -144,8 +144,12 @@ def score_runs(tier: str, receipts: Mapping[str, Any], run_dirs: Mapping[str, Se
                 raise ValueError(f"{d}: manifest has no bundle hash")
             if man["status"] == "ok" and draws is not None:
                 u = rec.z_to_u(draws.reshape(-1, draws.shape[-1])).reshape(draws.shape)
+                diag_meta = man.get("diagnostics") if isinstance(man.get("diagnostics"), Mapping) else {}
+                divs = man.get("divergences")
+                if divs is None:
+                    divs = diag_meta.get("divergences", diag_meta.get("n_divergent"))
                 # The manifest does not say whether weights are one-shot or incremental, so they get no k-hat test.
-                v = judge_run(ref.evaluate_run(u, lw), run_diagnostics(u, lw, incremental_weights=True))
+                v = judge_run(ref.evaluate_run(u, lw), run_diagnostics(u, lw, divergences=divs, incremental_weights=True))
             elif man["status"] == "abstain":
                 v = ref.evaluate_run(None, None, abstain=True, abstain_reason=man.get("abstain_reason"))
             else:

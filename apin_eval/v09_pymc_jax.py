@@ -629,22 +629,39 @@ def pack_v09_posterior_draws(case_id: str, posterior: Any) -> np.ndarray:
                 derived["sigma"] = np.stack([s0, s1], axis=-1)
                 derived["rho"] = np.where(s1 > 0.0, c10 / s1, 0.0)
         elif sigma_vec is not None and l_rho is not None:
+            if l_rho.ndim != 4 or l_rho.shape[2:] != (2, 2):
+                raise ValueError(f"{case_id}: L_Rho must have trailing shape (2, 2), got {l_rho.shape}")
             derived["sigma"] = sigma_vec
             derived["rho"] = l_rho[..., 1, 0]
+        z_arr = _get("z")
+        if z_arr is not None and z_arr.ndim == 4 and z_arr.shape[2:] != (6, 2):
+            raise ValueError(f"{case_id}: z must have trailing shape (6, 2), got {z_arr.shape}")
     elif case_id == "v09_semi_supervised_hmm":
         t_mat = _get("transition_prob")
         e_mat = _get("emission_prob")
-        if t_mat is not None and t_mat.ndim == 4:
-            for k in range(t_mat.shape[2]):
+        if t_mat is not None:
+            if t_mat.ndim != 4 or t_mat.shape[2:] != (3, 3):
+                raise ValueError(f"{case_id}: transition_prob must have trailing shape (3, 3), got {t_mat.shape}")
+            for k in range(3):
                 derived[f"transition_prob_{k}"] = t_mat[:, :, k, :]
-        if e_mat is not None and e_mat.ndim == 4:
-            for k in range(e_mat.shape[2]):
+        if e_mat is not None:
+            if e_mat.ndim != 4 or e_mat.shape[2:] != (3, 10):
+                raise ValueError(f"{case_id}: emission_prob must have trailing shape (3, 10), got {e_mat.shape}")
+            for k in range(3):
                 derived[f"emission_prob_{k}"] = e_mat[:, :, k, :]
     elif case_id == "v09_lorenz_bridge":
-        if _get("latents") is None:
+        lat = _get("latents")
+        if lat is not None:
+            if lat.ndim == 4 and lat.shape[2:] != (30, 3):
+                raise ValueError(f"{case_id}: latents must have trailing shape (30, 3), got {lat.shape}")
+        else:
             lat0 = _get("latents_0")
             lat_rest = _get("latents_rest")
             if lat0 is not None and lat_rest is not None:
+                if lat0.shape[2:] != (3,) or lat_rest.shape[2:] != (29, 3):
+                    raise ValueError(
+                        f"{case_id}: latents_0/latents_rest shapes {lat0.shape} / {lat_rest.shape} invalid (expected (*, 3) and (*, 29, 3))"
+                    )
                 derived["latents"] = np.concatenate([lat0[:, :, None, :], lat_rest], axis=2)
 
     parts: list[np.ndarray] = []
@@ -668,6 +685,36 @@ def pack_v09_posterior_draws(case_id: str, posterior: Any) -> np.ndarray:
 
 _DOTTED_NAME_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\.([0-9]+(?:\.[0-9]+)*))?$")
 
+_V09_EXPLICIT_NATIVE_SHAPES: dict[str, dict[str, tuple[int, ...]]] = {
+    "v09_lorenz_bridge": {
+        "innovation_scale": (),
+        "observation_scale": (),
+        "latents": (30, 3),
+    },
+    "v09_semi_supervised_hmm": {
+        "transition_prob": (3, 3),
+        "emission_prob": (3, 10),
+    },
+    "v09_ucb_admit_glmm": {
+        "v_mu0": (),
+        "v_mu1": (),
+        "sigma": (2,),
+        "L_Rho": (2, 2),
+        "z": (6, 2),
+    },
+}
+
+
+def _expected_v09_native_shapes(case_id: str) -> dict[str, tuple[int, ...]]:
+    """Return the exact expected native `.num` variable names and tensor shapes for `case_id`."""
+    spec = get_v09_spec(case_id)
+    if case_id in _V09_EXPLICIT_NATIVE_SHAPES:
+        return dict(_V09_EXPLICIT_NATIVE_SHAPES[case_id])
+    return {
+        pspec.name: (() if pspec.constrained_size == 1 else (pspec.constrained_size,))
+        for pspec in spec.param_specs
+    }
+
 
 def repack_v09_native_draws(
     case_id: str,
@@ -678,9 +725,9 @@ def repack_v09_native_draws(
 
     Native `numenomics-worker` emits 2D matrices in Stan 1-based dotted **column-major** order
     (`var.1.1, var.2.1, ..., var.r.1, var.1.2, ...`) and emits 4 `L_Rho` entries on
-    `v09_ucb_admit_glmm` where canonical order has 1 `rho` (`L_Rho.2.1`). This function maps
-    every column strictly by `trace_names` into row-major tensors and delegates to
-    `pack_v09_posterior_draws`, failing closed on any missing, extra-shape, or mismatched coordinate.
+    `v09_ucb_admit_glmm` where canonical order has 1 `rho` (`L_Rho.2.1`). Validates the complete
+    expected native variable set and exact per-variable tensor shapes (rejecting transposed
+    matrices, extra/unknown variables, extra rows/cols, and missing coordinates).
     """
     spec = get_v09_spec(case_id)
     if not trace_names:
@@ -710,26 +757,38 @@ def repack_v09_native_draws(
             raise ValueError(f"{case_id}: duplicate native trace column {raw_name!r}")
         bucket[idx_tuple] = col_i
 
+    expected_shapes = _expected_v09_native_shapes(case_id)
+    actual_vars = set(grouped.keys())
+    expected_vars = set(expected_shapes.keys())
+    if actual_vars != expected_vars:
+        extra_vars = sorted(actual_vars - expected_vars)
+        missing_vars = sorted(expected_vars - actual_vars)
+        raise ValueError(
+            f"{case_id}: native trace variable set mismatch (extra={extra_vars}, missing={missing_vars})"
+        )
+
     posterior: dict[str, np.ndarray] = {}
-    for base, idx_map in grouped.items():
-        ranks = {len(k) for k in idx_map}
-        if len(ranks) != 1:
-            raise ValueError(f"{case_id}: inconsistent index ranks for native variable {base!r}: {ranks}")
-        rank = next(iter(ranks))
-        if rank == 0:
+    for base, exp_shape in expected_shapes.items():
+        idx_map = grouped[base]
+        expected_keys = {()} if not exp_shape else {tuple(i + 1 for i in idx) for idx in np.ndindex(*exp_shape)}
+        actual_keys = set(idx_map.keys())
+        if actual_keys != expected_keys:
+            ranks = {len(k) for k in actual_keys}
+            inferred_shape = (
+                tuple(max(k[ax] for k in actual_keys) for ax in range(next(iter(ranks))))
+                if len(ranks) == 1 and next(iter(ranks)) > 0
+                else ()
+            )
+            raise ValueError(
+                f"{case_id}: native variable {base!r} coordinate mismatch: got {len(actual_keys)} coords "
+                f"(inferred shape {inferred_shape}), expected exact shape {exp_shape} ({len(expected_keys)} coords)"
+            )
+        if not exp_shape:
             posterior[base] = arr[:, :, idx_map[()]]
             continue
-        shape = tuple(max(k[ax] for k in idx_map) for ax in range(rank))
-        expected_n = int(np.prod(shape))
-        if len(idx_map) != expected_n:
-            raise ValueError(
-                f"{case_id}: native variable {base!r} has {len(idx_map)} columns, expected {expected_n} for shape {shape}"
-            )
-        tensor = np.empty((n_chains, n_draws, *shape), dtype=np.float64)
-        for multi_0 in np.ndindex(*shape):
+        tensor = np.empty((n_chains, n_draws, *exp_shape), dtype=np.float64)
+        for multi_0 in np.ndindex(*exp_shape):
             key_1 = tuple(i + 1 for i in multi_0)
-            if key_1 not in idx_map:
-                raise KeyError(f"{case_id}: missing native trace coordinate {base}.{'.'.join(str(x) for x in key_1)}")
             tensor[(slice(None), slice(None), *multi_0)] = arr[:, :, idx_map[key_1]]
         posterior[base] = tensor
 
@@ -770,21 +829,32 @@ def load_v09_reference_pool(
         if "chains" in npz:
             chains = np.asarray(npz["chains"], dtype=np.float64)
         elif "draws" in npz:
-            raw_d = np.asarray(npz["draws"], dtype=np.float64)
-            chains = raw_d if raw_d.ndim == 3 else raw_d[None, :, :]
+            chains = np.asarray(npz["draws"], dtype=np.float64)
         else:
             raise ValueError(f"{path}: v09 reference pool must contain `chains` or `draws`")
-        if chains.ndim != 3 or chains.shape[-1] != spec.constrained_dim:
+        if chains.ndim != 3 or chains.shape[0] < 2 or chains.shape[1] < 2 or chains.shape[-1] != spec.constrained_dim:
             raise ValueError(
-                f"{path}: expected chains shape (C, N, {spec.constrained_dim}), got {chains.shape}"
+                f"{path}: expected multi-chain reference pool shape (C>=2, N>=2, {spec.constrained_dim}), got {chains.shape}"
             )
         if "pool_a" in npz and "pool_b" in npz:
             pool_a = np.asarray(npz["pool_a"], dtype=np.float64)
             pool_b = np.asarray(npz["pool_b"], dtype=np.float64)
         else:
-            half = max(1, chains.shape[0] // 2)
+            half = chains.shape[0] // 2
             pool_a = chains[:half].reshape(-1, chains.shape[-1])
             pool_b = chains[half:].reshape(-1, chains.shape[-1])
+        if (
+            pool_a.ndim != 2
+            or pool_b.ndim != 2
+            or pool_a.shape[0] == 0
+            or pool_b.shape[0] == 0
+            or pool_a.shape[1] != spec.constrained_dim
+            or pool_b.shape[1] != spec.constrained_dim
+        ):
+            raise ValueError(
+                f"{path}: reference pool halves must be non-empty 2D arrays of dim {spec.constrained_dim}, "
+                f"got pool_a={pool_a.shape}, pool_b={pool_b.shape}"
+            )
         out: dict[str, Any] = {"pool_a": pool_a, "pool_b": pool_b, "chains": chains}
         if all(k in npz for k in ("asinh_medians", "asinh_scales", "asinh_center", "asinh_cov")):
             stats: dict[str, np.ndarray] = {
@@ -828,24 +898,30 @@ def build_v09_referee_from_pool(
 
     spec = get_v09_spec(case_id)
     chains = np.asarray(pool["chains"], dtype=np.float64)
+    if chains.ndim != 3 or chains.shape[0] < 2 or chains.shape[1] < 2 or chains.shape[-1] != spec.constrained_dim:
+        raise ValueError(
+            f"{case_id}: reference pool requires multi-chain shape (C>=2, N>=2, {spec.constrained_dim}), got {chains.shape}"
+        )
     d = int(chains.shape[-1])
-    if d != spec.constrained_dim:
-        raise ValueError(f"{case_id}: reference pool dim {d} != constrained_dim {spec.constrained_dim}")
-    half = max(1, len(chains) // 2)
+    half = chains.shape[0] // 2
     a_chains = chains[:half]
     ref_thresh: np.ndarray | None = None
+    pool_a = np.asarray(pool["pool_a"], dtype=np.float64)
+    pool_b = np.asarray(pool["pool_b"], dtype=np.float64)
+    if pool_a.ndim != 2 or pool_b.ndim != 2 or pool_a.shape[0] == 0 or pool_b.shape[0] == 0:
+        raise ValueError(f"{case_id}: reference pool_a/pool_b must be non-empty 2D arrays")
     if shared_reference:
-        ref_calib = np.asarray(pool["pool_a"], dtype=np.float64)
-        ref_eval = np.asarray(pool["pool_b"], dtype=np.float64)
+        ref_calib = pool_a
+        ref_eval = pool_b
         null_chains = a_chains if len(a_chains) >= 2 else chains
     else:
         if len(a_chains) >= 2:
-            a_mid = max(1, len(a_chains) // 2)
+            a_mid = len(a_chains) // 2
             ref_calib = a_chains[:a_mid].reshape(-1, d)
             null_chains = a_chains[a_mid:]
             ref_eval = null_chains.reshape(-1, d)
         else:
-            ref_calib = np.asarray(pool["pool_a"], dtype=np.float64)
+            ref_calib = pool_a
             ref_eval = ref_calib
             null_chains = a_chains
     shrink_cov = (ref_calib.shape[0] < d + 2) or (ref_calib.shape[0] < 10 * d)

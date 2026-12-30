@@ -564,6 +564,7 @@ def _compute_case_referee_diagnostics(
             "max_rhat": None,
             "converged": None,
             "diag_clean": (divergences == 0) if divergences is not None else None,
+            **({"divergences": int(divergences)} if divergences is not None else {}),
         }
 
     # Combine per-replicate accuracy with self-diagnostics via RefereeV2's `judge_run`.

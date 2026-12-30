@@ -496,14 +496,16 @@ def _metered_run(
             error=f"{type(exc).__name__}: {exc}",
         )
         return MeteredPeerRun(sub, None, (), dict(counts), 0.0, 0.0, None, protocol)
-    wall = time.perf_counter() - t0
+    # Keep `wall_seconds` strictly non-overlapping with `compile_seconds` (setup/compile):
+    # `wall_seconds` is sampling wall time (`res.sample_seconds`), so `total == compile + wall`.
+    wall = float(res.sample_seconds)
     x = np.asarray(res.draws, dtype=np.float64)
     over = res.counts.get("budget_rejects", 0) > 0
     sub = RunSubmission(
         case_id=case_id,
         method_id=method_id,
         run_id=int(run_id),
-        wall_seconds=float(wall),
+        wall_seconds=wall,
         status="invalid" if over else "ok",
         draws=x.reshape(-1, x.shape[-1]),
         oracle_counts=dict(res.counts),

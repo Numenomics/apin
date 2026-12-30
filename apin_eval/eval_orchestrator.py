@@ -1689,8 +1689,8 @@ def _run_isolated_inproc_peer(
             out["compile_seconds"] = float(compile_s) + setup_compile_s
         wall_s = float(out.get("wall_seconds") or 0.0)
         if out.get("total_seconds") is None and out.get("status") not in _NON_APPLICABLE_STATUSES:
-            # `wall_s` from `_metered_run` already includes `setup_compile_s`; avoid double-counting it.
-            out["total_seconds"] = float(out["compile_seconds"]) - setup_compile_s + wall_s
+            # `wall_s` is strictly non-overlapping sampling wall time; `total = compile + wall`.
+            out["total_seconds"] = float(out["compile_seconds"]) + wall_s
         if use_timeout and wall_s > timeout_s:
             out["status"] = "timeout"
             out["draws"] = None
@@ -1837,8 +1837,20 @@ def _extract_worker_provenance(
     return git_sha, worker_sha
 
 
+_INIT_RADIUS_SUPPORTED_BASES = frozenset({
+    "cmdstan_diag_e",
+    "cmdstan_dense_e",
+    "numpyro",
+    "blackjax_nuts",
+})
+
+
 def _self_max_rhat(draws: Any) -> float | None:
-    """Compute own split max-R-hat strictly from an attempt's draws (zero reference access)."""
+    """Compute own split max-R-hat strictly from an attempt's draws (zero reference access).
+
+    Returns `float("inf")` (NEVER `None`) when multi-chain draws produce a non-finite R-hat
+    (e.g. stuck/distinct constant chains), so non-finite R-hat is never mistaken for passing.
+    """
     if draws is None:
         return None
     try:
@@ -1850,7 +1862,7 @@ def _self_max_rhat(draws: Any) -> float | None:
     from .diagnostics import rank_normalized_split_rhat
 
     rh = float(rank_normalized_split_rhat(arr).max_rhat)
-    return rh if math.isfinite(rh) else None
+    return rh if math.isfinite(rh) else float("inf")
 
 
 def _run_reactive_retry_peer(
@@ -1862,6 +1874,7 @@ def _run_reactive_retry_peer(
     *,
     plan: Mapping[str, Any] | None = None,
     attempt_runner: Callable[..., dict[str, Any]] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Run strictly self-diagnostic Reactive Practitioner Retry (`<base>_retry`) on a NUTS peer.
 
@@ -1871,15 +1884,20 @@ def _run_reactive_retry_peer(
 
     Ladder:
     - Attempt 0: documented defaults (`target_accept=0.80, max_treedepth=10, init_radius=default`).
-    - Fast crash (`status in ('crash', 'error')` with `wall_s < 5.0`): retry with `init_radius=0.5`.
-    - Max-treedepth saturation (`max_treedepth_pct >= 5.0` and `divergences in (None, 0)`):
+    - Fast crash (`status in ('crash', 'error')` with `wall_s < 5.0`): retry with `init_radius=0.5`
+      only for peers that genuinely support tighter init (`cmdstan_*`, `numpyro`, `blackjax_nuts`);
+      for `nutpie*` / `pymc_nutpie*`, mark unsupported and do not repeat an identical seeded attempt.
+    - Max-treedepth saturation (`max_treedepth_pct >= 5.0` and explicit `divs == 0`):
       retry with `target_accept=0.80, max_treedepth=12`.
-    - Divergences (`divergences > 0`) or non-convergence (`max_rhat > 1.05`):
+    - Divergences (`divergences > 0`) or non-convergence (`max_rhat > 1.05` or non-finite `inf`):
       retry with `target_accept=0.95, max_treedepth=10`, then if still `divergences > 0` or
-      `max_rhat > 1.05`, escalate to `target_accept=0.99, max_treedepth=12`.
-    - Cumulative wall-clock cap defaults to `600s` (or configured `peer_timeout_seconds` /
-      `max_seconds` when positive); stops cleanly if remaining budget `< 15s`.
+      non-converged, escalate to `target_accept=0.99, max_treedepth=12`.
+    - Enforces BOTH a monotonic wall-clock deadline (`clock() + total_budget_s`, covering compile,
+      subprocess launch, and teardown overhead) and remaining `peer_max_evals` across attempts.
+    - Exact timing identities: `attempt.total_wall_s == attempt.setup_s + attempt.wall_s`,
+      `cumulative_wall_s == sum(attempt.total_wall_s)`, `single_final_wall_s == final.total_wall_s`.
     """
+    using_default_runner = attempt_runner is None
     runner = attempt_runner if attempt_runner is not None else _run_peer
     if cb.peer_timeout_seconds > 0.0 and math.isfinite(cb.peer_timeout_seconds):
         total_budget_s = float(cb.peer_timeout_seconds)
@@ -1888,20 +1906,27 @@ def _run_reactive_retry_peer(
     else:
         total_budget_s = float(RETRY_DEFAULT_MAX_SECONDS)
 
+    total_eval_budget = int(cb.peer_max_evals) if int(cb.peer_max_evals) > 0 else 0
+    start_mono = float(clock())
+    deadline = start_mono + total_budget_s
+
     # Active knobs: Attempt 0 uses package defaults (None overrides -> 0.80 / 10 / default).
     cur_ta: float | None = None
     cur_td: int | None = None
     cur_init: float | None = None
     tried_configs: set[tuple[float, int, float | None]] = set()
     retry_history: list[dict[str, Any]] = []
+    cumulative_setup_s = 0.0
+    cumulative_sample_wall_s = 0.0
     cumulative_wall_s = 0.0
-    first_compile_s: float | None = None
     all_evals_present = True
     cumulative_evals = 0
     accepted: dict[str, Any] | None = None
-    accepted_wall_s = 0.0
+    accepted_total_wall_s = 0.0
+    accepted_sample_wall_s = 0.0
     last_raw: dict[str, Any] | None = None
-    last_wall_s = 0.0
+    last_total_wall_s = 0.0
+    last_sample_wall_s = 0.0
 
     for attempt_idx in range(5):
         eff_ta = 0.80 if cur_ta is None else float(cur_ta)
@@ -1911,31 +1936,55 @@ def _run_reactive_retry_peer(
             break
         tried_configs.add(cfg_key)
 
-        remaining_s = total_budget_s - cumulative_wall_s
+        mono_remaining_s = deadline - float(clock())
+        reported_remaining_s = total_budget_s - cumulative_wall_s
+        remaining_s = min(mono_remaining_s, reported_remaining_s)
         if attempt_idx > 0 and remaining_s < RETRY_MIN_REMAINING_SECONDS:
             if retry_history:
                 retry_history[-1]["stop_reason"] = "budget_exhausted"
             break
 
-        attempt_cb = replace(cb, peer_timeout_seconds=max(1.0, remaining_s))
+        remaining_peer_evals = 0
+        if total_eval_budget > 0:
+            if attempt_idx > 0 and (not all_evals_present or cumulative_evals >= total_eval_budget):
+                if retry_history:
+                    retry_history[-1]["stop_reason"] = "eval_budget_exhausted"
+                break
+            remaining_peer_evals = max(1, total_eval_budget - cumulative_evals)
+
+        attempt_cb = replace(
+            cb,
+            peer_timeout_seconds=max(1.0, remaining_s) if attempt_idx == 0 else remaining_s,
+            peer_max_evals=remaining_peer_evals if total_eval_budget > 0 else cb.peer_max_evals,
+        )
+        run_kw: dict[str, Any] = {
+            "plan": plan,
+            "target_accept": cur_ta,
+            "max_treedepth": cur_td,
+            "init_radius": cur_init,
+        }
+        if using_default_runner:
+            run_kw["charge_cached_compile"] = (attempt_idx == 0)
         raw = runner(
             base_method,
             cell,
             attempt_cb,
             stan_file,
             data_file,
-            plan=plan,
-            target_accept=cur_ta,
-            max_treedepth=cur_td,
-            init_radius=cur_init,
+            **run_kw,
         )
         status = str(raw.get("status", "crash"))
+        setup_s = float(raw.get("compile_seconds") or 0.0)
+        if not math.isfinite(setup_s) or setup_s < 0.0:
+            setup_s = 0.0
         wall_s = float(raw.get("wall_seconds") or 0.0)
         if not math.isfinite(wall_s) or wall_s < 0.0:
             wall_s = 0.0
-        cumulative_wall_s += wall_s
-        if first_compile_s is None and raw.get("compile_seconds") is not None:
-            first_compile_s = float(raw["compile_seconds"])
+        total_wall_s = setup_s + wall_s
+        cumulative_setup_s += setup_s
+        cumulative_sample_wall_s += wall_s
+        cumulative_wall_s += total_wall_s
+
         raw_ev = raw.get("evals")
         if raw_ev is None:
             all_evals_present = False
@@ -1947,6 +1996,8 @@ def _run_reactive_retry_peer(
         td_pct_raw = raw.get("max_treedepth_pct")
         td_pct = float(td_pct_raw) if isinstance(td_pct_raw, (int, float)) and not isinstance(td_pct_raw, bool) and math.isfinite(td_pct_raw) else None
         rhat = _self_max_rhat(raw.get("draws")) if status == "ok" else None
+        rhat_ok = (rhat is not None) and math.isfinite(rhat) and (rhat <= 1.05)
+        rhat_bad = (rhat is not None) and ((not math.isfinite(rhat)) or (rhat > 1.05))
 
         hist_entry: dict[str, Any] = {
             "attempt": attempt_idx,
@@ -1954,17 +2005,21 @@ def _run_reactive_retry_peer(
             "max_treedepth": eff_td,
             "init_radius": cur_init,
             "status": status,
-            "wall_s": round(wall_s, 4),
+            "setup_s": setup_s,
+            "wall_s": wall_s,
+            "total_wall_s": total_wall_s,
             "divergences": divs,
             "max_treedepth_pct": None if td_pct is None else round(td_pct, 4),
-            "max_rhat": None if rhat is None else round(rhat, 4),
+            "max_rhat": None if rhat is None else (round(rhat, 4) if math.isfinite(rhat) else "inf"),
         }
         retry_history.append(hist_entry)
         last_raw = raw
-        last_wall_s = wall_s
+        last_total_wall_s = total_wall_s
+        last_sample_wall_s = wall_s
         if status == "ok":
             accepted = raw
-            accepted_wall_s = wall_s
+            accepted_total_wall_s = total_wall_s
+            accepted_sample_wall_s = wall_s
 
         if status in _NON_APPLICABLE_STATUSES:
             hist_entry["trigger"] = "unavailable"
@@ -1974,29 +2029,37 @@ def _run_reactive_retry_peer(
             break
 
         # Clean convergence on this attempt -> done!
+        # Require finite R-hat <= 1.05 (never treat inf/nan/missing R-hat as passing!).
         if (
             status == "ok"
             and divs == 0
             and (td_pct is None or td_pct < 5.0)
-            and (rhat is None or rhat <= 1.05)
+            and rhat_ok
         ):
             hist_entry["trigger"] = "clean_pass"
             break
 
-        # Fast init crash (< 5.0s) -> retry once with tighter init_radius=0.5.
+        # Fast init crash (< 5.0s) -> retry once with tighter init_radius=0.5 only when supported.
         if status in ("crash", "error"):
             if wall_s < 5.0 and cur_init is None:
-                hist_entry["trigger"] = "fast_crash_init_0.5"
-                cur_init = 0.5
-                continue
+                if base_method in _INIT_RADIUS_SUPPORTED_BASES:
+                    hist_entry["trigger"] = "fast_crash_init_0.5"
+                    cur_init = 0.5
+                    continue
+                hist_entry["trigger"] = "fast_crash_init_unsupported"
+                hist_entry["unsupported_reason"] = (
+                    f"{base_method} does not support tighter init_radius retry; refusing identical rerun"
+                )
+                break
             hist_entry["trigger"] = "crash_stop"
             break
 
-        # Saturation without divergences -> raise max_treedepth to 12 at default 0.80.
+        # Saturation with explicitly known zero divergences -> raise max_treedepth to 12 at 0.80.
         if (
             td_pct is not None
             and td_pct >= 5.0
-            and (divs is None or divs == 0)
+            and divs is not None
+            and divs == 0
             and eff_td < 12
             and eff_ta <= 0.80
         ):
@@ -2005,8 +2068,8 @@ def _run_reactive_retry_peer(
             cur_td = 12
             continue
 
-        # Divergences or elevated R-hat -> 0.95/10 -> 0.99/12 escalation ladder.
-        has_div_or_rhat = (divs is not None and divs > 0) or (rhat is not None and rhat > 1.05)
+        # Divergences or elevated/non-finite R-hat -> 0.95/10 -> 0.99/12 escalation ladder.
+        has_div_or_rhat = (divs is not None and divs > 0) or rhat_bad
         if has_div_or_rhat:
             if eff_ta < 0.95:
                 hist_entry["trigger"] = "escalate_0.95_10"
@@ -2022,18 +2085,19 @@ def _run_reactive_retry_peer(
         break
 
     final = dict(accepted if accepted is not None else (last_raw or {"status": "crash", "error": "retry produced no attempts"}))
-    single_final_wall_s = accepted_wall_s if accepted is not None else last_wall_s
+    single_final_wall_s = accepted_total_wall_s if accepted is not None else last_total_wall_s
+    single_final_sample_wall_s = accepted_sample_wall_s if accepted is not None else last_sample_wall_s
     if final.get("status") not in _NON_APPLICABLE_STATUSES:
+        final["compile_seconds"] = float(cumulative_setup_s)
+        final["sample_seconds"] = float(cumulative_sample_wall_s)
         final["wall_seconds"] = float(cumulative_wall_s)
-        if first_compile_s is not None:
-            final["compile_seconds"] = float(first_compile_s)
-            final["total_seconds"] = float(first_compile_s) + float(cumulative_wall_s)
-        elif final.get("total_seconds") is not None:
-            final["total_seconds"] = float(cumulative_wall_s)
+        final["total_seconds"] = float(cumulative_wall_s)
         final["evals"] = int(cumulative_evals) if all_evals_present else None
         diag = dict(final.get("diagnostics") or {}) if isinstance(final.get("diagnostics"), Mapping) else {}
         diag.update(
             single_final_wall_s=float(single_final_wall_s),
+            single_final_sample_wall_s=float(single_final_sample_wall_s),
+            cumulative_setup_s=float(cumulative_setup_s),
             cumulative_wall_s=float(cumulative_wall_s),
             n_attempts=len(retry_history),
             retry_history=retry_history,
@@ -2053,6 +2117,7 @@ def _run_peer(
     target_accept: float | None = None,
     max_treedepth: int | None = None,
     init_radius: float | None = None,
+    charge_cached_compile: bool = True,
 ) -> dict[str, Any]:
     retry_base = _retry_base_method(m)
     if retry_base is not None:
@@ -2178,8 +2243,9 @@ def _run_peer(
         )
     if m in ("nutpie", "nutpie_low_rank", "walnutpie", "numpyro", "blackjax_smc", "blackjax_nuts"):
         real_so, compile_s = _precompiled_real_so(stan_file)
+        eff_compile_s = compile_s if charge_cached_compile else 0.0
         return _run_isolated_inproc_peer(
-            m, cell, cb, stan_file, data_file, real_so, compile_s,
+            m, cell, cb, stan_file, data_file, real_so, eff_compile_s,
             stan_target=pdb, plan_private_pack=plan_private_pack,
             target_accept=target_accept,
             max_treedepth=max_treedepth,
@@ -2219,6 +2285,8 @@ def _run_peer(
         from .baselines.cmdstan import run_cmdstan_baseline
 
         exe, compile_s = _precompiled_cmdstan(stan_file, stan_threads=cb.threads > 1)
+        if not charge_cached_compile:
+            compile_s = 0.0
         eff_chains = 4 if cb.package_defaults else cb.n_chains
         sub, _metrics = run_cmdstan_baseline(
             case_id=cell.case_id,

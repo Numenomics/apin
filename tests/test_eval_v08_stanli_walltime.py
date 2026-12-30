@@ -276,7 +276,9 @@ def test_isolated_inproc_peer_does_not_double_count_setup_compile_in_total_secon
     out = co._run_isolated_inproc_peer("nutpie", cell, cb, stan, data, so, compile_s=10.0)
     assert out["status"] == "ok"
     assert out["compile_seconds"] == pytest.approx(10.3)
-    assert out["total_seconds"] == pytest.approx(11.5)
+    assert out["wall_seconds"] == pytest.approx(1.5)
+    assert out["total_seconds"] == pytest.approx(11.8)
+    assert out["total_seconds"] == pytest.approx(out["compile_seconds"] + out["wall_seconds"])
     assert "setup_compile_seconds" not in out
 
 
