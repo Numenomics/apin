@@ -1749,16 +1749,16 @@ def score_cell(
     if raw.get("jit_seconds") is not None:
         row["jit_seconds"] = float(raw["jit_seconds"])
     if raw.get("compile_seconds") is not None:
-        row["compile_seconds"] = round(float(raw["compile_seconds"]), 4)
+        row["compile_seconds"] = float(raw["compile_seconds"])
     if raw.get("compile_seconds_scope"):
         row["compile_seconds_scope"] = str(raw["compile_seconds_scope"])
     sample_sec = raw.get("sample_seconds", row.get("sampling_seconds"))
     if sample_sec is not None:
         row["sample_seconds"] = float(sample_sec)
     if raw.get("total_seconds") is not None:
-        row["total_seconds"] = round(float(raw["total_seconds"]), 4)
+        row["total_seconds"] = float(raw["total_seconds"])
     elif raw.get("compile_seconds") is not None and status not in _NON_APPLICABLE_STATUSES:
-        row["total_seconds"] = round(float(raw["compile_seconds"]) + float(row["wall_seconds"]), 4)
+        row["total_seconds"] = float(row["compile_seconds"]) + float(row["wall_seconds"])
     if raw.get("evals_source"):
         row["evals_source"] = str(raw["evals_source"])
     if raw.get("evals_scope"):

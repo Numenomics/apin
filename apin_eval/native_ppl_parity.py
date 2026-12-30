@@ -133,13 +133,14 @@ class ConstrainedParamSpec:
             for i in range(1, k):
                 rem = 1.0
                 for j in range(i):
-                    x = float(np.clip(u[pos], -15.0, 15.0))
+                    x = float(u[pos])
                     pos += 1
-                    z = math.tanh(x)
-                    mat[i, j] = z * math.sqrt(rem)
-                    sech = 1.0 / math.cosh(x)
-                    rem *= sech * sech
-                mat[i, i] = math.sqrt(rem)
+                    h = math.hypot(1.0, x)
+                    z = x / h
+                    s = 1.0 / h
+                    mat[i, j] = z * rem
+                    rem *= s
+                mat[i, i] = rem
             return mat.reshape(-1)
         raise ValueError(f"unsupported parameter domain {self.domain!r}")
 
@@ -351,7 +352,11 @@ def check_constrained_parity(
     if pts.ndim != 2 or pts.shape[1] < 1:
         raise ValueError(f"points must be a 2D array (n_points, dim), got shape {pts.shape}")
     n = int(pts.shape[0])
-    min_n = max(int(min_points), 2 if allow_constant_offset else 1)
+    if int(min_points) < CONSTRAINED_PARITY_POINTS:
+        raise ValueError(
+            f"min_points must be >= {CONSTRAINED_PARITY_POINTS}, got {min_points}"
+        )
+    min_n = int(min_points)
     if n < min_n:
         raise ValueError(f"constrained parity requires at least {min_n} points, got {n}")
     if not np.all(np.isfinite(pts)):

@@ -439,6 +439,25 @@ def test_score_cell_preserves_jax_and_tempering_provenance() -> None:
     assert row["diagnostics"]["jax_execution_mode"] == "threadpool_clouds"
     assert row["total_seconds"] == pytest.approx(1.0)
 
+    # Full-precision consistency: compile_seconds + wall_seconds == total_seconds without rounding drift.
+    raw_frac = {
+        **raw,
+        "wall_seconds": 0.123456789,
+        "compile_seconds": 0.234567891,
+        "total_seconds": 0.123456789 + 0.234567891,
+    }
+    row_frac = co.score_cell(raw_frac, receipt, _FakeReferee())
+    assert abs(row_frac["compile_seconds"] + row_frac["wall_seconds"] - row_frac["total_seconds"]) <= 1e-12
+
+    raw_derived = {
+        **raw,
+        "wall_seconds": 0.123456789,
+        "compile_seconds": 0.234567891,
+    }
+    raw_derived.pop("total_seconds")
+    row_derived = co.score_cell(raw_derived, receipt, _FakeReferee())
+    assert abs(row_derived["compile_seconds"] + row_derived["wall_seconds"] - row_derived["total_seconds"]) <= 1e-12
+
 
 # ---------------------------------------------------------------------------
 # 2. run_numenomics_native compile_seconds vs wall_seconds timing symmetry
@@ -874,6 +893,20 @@ def test_constrained_parity_points_cholesky_corr_valid_factors(k: int) -> None:
         assert np.all(np.linalg.eigvalsh(corr) > 0.0)
 
 
+def test_cholesky_corr_transform_is_strictly_injective_at_large_inputs() -> None:
+    spec = ConstrainedParamSpec("L_2", "cholesky_corr", size=2)
+    l16 = spec.constrain(np.array([16.0])).reshape(2, 2)
+    l17 = spec.constrain(np.array([17.0])).reshape(2, 2)
+    assert not np.allclose(l16, l17, atol=1e-12, rtol=0.0)
+    for mat in (l16, l17):
+        assert np.all(np.diag(mat) > 0.0)
+        assert np.allclose(np.linalg.norm(mat, axis=1), 1.0, atol=1e-14, rtol=0.0)
+        assert mat[0, 1] == 0.0
+        corr = mat @ mat.T
+        assert np.allclose(np.diag(corr), 1.0, atol=1e-14, rtol=0.0)
+        assert np.all(np.linalg.eigvalsh(corr) > 0.0)
+
+
 def test_constrained_parity_enforces_32_distinct_probes_and_componentwise_gradients() -> None:
     pts32 = constrained_parity_points(2, seed=99)
 
@@ -885,11 +918,15 @@ def test_constrained_parity_enforces_32_distinct_probes_and_componentwise_gradie
     rec_1d = require_constrained_parity("dim1_ok", identity_lp_grad, identity_lp_grad, pts_1d)
     assert rec_1d.passed is True
 
-    # 1) Reject fewer than 32 probes by default.
+    # 1) Reject fewer than 32 probes by default and reject min_points < 32 override attempts.
     with pytest.raises(ValueError, match="at least 32"):
         check_constrained_parity("too_few", identity_lp_grad, identity_lp_grad, pts32[:31])
     with pytest.raises(ValueError, match="at least 32"):
         require_constrained_parity("too_few", identity_lp_grad, identity_lp_grad, pts32[:8])
+    with pytest.raises(ValueError, match="min_points must be >= 32"):
+        check_constrained_parity("bypass_floor", identity_lp_grad, identity_lp_grad, pts32[:1], min_points=1)
+    with pytest.raises(ValueError, match="min_points must be >= 32"):
+        require_constrained_parity("bypass_floor", identity_lp_grad, identity_lp_grad, pts32, min_points=1)
 
     # 2) Reject duplicate probes (exact and near-duplicate).
     dup_exact = pts32.copy()
