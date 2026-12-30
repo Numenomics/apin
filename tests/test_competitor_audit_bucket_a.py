@@ -2143,11 +2143,12 @@ def test_r2_p1_3_nutpie_and_retry_timing_exact_algebraic_identities(
     assert out["total_seconds"] == out["compile_seconds"] + out["wall_seconds"]
     assert out["total_seconds"] == out["diagnostics"]["cumulative_wall_s"]
 
-    # 3. Exact bit-for-bit `==` identity even on binary-inexact floats (0.1, 0.2, 0.3)!
+    # 3. Exact bit-for-bit `==` identity on a true IEEE-754 non-associative witness:
+    #    (0.1 + 0.3) + (0.2 + 0.6) == 1.2000000000000002 != (0.1 + 0.2) + (0.3 + 0.6) == 1.2
+    assert (0.1 + 0.3) + (0.2 + 0.6) != (0.1 + 0.2) + (0.3 + 0.6)
     ulp_attempts = [
-        {"status": "ok", "draws": good_draws, "compile_seconds": 0.1, "wall_seconds": 0.2, "evals": 100, "divergences": 3, "max_treedepth_pct": 0.0},
-        {"status": "ok", "draws": good_draws, "compile_seconds": 0.2, "wall_seconds": 0.3, "evals": 200, "divergences": 1, "max_treedepth_pct": 0.0},
-        {"status": "ok", "draws": good_draws, "compile_seconds": 0.3, "wall_seconds": 0.1, "evals": 300, "divergences": 0, "max_treedepth_pct": 0.0},
+        {"status": "ok", "draws": good_draws, "compile_seconds": 0.1, "wall_seconds": 0.3, "evals": 100, "divergences": 3, "max_treedepth_pct": 0.0},
+        {"status": "ok", "draws": good_draws, "compile_seconds": 0.2, "wall_seconds": 0.6, "evals": 200, "divergences": 0, "max_treedepth_pct": 0.0},
     ]
     ulp_idx = {"i": 0}
 
@@ -2157,6 +2158,8 @@ def test_r2_p1_3_nutpie_and_retry_timing_exact_algebraic_identities(
         return row
 
     out_ulp = co._run_reactive_retry_peer("numpyro", cell, cb, stan, tmp_path / "d.json", attempt_runner=runner_ulp)
+    assert out_ulp["diagnostics"]["n_attempts"] == 2
+    assert len(out_ulp["diagnostics"]["retry_history"]) == 2
     assert out_ulp["total_seconds"] == out_ulp["compile_seconds"] + out_ulp["wall_seconds"]
     assert out_ulp["total_seconds"] == out_ulp["diagnostics"]["cumulative_wall_s"]
 
