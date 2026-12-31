@@ -742,17 +742,171 @@ def ebfmi_warning(ebfmi: float | None) -> bool:
     return ebfmi is not None and math.isfinite(float(ebfmi)) and float(ebfmi) < EBFMI_WARNING_THRESHOLD
 
 
+# ---------------------------------------------------------------------------
+# Wall-Time to 400 Min-ESS and 400 Bias-ESS Metrics
+# ---------------------------------------------------------------------------
+
+TARGET_ESS_400: float = 400.0
+RHAT_CONVERGENCE_THRESHOLD: float = 1.05
+
+
+def _pos_finite(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float, np.number)):
+        return None
+    val = float(value)
+    return val if (math.isfinite(val) and val > 0.0) else None
+
+
+def _nonneg_finite(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float, np.number)):
+        return None
+    val = float(value)
+    return val if (math.isfinite(val) and val >= 0.0) else None
+
+
+def _is_converged_for_ess(
+    *,
+    status: str = "ok",
+    converged: bool | None = None,
+    max_rhat: float | None = None,
+    rhat_threshold: float = RHAT_CONVERGENCE_THRESHOLD,
+) -> bool:
+    if status != "ok":
+        return False
+    if converged is False:
+        return False
+    if max_rhat is not None:
+        if isinstance(max_rhat, bool) or not isinstance(max_rhat, (int, float, np.number)):
+            return False
+        rh = float(max_rhat)
+        if not math.isfinite(rh) or rh > float(rhat_threshold):
+            return False
+    return True
+
+
+def compute_time_to_400_min_ess(
+    *,
+    min_ess_bulk: float | None,
+    min_ess_tail: float | None = None,
+    wall_seconds: float | None = None,
+    sampling_seconds: float | None = None,
+    warmup_seconds: float | None = None,
+    compile_seconds: float | None = None,
+    total_seconds: float | None = None,
+    converged: bool | None = None,
+    max_rhat: float | None = None,
+    status: str = "ok",
+    target_ess: float = TARGET_ESS_400,
+) -> tuple[float | None, float | None]:
+    """Estimate `(time_to_400_min_ess_warm_s, time_to_400_min_ess_cold_s)` for one run.
+
+    - Uses `min_ess = min(min_ess_bulk, min_ess_tail)` when both bulk and tail ESS are present
+      (Vehtari et al. 2021), falling back to `min_ess_bulk` when tail ESS is omitted.
+    - Respects actual convergence: non-`"ok"` runs, `converged is False`, `max_rhat > 1.05`,
+      zero/negative/non-finite ESS, or non-positive wall-time all return `(None, None)`
+      (serialized as JSON `null`, never `0.0`).
+    - When `sampling_seconds` is available (`0 < sampling_seconds <= wall_seconds`), fixed warm
+      overhead `(wall_seconds - sampling_seconds)` (warmup + extraction) is preserved unscaled
+      while post-warmup sampling scales linearly with `target_ess / min_ess`:
+      `warm_s = (wall_s - sampling_s) + sampling_s * (target_ess / min_ess)`.
+      At `min_ess == target_ess`, `warm_s == wall_s` exactly.
+    - Cold wall-time adds one-time compile/JIT overhead:
+      `cold_s = compile_s + warm_s`.
+    """
+    if not _is_converged_for_ess(status=status, converged=converged, max_rhat=max_rhat):
+        return None, None
+    t_ess = _pos_finite(target_ess)
+    if t_ess is None:
+        return None, None
+
+    ess_b = _pos_finite(min_ess_bulk)
+    if ess_b is None:
+        return None, None
+    if min_ess_tail is not None:
+        ess_t = _pos_finite(min_ess_tail)
+        if ess_t is None:
+            return None, None
+        eff_min_ess = min(ess_b, ess_t)
+    else:
+        eff_min_ess = ess_b
+
+    samp_s = _pos_finite(sampling_seconds)
+    warm_phase_s = _nonneg_finite(warmup_seconds)
+    wall_s = _pos_finite(wall_seconds)
+    if wall_s is None and samp_s is not None and warm_phase_s is not None:
+        wall_s = warm_phase_s + samp_s
+    if wall_s is None:
+        return None, None
+
+    scale = t_ess / eff_min_ess
+    if samp_s is not None and samp_s <= wall_s + 1e-9:
+        fixed_warm_s = max(0.0, wall_s - samp_s)
+        warm_to_400 = fixed_warm_s + samp_s * scale
+    else:
+        warm_to_400 = wall_s * scale
+
+    comp_s = _nonneg_finite(compile_seconds)
+    if comp_s is None:
+        tot_s = _pos_finite(total_seconds)
+        comp_s = max(0.0, tot_s - wall_s) if (tot_s is not None and tot_s >= wall_s) else 0.0
+    cold_to_400 = comp_s + warm_to_400
+
+    if not (math.isfinite(warm_to_400) and warm_to_400 > 0.0 and math.isfinite(cold_to_400) and cold_to_400 > 0.0):
+        return None, None
+    return round(float(warm_to_400), 6), round(float(cold_to_400), 6)
+
+
+def compute_time_to_400_bias_ess(
+    *,
+    bias_ess: float | None,
+    wall_seconds: float | None,
+    sampling_seconds: float | None = None,
+    converged: bool | None = None,
+    max_rhat: float | None = None,
+    status: str = "ok",
+    target_ess: float = TARGET_ESS_400,
+) -> float | None:
+    """Estimate `time_to_400_bias_ess_s` from `apin`'s Bias-ESS and wall-time.
+
+    Returns `None` (JSON `null`) for non-converged, failed, zero/negative/non-finite Bias-ESS,
+    or non-positive wall-time runs (never silent `0.0`).
+    """
+    if not _is_converged_for_ess(status=status, converged=converged, max_rhat=max_rhat):
+        return None
+    t_ess = _pos_finite(target_ess)
+    bess = _pos_finite(bias_ess)
+    wall_s = _pos_finite(wall_seconds)
+    if t_ess is None or bess is None or wall_s is None:
+        return None
+
+    samp_s = _pos_finite(sampling_seconds)
+    scale = t_ess / bess
+    if samp_s is not None and samp_s <= wall_s + 1e-9:
+        val = max(0.0, wall_s - samp_s) + samp_s * scale
+    else:
+        val = wall_s * scale
+    return round(float(val), 6) if (math.isfinite(val) and val > 0.0) else None
+
+
 __all__ = [
     "BulkTailESSResult",
     "EBFMI_WARNING_THRESHOLD",
     "HurwitzPSISDiagnostics",
+    "RHAT_CONVERGENCE_THRESHOLD",
     "RhatStatus",
     "SplitRhatResult",
     "StragglerTelemetry",
+    "TARGET_ESS_400",
     "compute_bulk_tail_ess",
     "compute_ebfmi",
     "compute_hurwitz_psis_diagnostics",
     "compute_straggler_telemetry",
+    "compute_time_to_400_bias_ess",
+    "compute_time_to_400_min_ess",
     "ebfmi_warning",
     "hurwitz_k_star_threshold",
     "preserve_chain_identity",

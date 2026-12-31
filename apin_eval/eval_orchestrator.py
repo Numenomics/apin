@@ -70,6 +70,7 @@ PEER_METHODS: tuple[str, ...] = (
     "blackjax_nuts",
     "blackjax_smc",
     "stanli",
+    "turing_nuts",
 )
 # Track 1 native-PPL peers (zero Stan / BridgeStan requirement) plus legacy explicit-only peers.
 _TRACK1_PEERS: tuple[str, ...] = ("pymc_nutpie", "pymc_nutpie_low_rank")
@@ -86,6 +87,7 @@ _RETRY_BASE_METHODS = frozenset({
     "blackjax_nuts",
     "pymc_nutpie",
     "pymc_nutpie_low_rank",
+    "turing_nuts",
 })
 RETRY_DEFAULT_MAX_SECONDS = 600.0
 RETRY_MIN_REMAINING_SECONDS = 15.0
@@ -1329,6 +1331,11 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                 if getattr(metrics, "max_treedepth_pct", None) is not None
                 else {}
             ),
+            **(
+                {"max_rss_mb": float(metrics.max_rss_mb)}
+                if getattr(metrics, "max_rss_mb", None) is not None
+                else {}
+            ),
         }
 
     if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
@@ -1538,6 +1545,8 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
 
 def _run_peer_cell_cli(req_file: Path, out_dir: Path) -> int:
     """Child entrypoint for `peer-cell`: execute request and write `result.json` (+ `.npy` arrays)."""
+    from .rusage import current_process_max_rss_mb, valid_rss_mb
+
     req = json.loads(req_file.read_text(encoding="utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -1549,6 +1558,11 @@ def _run_peer_cell_cli(req_file: Path, out_dir: Path) -> int:
             raw = _unavailable(exc)
         else:
             raw = {"status": "crash", "error": f"{type(exc).__name__}: {exc}"[:500]}
+
+    proc_rss = current_process_max_rss_mb()
+    prev_rss = valid_rss_mb(raw.get("max_rss_mb"))
+    if proc_rss is not None:
+        raw["max_rss_mb"] = max(proc_rss, prev_rss) if prev_rss is not None else proc_rss
 
     draws = raw.pop("draws", None)
     log_weights = raw.pop("log_weights", None)
@@ -1663,6 +1677,8 @@ def _run_isolated_inproc_peer(
                     "error": f"peer {m} deadline exhausted before subprocess launch",
                 }
             eff_timeout_s = min(eff_timeout_s, rem_launch) if eff_timeout_s is not None else rem_launch
+        from .rusage import valid_rss_mb, wait_popen_with_rusage
+
         proc = subprocess.Popen(
             cmd,
             cwd=str(repo_root),
@@ -1672,10 +1688,13 @@ def _run_isolated_inproc_peer(
             text=True,
             start_new_session=True,
         )
+        wait_rss_mb: float | None = None
         try:
-            stdout, stderr = proc.communicate(timeout=eff_timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc)
+            stdout, stderr, returncode, wait_rss_mb = wait_popen_with_rusage(
+                proc, timeout=eff_timeout_s, process_group=True
+            )
+        except subprocess.TimeoutExpired as exc:
+            timeout_rss = valid_rss_mb(getattr(exc, "max_rss_mb", None))
             wall_s = time.perf_counter() - t0
             return {
                 "status": "timeout",
@@ -1685,6 +1704,7 @@ def _run_isolated_inproc_peer(
                 "total_seconds": float(compile_s) + wall_s,
                 "evals": 0,
                 "divergences": None,
+                **({"max_rss_mb": timeout_rss} if timeout_rss is not None else {}),
                 "error": f"peer {m} timed out after {(eff_timeout_s or timeout_s):.1f}s",
             }
         elapsed_s = time.perf_counter() - t0
@@ -1698,9 +1718,14 @@ def _run_isolated_inproc_peer(
                 "compile_seconds": compile_s,
                 "evals": 0,
                 "divergences": None,
-                "error": f"peer subprocess exited with code {proc.returncode}: {tail}",
+                **({"max_rss_mb": wait_rss_mb} if wait_rss_mb is not None else {}),
+                "error": f"peer subprocess exited with code {returncode}: {tail}",
             }
         out: dict[str, Any] = json.loads(res_file.read_text(encoding="utf-8"))
+        child_rss = valid_rss_mb(out.get("max_rss_mb"))
+        rss_candidates = [v for v in (child_rss, valid_rss_mb(wait_rss_mb)) if v is not None]
+        if rss_candidates:
+            out["max_rss_mb"] = max(rss_candidates)
         out["draws"] = np.load(out_dir / "draws.npy") if (out_dir / "draws.npy").is_file() else None
         if (out_dir / "log_weights.npy").is_file():
             out["log_weights"] = np.load(out_dir / "log_weights.npy")
@@ -2337,6 +2362,48 @@ def _run_peer(
             deadline=deadline,
             clock=clock,
         )
+    if m == "turing_nuts":
+        from .baselines.turing_adapter import run_turing_metered_stan
+
+        real_so, so_compile_s = _precompiled_real_so(stan_file)
+        eff_so_compile_s = so_compile_s if charge_cached_compile else 0.0
+        eff_timeout = cb.peer_timeout_seconds
+        if deadline is not None:
+            rem_after_compile = deadline - float(clock())
+            if rem_after_compile <= 0.0:
+                return {
+                    "status": "timeout",
+                    "draws": None,
+                    "wall_seconds": 0.0,
+                    "compile_seconds": float(eff_so_compile_s),
+                    "total_seconds": float(eff_so_compile_s),
+                    "evals": 0,
+                    "divergences": None,
+                    "error": "peer turing_nuts deadline exhausted during compile",
+                }
+            eff_timeout = min(eff_timeout, rem_after_compile) if eff_timeout > 0 else rem_after_compile
+        out_t = run_turing_metered_stan(
+            case_id=cell.case_id,
+            stan_file=stan_file,
+            data_file=data_file,
+            real_so=real_so,
+            max_evals=cb.peer_max_evals,
+            chains=4 if cb.package_defaults else cb.n_chains,
+            warmup=1000 if cb.package_defaults else cb.warmup,
+            draws=1000 if cb.package_defaults else cb.draws_per_chain,
+            seed=cb.seed,
+            run_id=cell.seed,
+            cpu_cores_pinned=cb.threads,
+            target_accept=target_accept,
+            max_treedepth=max_treedepth,
+            init_radius=init_radius,
+            timeout_seconds=eff_timeout,
+            cpu_affinity=cb.cpus,
+        )
+        jit_c = float(out_t.get("compile_seconds") or 0.0)
+        out_t["compile_seconds"] = float(eff_so_compile_s + jit_c)
+        out_t["total_seconds"] = float(out_t["compile_seconds"] + float(out_t.get("wall_seconds") or 0.0))
+        return out_t
     if m in ("pathfinder", "cmdstan_pathfinder"):
         from .baselines.cmdstan_pathfinder_adapter import run_cmdstan_pathfinder
 
@@ -2356,6 +2423,7 @@ def _run_peer(
             timeout_seconds=cb.peer_timeout_seconds,
         )
         pf_s = getattr(pf_metrics, "pathfinder_seconds", None)
+        pf_rss = getattr(pf_metrics, "max_rss_mb", None)
         return {
             "status": sub.status,
             "constrained": bool(pdb),
@@ -2363,6 +2431,7 @@ def _run_peer(
             "wall_seconds": sub.wall_seconds,
             "compile_seconds": compile_s,
             **({"sampling_seconds": float(pf_s)} if pf_s is not None else {}),
+            **({"max_rss_mb": float(pf_rss)} if pf_rss is not None else {}),
             "total_seconds": float(compile_s + sub.wall_seconds),
             "evals": 0,
             "error": sub.error,
@@ -2445,6 +2514,8 @@ def _run_peer(
             out_cs["max_treedepth_hits"] = int(_metrics.max_treedepth_hits)
         if getattr(_metrics, "max_treedepth_pct", None) is not None:
             out_cs["max_treedepth_pct"] = float(_metrics.max_treedepth_pct)
+        if getattr(_metrics, "max_rss_mb", None) is not None:
+            out_cs["max_rss_mb"] = float(_metrics.max_rss_mb)
         return out_cs
     raise ValueError(f"unknown peer method {m!r}")
 
@@ -2532,6 +2603,11 @@ def score_cell(
         row["max_treedepth_hits"] = int(raw["max_treedepth_hits"])
     if raw.get("max_treedepth_pct") is not None:
         row["max_treedepth_pct"] = float(raw["max_treedepth_pct"])
+    from .rusage import valid_rss_mb
+
+    rss_val = valid_rss_mb(raw.get("max_rss_mb"))
+    if rss_val is not None:
+        row["max_rss_mb"] = rss_val
     if raw.get("numenomics_git_sha"):
         row["numenomics_git_sha"] = str(raw["numenomics_git_sha"])
     if raw.get("engine_sha"):
@@ -2627,8 +2703,8 @@ def score_cell(
         # divergences), `divergences=None` yields `diag_clean=None` (unknown/n/a) when
         # converged and `diag_clean=False` when R-hat fails, alongside `divs_unreported=True`.
         req_div = (
-            m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "pymc_nutpie", "walnutpie", "numpyro", "blackjax_nuts"}
-            or m_name.startswith(("cmdstan", "stanli", "nutpie", "pymc_nutpie", "walnutpie", "numpyro", "blackjax_nuts"))
+            m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "pymc_nutpie", "walnutpie", "numpyro", "blackjax_nuts", "turing_nuts"}
+            or m_name.startswith(("cmdstan", "stanli", "nutpie", "pymc_nutpie", "walnutpie", "numpyro", "blackjax_nuts", "turing_nuts"))
             or _is_numenomics_method(m_name)
         )
         if bnn_scored is not None:
@@ -2654,6 +2730,22 @@ def score_cell(
         row["status"] = v.status
         if v.status == "invalid":
             row["error"] = v.reason
+    from .diagnostics import compute_time_to_400_min_ess
+
+    t400_warm, t400_cold = compute_time_to_400_min_ess(
+        min_ess_bulk=row.get("min_ess_bulk"),
+        min_ess_tail=row.get("min_ess_tail"),
+        wall_seconds=row.get("wall_seconds"),
+        sampling_seconds=row.get("sampling_seconds", row.get("sample_seconds")),
+        warmup_seconds=row.get("warmup_seconds"),
+        compile_seconds=row.get("compile_seconds"),
+        total_seconds=row.get("total_seconds"),
+        converged=row.get("converged"),
+        max_rhat=row.get("max_rhat"),
+        status=row["status"],
+    )
+    row["time_to_400_min_ess_warm_s"] = t400_warm
+    row["time_to_400_min_ess_cold_s"] = t400_cold
     row["verdict"] = {"status": v.status, "rung": v.rung, "n_rung": v.n_rung, "n_rel": v.n_rel, "reliability": v.reliability}
     row["functional_means"] = None if v.functional_means is None else [float(f) for f in v.functional_means]
     row["_verdict"] = v
@@ -3565,6 +3657,21 @@ def collect(
             if any(v is not None for v in vals):
                 per_cell[cid][m][f"seed_{field}"] = vals
                 per_cell[cid][m][f"median_{field}"] = float(np.median([v for v in vals if v is not None]))
+        rss_vals = [float(r["max_rss_mb"]) if r.get("max_rss_mb") is not None else None for r in avail_sorted]
+        if any(v is not None for v in rss_vals):
+            fin_rss = [v for v in rss_vals if v is not None]
+            per_cell[cid][m]["seed_max_rss_mb"] = rss_vals
+            per_cell[cid][m]["median_max_rss_mb"] = round(float(np.median(fin_rss)), 3)
+            per_cell[cid][m]["max_rss_mb"] = round(float(max(fin_rss)), 3)
+        for t_field in ("time_to_400_min_ess_warm_s", "time_to_400_min_ess_cold_s"):
+            if any(t_field in r for r in avail_sorted):
+                t_vals = [float(r[t_field]) if r.get(t_field) is not None else None for r in avail_sorted]
+                per_cell[cid][m][f"seed_{t_field}"] = t_vals
+                # Anti-survivor-bias: require all available seeds to converge with positive ESS.
+                if t_vals and all(v is not None for v in t_vals):
+                    per_cell[cid][m][t_field] = round(float(np.median(t_vals)), 6)  # type: ignore[arg-type]
+                else:
+                    per_cell[cid][m][t_field] = None
         for field in ("functional_diag_clean", "weight_diag_clean"):
             if any(r.get(field) is not None for r in avail_sorted):
                 per_cell[cid][m][f"seed_{field}"] = [r.get(field) for r in avail_sorted]
@@ -3632,6 +3739,7 @@ def collect(
             per_cell[cid][m]["median_compile_s"] = float(np.median(compile_s))
     if block_split_ref:
         _score_blocks(plan, refs, groups, per_cell)
+    from .diagnostics import compute_time_to_400_bias_ess
     from .friends_targets import functional_bnn_score_summary, is_friends_bnn
     from .open_ended import suite_cell_open_score
 
@@ -3639,6 +3747,16 @@ def collect(
     for cid, ms in per_cell.items():
         for cell in ms.values():
             if sum(cell["status"].get(s, 0) for s in _NON_APPLICABLE_STATUSES) != cell["n"]:
+                b_obj = cell.get("bias_ess")
+                b_val = b_obj.get("bias_ess") if isinstance(b_obj, Mapping) else None
+                all_seeds_ok = cell.get("status") == {"ok": cell["n"]}
+                cell["time_to_400_bias_ess_s"] = compute_time_to_400_bias_ess(
+                    bias_ess=b_val,
+                    wall_seconds=cell.get("median_wall_s"),
+                    sampling_seconds=cell.get("median_sampling_s", cell.get("median_sample_s")),
+                    max_rhat=cell.get("median_max_rhat"),
+                    status="ok" if all_seeds_ok else "failed",
+                )
                 if is_friends_bnn(cid):
                     cell["functional_bnn"] = functional_bnn_score_summary(cell, case_id=cid)
                 cell["open_score"] = suite_cell_open_score(cell)

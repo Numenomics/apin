@@ -218,6 +218,7 @@ class RunSubmission:
     warm_wall_seconds: float | None = None
     chains: np.ndarray | None = None
     stationarity_report: Any = None
+    max_rss_mb: float | None = None
 
 
 @dataclass(frozen=True)
