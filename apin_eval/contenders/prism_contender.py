@@ -30,6 +30,7 @@ import ctypes
 import json
 import math
 import os
+import re
 import weakref
 from typing import Any
 
@@ -145,6 +146,25 @@ class _PrismFFI:
             lib.numenomics_prism_from_json.argtypes = [cp, pvp, pvp]
             lib.numenomics_prism_from_json.restype = ctypes.c_int
 
+        self.has_prior_shift = hasattr(lib, "numenomics_prism_prior_shift_resample")
+        if self.has_prior_shift:
+            # numenomics_prism_prior_shift_resample(
+            #   candidates, log_ratios, n_candidates, d_theta, n_out, seed,
+            #   out_draws, out_ess, out_psis_k_hat, out_err)
+            lib.numenomics_prism_prior_shift_resample.argtypes = [
+                dp,
+                dp,
+                sz,
+                sz,
+                sz,
+                ctypes.c_uint64,
+                dp,
+                dp,
+                dp,
+                pvp,
+            ]
+            lib.numenomics_prism_prior_shift_resample.restype = ctypes.c_int
+
         if self.has_sets:
             # numenomics_prism_fit_sets(
             #   schema_kind, items_flat, set_offsets, n_train, item_dim,
@@ -197,6 +217,45 @@ class _PrismFFI:
 
     def take_string(self, ptr: ctypes.c_void_p) -> str:
         return _native.take_string(self.lib, ptr)
+
+    def prior_shift_resample(
+        self,
+        candidates: np.ndarray,
+        log_ratios: np.ndarray,
+        n_out: int,
+        seed: int,
+    ) -> tuple[np.ndarray, float, float]:
+        if not self.has_prior_shift:
+            raise RuntimeError("loaded libnumenomics_ffi does not export numenomics_prism_prior_shift_resample")
+        cand = np.require(candidates, dtype=np.float64, requirements=("C_CONTIGUOUS", "ALIGNED"))
+        lr = np.require(log_ratios, dtype=np.float64, requirements=("C_CONTIGUOUS", "ALIGNED"))
+        if cand.ndim != 2 or cand.shape[0] < 2 or cand.shape[1] < 1:
+            raise ValueError(f"candidates must have shape (n_candidates>=2, d_theta>=1), got {cand.shape}")
+        if lr.ndim != 1 or lr.shape[0] != cand.shape[0]:
+            raise ValueError(f"log_ratios shape {lr.shape} mismatches candidates count {cand.shape[0]}")
+        n_out_int = int(n_out)
+        if n_out_int < 1:
+            raise ValueError(f"n_out must be >= 1, got {n_out}")
+        n_cand, d_theta = cand.shape
+        out_draws = np.empty((n_out_int, d_theta), dtype=np.float64)
+        out_ess = np.empty(1, dtype=np.float64)
+        out_k_hat = np.empty(1, dtype=np.float64)
+        err = ctypes.c_void_p()
+        rc = self.lib.numenomics_prism_prior_shift_resample(
+            _c_f64(cand),
+            _c_f64(lr),
+            n_cand,
+            d_theta,
+            n_out_int,
+            ctypes.c_uint64(seed),
+            _c_f64(out_draws),
+            _c_f64(out_ess),
+            _c_f64(out_k_hat),
+            ctypes.byref(err),
+        )
+        if rc != 0:
+            raise self.error(err, "numenomics_prism_prior_shift_resample", rc)
+        return out_draws, float(out_ess[0]), float(out_k_hat[0])
 
 
 _PRISM_FFI_CACHE: dict[str, _PrismFFI | None] = {}
@@ -285,29 +344,51 @@ class _RustPrismHandle:
             )
             fn_name = "numenomics_prism_fit_dense"
         else:
-            schema_code = 1 if self.obs_kind in {"exchangeable_set", "nested_set"} else 2
+            schema_code = 3 if self.obs_kind == "nested_set" else (1 if self.obs_kind == "exchangeable_set" else 2)
             flat, offsets = _pack_csr_sets(ys_list, item_dim)
             self.d_y = 0
-            rc = ffi.lib.numenomics_prism_fit_sets(
-                ctypes.c_int32(schema_code),
-                _c_f64(flat),
-                _c_usize(offsets),
-                n_train,
-                item_dim,
-                _c_f64(th),
-                self.d_theta,
-                _c_i32(kinds),
-                _c_f64(lo),
-                _c_f64(hi),
-                cfg_bytes,
-                ctypes.c_uint64(seed),
-                ctypes.byref(model),
-                ctypes.byref(summ),
-                ctypes.byref(err),
-            )
             fn_name = "numenomics_prism_fit_sets"
 
+            def _fit_sets(code: int) -> int:
+                return ffi.lib.numenomics_prism_fit_sets(
+                    ctypes.c_int32(code),
+                    _c_f64(flat),
+                    _c_usize(offsets),
+                    n_train,
+                    item_dim,
+                    _c_f64(th),
+                    self.d_theta,
+                    _c_i32(kinds),
+                    _c_f64(lo),
+                    _c_f64(hi),
+                    cfg_bytes,
+                    ctypes.c_uint64(seed),
+                    ctypes.byref(model),
+                    ctypes.byref(summ),
+                    ctypes.byref(err),
+                )
+
+            rc = _fit_sets(schema_code)
+            if (rc != 0 or not model.value) and schema_code == 3:
+                if model.value:
+                    ffi.lib.numenomics_prism_free(model)
+                    model = ctypes.c_void_p()
+                if summ.value:
+                    ffi.take_string(summ)
+                    summ = ctypes.c_void_p()
+                msg = _native.consume_error(ffi.lib, err)
+                err = ctypes.c_void_p()
+                if rc != 0 and re.search(r"\binvalid schema_kind 3\b", msg):
+                    # Graceful fallback for older libnumenomics_ffi binaries without NestedSet (schema_kind=3).
+                    rc = _fit_sets(1)
+                else:
+                    raise RuntimeError(f"{fn_name} failed (rc={rc}): {msg}")
+
         if rc != 0 or not model.value:
+            if model.value:
+                ffi.lib.numenomics_prism_free(model)
+            if summ.value:
+                ffi.take_string(summ)
             raise ffi.error(err, fn_name, rc)
         self._ptr = model
         self._finalizer = weakref.finalize(self, ffi.lib.numenomics_prism_free, ctypes.c_void_p(model.value))
