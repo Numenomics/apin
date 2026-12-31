@@ -104,7 +104,7 @@ const names = {
   frontier_ill_posed_inverse_64d: "Ill-posed inverse",
   frontier_damped_spectral_24d: "Damped spectroscopy",
 };
-const { engineName, outcome, lower, measure, benchmarkRows, winners, cleanRuns, verdict, versionVerdict, sectionOf, versionMeasure } = EvalResults;
+const { engineName, outcome, lower, measure, benchmarkRows, winners, cleanRuns, verdict, versionVerdict, sectionOf, versionMeasure, costs, comparable, costGap } = EvalResults;
 const esc = (v) =>
   String(v ?? "")
     .replaceAll("&", "&amp;")
@@ -135,7 +135,13 @@ const families = {
       bias_ess_per_s: ["Per second", "Bias-ESS per second"],
       bias_ess_per_1k_evals: ["Per 1k evals", "Bias-ESS per 1,000 evaluations"],
       bias_ess: ["Per run", "Bias-ESS per run"],
+      time_to_400_min_ess_warm_s: ["ESS, warm", "Warm time to 400 ESS"],
+      time_to_400_min_ess_cold_s: ["ESS, cold", "Cold time to 400 ESS"],
+      time_to_400_bias_ess_s: ["Bias-ESS", "Time to 400 Bias-ESS"],
+      max_rss_mb: ["Peak memory", "Peak memory"],
     },
+    // The bar shows one switch for each group, in this order.
+    groups: [["", 3], ["Time to 400", 3], ["", 1]],
   },
   sbi: {
     title: "Score",
@@ -188,7 +194,16 @@ let s = state(),
   sources = null, // model_sources.json once a model was opened, or the Error that stopped it
   version = 0;
 const minus = (text) => text.replace("-", "−");
-function fmt(v, k) {
+/* A cost with its unit: three digits, or none after the point on an axis. Never zero. */
+function cost(v, k, round) {
+  if (!(v > 0) || !Number.isFinite(v)) return "–";
+  const digits = (x) => round ? +x.toPrecision(3) + "" : x >= 99.95 ? Math.round(x).toLocaleString("en-US") : x.toFixed(x >= 9.995 ? 1 : 2);
+  const [x, unit] = k === "max_rss_mb" ? (v < 1023.5 ? [v, "MB"] : [v / 1024, "GB"])
+    : v < 0.9995 ? [v * 1000, "ms"] : v < 59.95 ? [v, "s"] : v < 3597 ? [v / 60, "min"] : [v / 3600, "h"];
+  return (x < 0.01 ? "<0.01" : digits(x)) + NBSP + unit;
+}
+function fmt(v, k, round) {
+  if (costs.includes(k)) return cost(v, k, round);
   if (v === Infinity || v === -Infinity) return v < 0 ? "−∞" : "∞";
   if (!Number.isFinite(v)) return "–";
   if (["evals", "divs", "count"].includes(k)) return minus(Math.round(v).toLocaleString("en-US"));
@@ -244,8 +259,9 @@ function view(tab = s.tab) {
   const family = tab !== "simulation" ? "ess" : shown[0]?.suite === 4 ? "pfn" : "sbi";
   const options = families[family].options;
   // Versions compare ratios to nutpie, so a target needs nutpie > 0 and one measured version.
+  // Above 1× must mean better there, which rules out the costs.
   const measured = (k) => shown.some((r) => tab === "versions"
-    ? versionMeasure(r.nutpie, k) > 0 && Object.values(r.versions ?? {}).some((c) => versionMeasure(c, k) != null)
+    ? !costs.includes(k) && versionMeasure(r.nutpie, k) > 0 && Object.values(r.versions ?? {}).some((c) => versionMeasure(c, k) != null)
     : Object.values(r.methods).some((m) => valueOf(m, k) != null));
   const available = Object.keys(options).filter(measured);
   const key = available.includes(s[family]) ? s[family] : available[0] ?? Object.keys(options)[0];
@@ -277,9 +293,13 @@ const ordered = (v) => {
 const segment = (attr, name, items) => `<div class="seg" role="group" aria-label="${name}">${items.map((i) =>
   `<button data-${attr}="${esc(i.id)}" aria-pressed="${i.pressed}"${i.on ? "" : ` disabled title="${esc(i.why)}"`}>${esc(i.text)}</button>`).join("")}</div>`;
 function controls(v) {
-  return `<div class="controls"><span class="controls-title">${families[v.family].title}</span>
-    ${segment("measure", "Measure", Object.entries(v.options).map(([id, [text]]) =>
-      ({ id, text, pressed: id === v.key && v.available.includes(id), on: v.available.includes(id), why: "Not recorded here" })))}
+  const { title, groups = [["", Infinity]] } = families[v.family];
+  const why = (id) => !costs.includes(id) ? "Not recorded here" : v.tab === "versions" ? "Not compared between versions"
+    : "Not recorded here. Releases before v0.10.0 do not have it";
+  const items = Object.entries(v.options).map(([id, [text]]) =>
+    ({ id, text, pressed: id === v.key && v.available.includes(id), on: v.available.includes(id), why: why(id) }));
+  return `<div class="controls"><span class="controls-title">${title}</span>
+    ${groups.map(([name, n]) => `${name ? `<span class="controls-title">${name}</span>` : ""}${segment("measure", name || "Measure", items.splice(0, n))}`).join("")}
     ${segment("scope", v.tab === "simulation" ? "Study" : "Hardware", v.scopes.map((x) =>
       ({ ...x, pressed: x.id === v.scope, why: "Not run for this suite" })))}</div>`;
 }
@@ -291,10 +311,10 @@ function navigation() {
 /* ---------- shaded tables ---------- */
 // Bias-ESS and speedups span orders of magnitude: log scale. Shares and coverage are bounded: tint() is linear.
 const heatCell = (strength, extra = "") => `class="heat${extra}" style="--tint:${(6 + 94 * strength).toFixed(1)}%"`;
-function heatKey() {
+function heatKey(key) {
   const factors = Array.from({ length: EvalResults.HEAT_DECADES + 1 }, (_, d) => 10 ** d);
   const strengths = EvalResults.heat(factors.map((x) => 1 / x));
-  return `<p class="heat-key">Times below the best, log scale <span class="heat-ramp">${factors.map((x, i) =>
+  return `<p class="heat-key">Times ${ascending(key) ? "above" : "below"} the best, log scale <span class="heat-ramp">${factors.map((x, i) =>
     `<span ${heatCell(strengths[i])}>${i ? x.toLocaleString("en-US") + "×" + (i === factors.length - 1 ? "+" : "") : "Best"}</span>`).join("")}</span></p>`;
 }
 const tint = (strength) => `style="--tint:${(100 * (0.03 + 0.42 * Math.max(0, Math.min(1, strength)))).toFixed(1)}%"`;
@@ -354,10 +374,13 @@ function keyFor(seen, wording = {}) {
 
 function scoreCells(v, r, ids) {
   const values = ids.map((id) => valueOf(r.methods[id], v.key));
-  const strengths = EvalResults.heat(values);
+  const compared = ids.map((id) => comparable(r.methods[id], v.key));
+  const strengths = EvalResults.heat(values.map((x, i) => (compared[i] ? x : null)), ascending(v.key));
   return ids.map((id, i) => {
     const m = r.methods[id];
     if (!m || outcome(m) === "missing") return absent(v, i, "N/A", "Not run on this model");
+    if (values[i] == null && costs.includes(v.key)) return absent(v, i, `–<small>${ratio(m, id)}</small>`, costGap(m, v.key));
+    if (!compared[i]) return `<td class="flat${divider(v, i)}" title="Some runs did not converge, so it is not compared">${fmt(values[i], v.key)}<small>${ratio(m, id)}</small></td>`;
     if (values[i] == null) return verdict(m) ? absent(v, i, `–<small>${ratio(m, id)}</small>`)
       : absent(v, i, "–", legacy(m) ? "Incomplete (legacy)" : "Not recorded");
     return `<td ${heatCell(strengths[i], divider(v, i))}>${fmt(values[i], v.key)}<small>${ratio(m, id)}</small></td>`;
@@ -379,9 +402,25 @@ function overview(v) {
     ${rs.map((r) => `<tr><th scope="row"><button data-tab="${tab}" data-model="${esc(r.target)}">${esc(label(r))}</button></th>${scoreCells(v, r, ids)}</tr>`).join("") ||
       `<tr><td class="absent only" colspan="${ids.length + 1}">Only run on ${esc([...new Set(all.map((r) => laneWords(r.lane)))].join(" and "))}</td></tr>`}</tbody>`).join("");
   return modeLegend(v) + section("Results",
-    `${v.options[v.key][1]}, higher is better. Stronger colour is closer to the best in the row.`,
-    cleanKey(v) + heatKey() + scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}${scores}</table>`)) +
+    `${v.options[v.key][1]}, ${better(v.key)}. Stronger colour is closer to the best in the row.`,
+    cleanKey(v) + costKey(v) + heatKey(v.key) + scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}${scores}</table>`)) +
   diagnostics(v);
+}
+
+/* What a cost includes. The three times differ in which phases they count and in which ESS they
+ * reach, so each line draws its phases: filled when counted, dashed when left out. */
+function costKey(v) {
+  if (v.key === "max_rss_mb")
+    return `<div class="cost-key"><p><b>Peak memory.</b> The most memory that a run held at once, as the median over runs. Samplers without colour did not converge on that model, so they are not compared.</p></div>`;
+  if (!costs.includes(v.key)) return "";
+  const phases = (on) => `<span class="phases">${["Compile", "Warmup", "Sampling"].map((name, i) => `<i class="${on[i] ? "on" : ""}">${on[i] ? name : `<s>${name}</s>`}</i>`).join("")}</span>`;
+  const lines = [
+    ["time_to_400_min_ess_warm_s", "ESS, warm", [0, 1, 1], "The model is already compiled."],
+    ["time_to_400_min_ess_cold_s", "ESS, cold", [1, 1, 1], "The first run, which has to compile."],
+    ["time_to_400_bias_ess_s", "Bias-ESS", [0, 1, 1], "Warm, to a Bias-ESS of 400, which also counts the error against the reference."],
+  ];
+  return `<div class="cost-key"><p><b>Time to 400.</b> Wall time with the sampling phase scaled to reach an ESS of 400. ESS is the smaller of bulk and tail and comes from the chains alone, so a biased sampler can still look fast. A dash means that not every run converged (R̂ ≤ 1.05).</p>
+    <dl>${lines.map(([id, name, on, text]) => `<div${id === v.key ? ' class="chosen"' : ""}><dt>${name}</dt><dd>${phases(on)}</dd><dd>${text}</dd></div>`).join("")}</dl></div>`;
 }
 
 /* ---------- what the words mean ---------- */
@@ -473,7 +512,8 @@ function number(m, k, note = "") {
     : m.gpu && m.max_rhat > 1.05 ? `<span class="alert">R̂ ${m.max_rhat.toFixed(2)}</span>` : ratio(m);
   const small = [note && esc(note), runs].filter(Boolean).join(" ");
   const exact = valueOf(m, k);
-  return `<span class="num"${Number.isFinite(exact) ? ` title="${exact}"` : ""}>${m ? fmt(exact, k) : "–"}${small ? `<small>${small}</small>` : ""}</span>`;
+  const gap = m && costs.includes(k) ? costGap(m, k) : null;
+  return `<span class="num"${gap ? ` title="${gap}"` : Number.isFinite(exact) ? ` title="${exact}${costs.includes(k) ? (k === "max_rss_mb" ? " MB" : " s") : ""}"` : ""}>${m ? fmt(exact, k) : "–"}${small ? `<small>${small}</small>` : ""}</span>`;
 }
 const peersOf = (v, r) => Object.fromEntries(Object.entries(r.methods).filter(([id]) => !ownOf(v, id)));
 function bestPeer(v, r) {
@@ -531,7 +571,7 @@ function results(v) {
     ${v.own.map((o) => `<span class="num">${esc(o.name)}</span>`).join("")}<span class="num peer-cell">Best other</span><span></span></div>`;
   return section("Results",
     `${about}${mix ? ` This table has ${mix}.` : ""} ${v.options[v.key][1]}, ${better(v.key)}. Select a model to see every ${v.family === "ess" ? "sampler" : "method"}.`,
-    `${v.family === "ess" ? cleanKey(v) : ""}${legend(v)}<div class="rows own-${v.own.length}">${head}${v.rows.map((r) => modelRow(v, r, scale)).join("")}</div>`);
+    `${v.family === "ess" ? cleanKey(v) + costKey(v) : ""}${legend(v)}<div class="rows own-${v.own.length}">${head}${v.rows.map((r) => modelRow(v, r, scale)).join("")}</div>`);
 }
 
 /* ---------- one model, every method ---------- */
@@ -539,7 +579,7 @@ const seconds = (x) => (Number.isFinite(x) ? (x > 0 && x < 0.01 ? "<0.01" : fmt(
 const basis = (m) => m?.status === "skipped" ? (m.skip_reason === "grade_a_only" ? "Analytic only" : "Continuous only")
   : { trained_under_meter: "Fitted here", inference_with_supplied_artifact: "Pretrained" }[m?.provenance] ?? "Analytic";
 function detailColumns(v, hasEss) {
-  const score = { title: v.family === "ess" ? "Bias-ESS" : v.options[v.key][0], text: (m) => fmt(valueOf(m, v.key), v.key) };
+  const score = { title: costs.includes(v.key) ? (v.key === "max_rss_mb" ? "Memory" : "To 400") : v.family === "ess" ? "Bias-ESS" : v.options[v.key][0], text: (m) => fmt(valueOf(m, v.key), v.key) };
   if (v.family === "ess") return [score,
     hasEss ? { title: "ESS", quiet: true, text: (m) => fmt(chainEss(m, v.key), v.key) } : { title: "Wall time", quiet: true, text: (m) => seconds(m.wall_s) },
     { title: "Clean runs", always: true, text: (m) => verdict(m) ? ratio(m) : "–" }];
@@ -603,7 +643,7 @@ function methodLines(v, r, entries, scale) {
   }).join("");
   const essNote = !hasEss ? "" : " The circle is the usual ESS, calculated from the chains alone." + (v.tab === "gpu"
     ? " It counts every kept draw, while Bias-ESS stops at 1,024 draws." : " A circle well to the right means the chains look better than the answer is.");
-  return `${head}${lines}${v.family === "ess" ? `<p class="caption">Bias-ESS measures accuracy against the reference.${essNote}</p>` : ""}`;
+  return `${head}${lines}${costs.includes(v.key) ? `<p class="caption">${v.options[v.key][1]}, ${better(v.key)}.</p>` : v.family === "ess" ? `<p class="caption">Bias-ESS measures accuracy against the reference.${essNote}</p>` : ""}`;
 }
 function detail(v, r, scale) {
   if (v.family === "ess") return drawer(v, r, scale);
@@ -660,6 +700,10 @@ function tiersOf(m) {
 const lowest = (m, key) => { const xs = EvalResults.runsOf(m).map((run) => run[key]).filter((x) => x != null); return xs.length ? Math.min(...xs) : null; };
 const rateOf = (m, kind) => m.wall_s > 0 && m[`min_ess_${kind}`] != null ? m[`min_ess_${kind}`] / m.wall_s : m[`ess_${kind}_per_s`];
 const rhatText = (x) => x == null ? "–" : `<span class="${x > EvalResults.RHAT.clean ? "alert" : ""}">${x.toFixed(x < 2 ? 3 : 2)}</span>`;
+const costCell = (key) => (m) => {
+  const gap = costGap(m, key);
+  return gap ? `<span title="${gap}">–</span>` : fmt(measure(m, key), key);
+};
 const metricGroups = [
   ["Chains alone (ArviZ)", [
     ["max R̂", "Split rank-normalized R̂ (Vehtari et al. 2021), worst parameter of the worst run", (m) => rhatText(EvalResults.breakdown([m]).worstRhat ?? m.max_rhat)],
@@ -680,6 +724,12 @@ const metricGroups = [
     ["Wall", "Warmup and sampling", (m) => seconds(m.wall_s) + (m.wall_includes_compile ? `${NBSP}*` : "")],
     ["Compile", "Building the model", (m) => seconds(m.compile_s)],
     ["Total", "Compile and wall time together", (m) => seconds(m.total_s ?? (m.compile_s != null && m.wall_s != null ? m.compile_s + m.wall_s : null))]]],
+  ["Time to 400", [
+    ["ESS, warm", "Warmup, and sampling scaled to 400 ESS (the smaller of bulk and tail)", costCell("time_to_400_min_ess_warm_s")],
+    ["ESS, cold", "Compile, warmup, and sampling scaled to 400 ESS", costCell("time_to_400_min_ess_cold_s")],
+    ["Bias-ESS", "Warmup, and sampling scaled to a Bias-ESS of 400", costCell("time_to_400_bias_ess_s")]]],
+  ["Memory", [
+    ["Peak", "The most memory that a run held at once (resident set size)", costCell("max_rss_mb")]]],
 ];
 function metricTable(v, entries) {
   const cells = metricGroups.map(([, columns]) => columns);
@@ -710,6 +760,8 @@ function runPane(v, entries) {
     ["min Bulk-ESS", (run) => fmt(run.bulk, "count")], ["min Tail-ESS", (run) => fmt(run.tail, "count")],
     ["Divergences", (run) => run.divs == null ? missingDivs(id, m) : `<span class="${run.divs ? "caution" : ""}">${fmt(run.divs, "divs")}</span>`],
     optional("ebfmi", "E-BFMI", (x) => fmt(x)), optional("pareto", "Pareto k̂", (x) => fmt(x)), optional("kish", "Kish ESS", (x) => fmt(x, "count")),
+    optional("warm400", "To 400 ESS, warm", (x) => fmt(x, "time_to_400_min_ess_warm_s")), optional("cold400", "To 400 ESS, cold", (x) => fmt(x, "time_to_400_min_ess_cold_s")),
+    optional("rss", "Peak memory", (x) => fmt(x, "max_rss_mb")),
     ["Bias-ESS", (run) => fmt(run.bias, "bias_ess")],
     ["RefereeV2", (run) => `${tier(run.tier, 1)}${run.n ? `<small>${fmt(run.n, "count")} i.i.d. draws</small>` : ""}`],
     ["Diagnostics", (run) => !run.ok ? `<span class="alert">${esc(run.status)}</span>` : FLAGS[run.flag] ? `<span class="${FLAGS[run.flag][0]}">${FLAGS[run.flag][1]}</span>` : m.divs_unreported ? missingDivs(id, m) : "–"],
@@ -730,7 +782,7 @@ function diagnosticsPane(v, r, scale) {
   const native = r.methods.native?.wall_includes_compile ? " * The native wall time already includes compiling." : "";
   return `${metricTable(v, entries)}
     <p class="caption">R̂ shows the worst run and divergences are summed. All other numbers are the median run.${native}</p>${footnotes({ ...v, rows: [r] })}
-    <h3>Accuracy beside chain ESS</h3>${methodLines(v, r, entries, scale)}
+    <h3>${costs.includes(v.key) ? v.options[v.key][1] : "Accuracy beside chain ESS"}</h3>${methodLines(v, r, entries, scale)}
     ${runPane(v, entries)}
     ${fold("cost", "More on cost and error estimates", fieldTable(v, complete, costFields) + fieldTable(v, complete, accuracyFields))}
     ${fold("risk", "Paired differences in risk, Cascade minus the other sampler", charts.riskForest(r))}
@@ -899,7 +951,7 @@ function versions(v) {
       return `<tr><th scope="row">${esc(label(r))}</th>${xs.map((x) => `<td class="${x != null && x === top ? "best" : ""}">${fmt(x, v.key)}</td>`).join("")}<td>${fmt(versionMeasure(r.nutpie, v.key), v.key)}</td></tr>`; }).join("")}</tbody></table>`);
   return section("Results", `${v.options[v.key][1]} as a multiple of nutpie on the same model, then the median over each suite. Above 1× is better than nutpie, and a failed run counts as zero. Stronger colour is closer to the best version in the column. Select a version to see every model.`,
     `<div class="legend"><span>${mark("white")}${doc("passes", "White-box")}</span><span>${mark("black")}${doc("cascade", "Black-box")}</span></div>` +
-    heatKey() + scroller(`<table class="shaded versions">${head}<tbody>${body}</tbody></table>`) + fold("versions", "Every model and version", every)) +
+    heatKey(v.key) + scroller(`<table class="shaded versions">${head}<tbody>${body}</tbody></table>`) + fold("versions", "Every model and version", every)) +
   section("Diagnostics", "Share of clean runs. " + CLEAN, scroller(`<table class="shaded versions">${head}<tbody>${newest.map((x) =>
     `<tr><th scope="row">${heading(x)}</th>${progress.get(x.id).map((p) => p.n ? shareCell(p.clean) : `<td class="absent">N/A</td>`).join("")}</tr>`).join("")}</tbody></table>`));
 }

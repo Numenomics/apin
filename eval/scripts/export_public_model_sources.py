@@ -150,13 +150,14 @@ _ROW_FIELDS = {
         brier ci95_high ci95_low compile_s coverage90 coverage_90 debiased_bias_ess debiased_worst_risk
         debiased_worst_risk_se decision_crps diag_clean dim divs divs_unreported ebfmi ece elpd energy_score es_skill
         evals excess_nll excess_nll_infinite feature_dim function_rhat gate has_decision heldout_log_q infer_ms jit_s
-        joint_nll_infinite k k1000_s kish_ess latent locked_ood lppd marginal_nll max_kept_draws max_rhat max_split_rhat
+        joint_nll_infinite k k1000_s kish_ess latent locked_ood lppd marginal_nll max_kept_draws max_rhat max_rss_mb max_split_rhat
         mean_diff mean_err mean_nll mean_std_risk median_density_evals median_grad_evals median_meter_evals_diff
         median_n_rel median_worker_reported_evals min_ess min_ess_bulk min_ess_bulk_per_s min_ess_tail
         min_ess_tail_per_s n_blocks n_chains n_context n_draws n_draws_total n_ok n_rel n_samples_per_chain n_seeds
         n_warmup obs_dim ok_seeds open_score oracle_batch_c pareto_k primary_score query_err ref_c2st ref_sw1 rmse
         rmst_precision_s rmst_s s_exploratory s_precision s_standard sample_s sampling_evals sampling_s sbc_ks_stat se
-        sealed_holdout spread_err tail_err time_s total_s train_s transfer_ood tv wall_s warmup_evals
+        sealed_holdout spread_err tail_err time_s time_to_400_bias_ess_s time_to_400_min_ess_cold_s
+        time_to_400_min_ess_warm_s total_s train_s transfer_ood tv wall_s warmup_evals
         warmup_s weight_rhat whitebox_active whitebox_funnel_edges whitebox_schur_eliminated worst_bias_share worst_es
     """),
     **_fields("label", """
@@ -178,7 +179,7 @@ _ROW_FIELDS = {
 # One value for each seed.
 _SEED_FIELDS = {
     **_fields("score[]", "bias_ess compile_s diag_clean divs ebfmi evals kish_ess max_rhat min_ess_bulk min_ess_tail"
-                         " n_rel pareto_k time_s"),
+                         " n_rel pareto_k time_s max_rss_mb time_to_400_min_ess_cold_s time_to_400_min_ess_warm_s"),
     **_fields("label[]", "reliability rung status"),
     **_fields("referee[]", "referee"),
 }

@@ -461,6 +461,18 @@ def cross_check(doc: dict[str, Any], cells: dict[tuple[str, str], list[dict[str,
 # apin.run.v1: cells and targets
 # ---------------------------------------------------------------------------
 
+def cost_context(agg: dict[str, Any]) -> dict[str, Any]:
+    """Times to 400 ESS and median peak memory (MiB), recorded from v0.10.0 on.
+
+    A recorded null stays null (no time exists, because some seed did not converge), and an
+    unrecorded field stays absent. The viewer explains the two differently.
+    """
+    out = {key: agg[key] for key in ("time_to_400_min_ess_warm_s", "time_to_400_min_ess_cold_s", "time_to_400_bias_ess_s") if key in agg}
+    if "median_max_rss_mb" in agg:
+        out["max_rss_mb"] = agg["median_max_rss_mb"]
+    return out
+
+
 def apin_context(agg: dict[str, Any]) -> dict[str, Any]:
     """Referee v2 context of one (case, method): everything ``apin.run.v1`` measured."""
     bias = agg.get("bias_ess") or {}
@@ -487,12 +499,10 @@ def apin_context(agg: dict[str, Any]) -> dict[str, Any]:
     for key in ("open_score", "debiased_bias_ess", "mean_std_risk", "worst_bias_share", "debiased_worst_risk", "debiased_worst_risk_se"):
         if key in bias or key in agg:
             out[key] = bias.get(key, agg.get(key))
-    for key in ("jit_s", "warmup_s", "sampling_s", "sample_s", "total_s", "warmup_evals", "sampling_evals", "min_ess_bulk", "min_ess_tail", "max_rss_mb"):
+    for key in ("jit_s", "warmup_s", "sampling_s", "sample_s", "total_s", "warmup_evals", "sampling_evals", "min_ess_bulk", "min_ess_tail"):
         if "median_" + key in agg:
             out[key] = agg["median_" + key]
-    for key in ("time_to_400_min_ess_warm_s", "time_to_400_min_ess_cold_s", "time_to_400_bias_ess_s"):
-        if key in agg:
-            out[key] = agg[key]
+    out.update(cost_context(agg))
     if "paired_risk_vs_numenomics" in agg or "paired_risk" in agg:
         out["paired_risk"] = agg.get("paired_risk_vs_numenomics", agg.get("paired_risk"))
     if agg.get("evals_source"):

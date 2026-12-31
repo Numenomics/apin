@@ -43,6 +43,9 @@ const {
   versionVerdict,
   HEAT_DECADES,
   heat,
+  costs,
+  costGap,
+  runsOf,
 } = require("../web/results.js");
 const v081 = require("../web/data/releases/v0.8.1.json");
 const v080 = require("../web/data/releases/v0.8.0.json");
@@ -1198,7 +1201,8 @@ test("local apin.run.v1 case summaries use recorded diagnostic medians or seed a
 });
 
 // Run the actual renderers without starting a browser or loading a published release.
-function viewer(data, dataset = benchmarkRows(data)) {
+// The scripts of the page, loaded without a release.
+function viewerContext(data, dataset) {
   const elements = {};
   const getElementById = (id) => elements[id] ??= {
     dataset: {}, clientWidth: 1200, setAttribute() {}, querySelector() { return null; },
@@ -1212,6 +1216,10 @@ function viewer(data, dataset = benchmarkRows(data)) {
   };
   for (const file of ["charts.js", "source.js", "app.js"])
     runInNewContext(readFileSync(join(__dirname, "../web", file), "utf8"), ctx, { filename: file });
+  return ctx;
+}
+function viewer(data, dataset = benchmarkRows(data)) {
+  const ctx = viewerContext(data, dataset);
   // Render one tab. The chosen state is any subset of the page state.
   return runInNewContext(`
     current = { data };
@@ -1533,7 +1541,7 @@ test("every release defaults to per second on four threads and orders measures a
     const render = viewer(bundle(rev));
     for (const tab of cpuTabs) {
       const html = render(tab);
-      assert.deepEqual(buttons(html, "measure").map((b) => b.id), ["bias_ess_per_s", "bias_ess_per_1k_evals", "bias_ess"], `${rev} ${tab}`);
+      assert.deepEqual(buttons(html, "measure").map((b) => b.id), ["bias_ess_per_s", "bias_ess_per_1k_evals", "bias_ess", ...costs], `${rev} ${tab}`);
       assert.deepEqual(pressedIn(html, "measure"), ["bias_ess_per_s"], `${rev} ${tab}`);
       assert.deepEqual(buttons(html, "scope").slice(0, 2).map((b) => b.id), ["cpu-4", "cpu-1"], `${rev} ${tab}`);
       const four = buttons(html, "scope")[0];
@@ -2181,7 +2189,7 @@ test("the drawer compares all contenders and lists every seed of the chosen one"
   assert.match(drawer, /Untransformed public Stan/);
   assert.match(drawer, /4 runs per sampler, each 4 chains × \(1,000 warmup \+ 1,000 draws\)/);
   const heads = [...drawer.split("</thead>")[0].matchAll(/<th scope="col"[^>]*>([^<]+)</g)].map((x) => x[1]);
-  assert.deepEqual(heads, ["Sampler", "max R̂", "Bulk-ESS", "Tail-ESS", "Bulk-ESS/s", "Tail-ESS/s", "Bias-ESS/s", "RefereeV2", "Divergences", "E-BFMI", "Wall", "Compile", "Total"]);
+  assert.deepEqual(heads, ["Sampler", "max R̂", "Bulk-ESS", "Tail-ESS", "Bulk-ESS/s", "Tail-ESS/s", "Bias-ESS/s", "RefereeV2", "Divergences", "E-BFMI", "Wall", "Compile", "Total", "ESS, warm", "ESS, cold", "Bias-ESS", "Peak"]);
   assert.match(drawer, /<b>Cascade, native<\/b>/);
   const seeds = drawer.split("<h3>Every run</h3>")[1].split("</table>")[0];
   assert.deepEqual(buttons(seeds, "run").filter((b) => b.pressed).map((b) => b.id), ["cmdstan_diag_e"]);
@@ -2257,4 +2265,141 @@ test("score and version tables use the log scale, and shares stay linear", () =>
   assert.match(versions[0], /class="heat-key"[\s\S]*<td class="heat" style="--tint:100\.0%"/);
   assert.doesNotMatch(versions[1], /class="heat/);
   for (const tab of ["gpu", "simulation"]) assert.doesNotMatch(render(tab), /class="heat/, tab);
+});
+
+/* v0.8.1 with the costs that v0.10.0 records, by the formula of apin_eval/diagnostics.py. */
+const [WARM, COLD, BIAS, RSS] = costs;
+function v010() {
+  const data = structuredClone(bundle("v0.8.1"));
+  for (const { methods } of data.paper_evals.targets) for (const { apin, seeds } of Object.values(methods)) {
+    const ok = seeds.status.every((x) => x === "ok") && seeds.max_rhat.every((x) => x != null && x <= 1.05);
+    const sampling = apin.sampling_s ?? apin.sample_s ?? apin.wall_s;
+    const to400 = (ess) => (ok && ess > 0 && apin.wall_s > 0 ? apin.wall_s - sampling + (sampling * 400) / ess : null);
+    apin[WARM] = to400(Math.min(apin.min_ess_bulk, apin.min_ess_tail));
+    apin[COLD] = apin[WARM] && apin[WARM] + (apin.compile_s ?? 0);
+    apin[BIAS] = to400(apin.bias_ess);
+    apin[RSS] = 180;
+  }
+  return data;
+}
+/* One model with the given cells, as an uploaded apin.run.v1 document. */
+const upload010 = (cells, target = "exact_bimodal_2d") => ({ schema: "apin.run.v1", hardware_profile: "cpu-4", split: "dev", per_case: { [target]:
+  Object.fromEntries(Object.entries(cells).map(([id, extra]) => [id, { status: { ok: 2 }, bias_ess: { bias_ess: 100 }, median_wall_s: 2, seed_max_rhat: [1.001, 1.002], seed_divs: [0, 0], seed_diag_clean: [true, true], ...extra }])) } });
+const scoreRow = (html) => html.split("<h2>Results</h2>")[1].split(">Bimodal</button></th>")[1].split("</tr>")[0].split("</td>").slice(0, -1);
+const cellText = (html) => html.replace(/<small>[\s\S]*/, "").replace(/<[^>]+>/g, "");
+
+test("costs have a unit, three digits and no zero", () => {
+  const { fmt } = runInNewContext("({ fmt })", viewerContext());
+  const show = (key, ...xs) => xs.map((x) => fmt(x, key).replace("\u00a0", " "));
+  for (const key of [WARM, COLD, BIAS])
+    assert.deepEqual(show(key, 0.000001, 0.00042, 0.0123, 0.9994, 0.9996, 1.234, 59.94, 59.96, 90, 3599, 7200),
+      ["<0.01 ms", "0.42 ms", "12.3 ms", "999 ms", "1.00 s", "1.23 s", "59.9 s", "1.00 min", "1.50 min", "1.00 h", "2.00 h"]);
+  assert.deepEqual(show(RSS, 0.5, 64, 312.5, 1023.4, 1023.6, 1536, 20480), ["0.50 MB", "64.0 MB", "313 MB", "1,023 MB", "1.00 GB", "1.50 GB", "20.0 GB"]);
+  for (const key of costs) assert.deepEqual(show(key, null, undefined, NaN, 0, -1, Infinity), Array(6).fill("–"));
+});
+
+test("lower costs shade stronger on the same log scale", () => {
+  const near = (actual, expected) => actual.forEach((x, i) => assert.ok(Math.abs(x - expected[i]) < 1e-12, `${actual}`));
+  near(heat([0.01, 0.1, 1, 100, 1000], true), [1, 0.75, 0.5, 0, 0]);
+  near(heat([null, 0, NaN, -1, 2], true), [0, 0, 0, 0, 1]);
+  const cells = Object.fromEntries([["nutpie", 1], ["numpyro", 10], ["stanli", 100]].map(([id, x]) => [id, { [WARM]: x, [COLD]: x, [BIAS]: x, median_max_rss_mb: 50 * x }]));
+  const render = viewer(upload010(cells));
+  for (const key of costs) {
+    const html = render("overview", { ess: key });
+    assert.deepEqual(scoreRow(html).map((x) => /--tint:([\d.]+)%/.exec(x)?.[1]), ["100.0", "76.5", "53.0"], key);
+    assert.match(html, /lower is better\. Stronger colour/);
+    assert.match(html, /Times above the best, log scale/);
+    assert.deepEqual([...winners(benchmarkRows(upload010(cells))[0], key)], ["nutpie"]);
+  }
+  assert.match(render("overview"), /higher is better\. Stronger colour[\s\S]*Times below the best, log scale/);
+});
+
+test("a cell without a cost shows a dash with its reason and never wins", () => {
+  const bad = { seed_max_rhat: [1.001, 1.4], seed_diag_clean: [true, false] };
+  const doc = upload010({
+    nutpie: { [WARM]: 3, [COLD]: 4, [BIAS]: 5, max_rss_mb: 900, median_max_rss_mb: 800 },
+    numpyro: { ...bad, [WARM]: null, [COLD]: null, [BIAS]: null, median_max_rss_mb: 40 },
+    stanli: { [WARM]: 0, [COLD]: 0, [BIAS]: 0, median_max_rss_mb: 0 },
+    // A file that records a time in spite of a run that did not converge.
+    walnutpie: { ...bad, [WARM]: 0.001, [COLD]: 0.001, [BIAS]: 0.001 },
+    cmdstan_diag_e: {},
+  });
+  const [row] = benchmarkRows(doc), render = viewer(doc);
+  const ids = Object.keys(row.methods);
+  for (const key of costs) {
+    assert.deepEqual([...winners(row, key)], ["nutpie"], key);
+    assert.deepEqual(standing([row], ids, key)[0].id, key === RSS ? "numpyro" : "nutpie");
+  }
+  for (const key of [WARM, COLD, BIAS]) {
+    const cells = scoreRow(render("overview", { ess: key }));
+    assert.deepEqual(cells.map(cellText).slice(1), ["–", "–", "–", "–"], key);
+    assert.match(cells[0], /--tint:100\.0%/);
+    assert.match(cells[1], /title="Some runs did not converge, so there is no time to 400"/);
+    assert.match(cells[2], /title="No time to 400: every run must converge/);
+    assert.match(cells[4], /title="Not recorded\. Releases before v0\.10\.0/);
+    cells.slice(1).forEach((x) => assert.doesNotMatch(x, /class="heat/));
+  }
+  // Memory is still a reading when a run did not converge, but it sets no best and takes no colour.
+  const memory = scoreRow(render("overview", { ess: RSS }));
+  assert.deepEqual(memory.map(cellText), ["800\u00a0MB", "40.0\u00a0MB", "–", "–", "–"]);
+  assert.match(memory[0], /--tint:100\.0%/);
+  assert.match(memory[1], /class="flat"[^>]*title="Some runs did not converge, so it is not compared"/);
+  assert.equal(costGap({ status: ["ok", "timeout"], [WARM]: null }, WARM), "Some runs did not finish");
+});
+
+test("releases without costs keep their page, disable the switches and explain the dashes", () => {
+  for (const { rev } of manifest.releases) {
+    const render = viewer(bundle(rev));
+    for (const tab of cpuTabs) {
+      const html = render(tab);
+      const off = buttons(html, "measure").filter((b) => costs.includes(b.id));
+      assert.ok(off.length === 4 && off.every((b) => b.disabled && !b.pressed), `${rev} ${tab}`);
+      assert.match(html, tab === "versions" ? /disabled title="Not compared between versions"/ : /disabled title="Not recorded here\. Releases before v0\.10\.0 do not have it"/);
+      assert.doesNotMatch(html, /cost-key|class="flat"[^>]*not compared/);
+      // A reader who arrives with a cost selected gets the default measure, not an empty page.
+      if (rev === manifest.default_rev) assert.equal(render(tab, { ess: WARM }), html, `${rev} ${tab}`);
+    }
+  }
+  const drawer = viewer(bundle("v0.8.1"))("synthetic", { open: "exact_multimodal_4d" }).split('class="detail drawer"')[1];
+  assert.match(drawer, /<span title="Not recorded\. Releases before v0\.10\.0 do not have it">–<\/span>/);
+  assert.doesNotMatch(drawer, /To 400 ESS, warm|>Peak memory</);
+});
+
+test("a release with costs shows them in every CPU tab and in the drawer", () => {
+  const data = v010();
+  const render = viewer(data);
+  for (const tab of ["overview", "synthetic", "posteriordb", "applied", "bnn"]) for (const key of costs) {
+    const html = render(tab, { ess: key });
+    assert.deepEqual(pressedIn(html, "measure"), [key], `${tab} ${key}`);
+    assert.match(html, /class="cost-key"/);
+    assert.doesNotMatch(html.replace(/<[^>]+>/g, " "), /NaN|undefined|Infinity|null/);
+    assert.doesNotMatch(html, />0(?:\.0+)?\u00a0(?:ms|s|min|h|MB|GB)</);
+  }
+  const key = render("overview", { ess: COLD }).split('class="cost-key"')[1].split("</dl>")[0];
+  assert.match(key, /<div class="chosen"><dt>ESS, cold<\/dt>/);
+  assert.equal(key.match(/<s>Compile<\/s>/g).length, 2);
+  // The default view is the same page as before, apart from the switches.
+  const page = (html) => html.replace(/<div class="controls">[\s\S]*?<h2>/, "<h2>");
+  assert.equal(page(render("overview")), page(viewer(bundle("v0.8.1"))("overview")));
+});
+
+test("the drawer lists the costs of every sampler and every seed", () => {
+  const doc = upload010({ nutpie: { [WARM]: 0.25, [COLD]: 12, [BIAS]: 90, max_rss_mb: 2048, median_max_rss_mb: 1536,
+    [`seed_${WARM}`]: [0.2, 0.3], [`seed_${COLD}`]: [11, null], seed_max_rss_mb: [1024, 2048] } });
+  const drawer = viewer(doc)("synthetic", { open: "exact_bimodal_2d", ess: COLD }).split('class="detail drawer"')[1].replaceAll("\u00a0", " ");
+  assert.match(drawer, /<td class="edge-left">250 ms<\/td><td>12\.0 s<\/td><td>1\.50 min<\/td><td class="edge-left">1\.50 GB<\/td>/);
+  assert.match(drawer, /<h3>Cold time to 400 ESS<\/h3>/);
+  const seeds = drawer.split("<h3>Every run</h3>")[1].split("</table>")[0];
+  assert.match(seeds, />To 400 ESS, warm<[\s\S]*<td>200 ms<\/td><td>11\.0 s<\/td><td>1\.00 GB<\/td>/);
+  assert.match(seeds, /<td>300 ms<\/td><td>–<\/td><td>2\.00 GB<\/td>/);
+  assert.deepEqual(runsOf(benchmarkRows(doc)[0].methods.nutpie).map((x) => x.cold400), [11, null]);
+});
+
+test("the cost scales have round units and stay inside the plot", () => {
+  const charts = runInNewContext("charts", viewerContext());
+  const texts = (key, values) => Array.from(charts.scale(key, values).ticks, (t) => t.text.replace("\u00a0", " "));
+  assert.deepEqual(texts(WARM, [0.02, 50]), ["10 ms", "100 ms", "1 s", "10 s", "1 min", "10 min"]);
+  assert.deepEqual(texts(RSS, [100]), ["64 MB", "256 MB", "1 GB", "4 GB", "16 GB"]);
+  const wide = charts.scale(WARM, [0.0005, 5000]);
+  assert.ok(wide.x(0.0005) === 0 && wide.x(5000) === 100 && wide.x(1) > 0);
 });
