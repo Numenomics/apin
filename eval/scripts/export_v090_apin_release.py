@@ -194,7 +194,9 @@ def _build_cross_ppl_block(doc: dict[str, Any], suite: str, name: str) -> dict[s
         "wall_s_includes_compile": False,
         "timing_note": (
             "Native .num (numenomics) and peer wall_s are sampling-only (warmup_s + sample_s); "
-            "compile_s is attributed separately and total_s equals compile_s + wall_s."
+            "compile_s is attributed separately and total_s = compile_s + wall_s holds per run, "
+            "while per-model summary fields report independently computed seed medians "
+            "(so median total_s can differ slightly from median compile_s + median wall_s)."
         ),
         "rel_summary": rel_summary,
         "targets": targets,
@@ -470,15 +472,19 @@ def build_cascade_versions(release_payload: dict[str, Any]) -> dict[str, Any] | 
         v090_by_target[cid] = {"split": split, "target": t}
         v090_order.append(cid)
 
-    # Carry forward all historical rows, renaming prior `v0.8.1` -> `v0.8.1-whitebox`
-    # and appending `v0.9.0-blackbox` and `v0.9.0` on overlapping cpu-4 targets.
+    # Carry forward all historical rows with their original paired nutpie denominators untouched,
+    # renaming prior `v0.8.1` -> `v0.8.1-whitebox` and appending `v0.9.0-blackbox` and `v0.9.0`
+    # on overlapping cpu-4 targets. Keep a parallel `v090_paired_rows` view using v0.9.0's own
+    # paired m0pad nutpie cells strictly for computing v0.9.0-blackbox and v0.9.0 summaries.
     rows: list[dict[str, Any]] = []
+    v090_paired_rows: list[dict[str, Any]] = []
     matched_v090: set[str] = set()
     for entry in prev.get("targets", []):
         versions_map: dict[str, Any] = {}
         for vid, cell in (entry.get("versions") or {}).items():
             versions_map["v0.8.1-whitebox" if vid == "v0.8.1" else vid] = cell
-        nutpie_cell = entry.get("nutpie")
+        hist_nutpie_cell = entry.get("nutpie")
+        paired_nutpie_cell = hist_nutpie_cell
         lane = str(entry.get("lane") or "")
         cid = str(entry.get("target") or "")
         if lane == "cpu-4" and cid in v090_by_target:
@@ -493,16 +499,18 @@ def build_cascade_versions(release_payload: dict[str, Any]) -> dict[str, Any] | 
                 versions_map[REV] = wb_cell
             fresh_nut = v05._method_cell_from_release(methods.get(v05.CPU_COMPARATOR), n_seeds=n_seeds)
             if fresh_nut is not None:
-                nutpie_cell = fresh_nut
-        rows.append({
+                paired_nutpie_cell = fresh_nut
+        row = {
             "suite": int(entry.get("suite", 0)),
             "lane": lane,
             "split": str(entry.get("split") or ""),
             "target": cid,
             "dim": entry.get("dim"),
-            "nutpie": nutpie_cell,
+            "nutpie": hist_nutpie_cell,
             "versions": versions_map,
-        })
+        }
+        rows.append(row)
+        v090_paired_rows.append({**row, "nutpie": paired_nutpie_cell})
 
     for cid in v090_order:
         if cid in matched_v090:
@@ -519,7 +527,7 @@ def build_cascade_versions(release_payload: dict[str, Any]) -> dict[str, Any] | 
         if wb_cell is not None:
             versions_map[REV] = wb_cell
         suite_num = 1 if split in V08_APPLIED_CLASSICAL_SPLITS or split in V08_BNN_SPLITS else 0
-        rows.append({
+        row = {
             "suite": suite_num,
             "lane": "cpu-4",
             "split": split,
@@ -527,34 +535,46 @@ def build_cascade_versions(release_payload: dict[str, Any]) -> dict[str, Any] | 
             "dim": t.get("dim"),
             "nutpie": v05._method_cell_from_release(methods.get(v05.CPU_COMPARATOR), n_seeds=n_seeds),
             "versions": versions_map,
-        })
+        }
+        rows.append(row)
+        v090_paired_rows.append(row)
 
+    # Preserve every historical version's original paired summary verbatim; compute summaries
+    # strictly for the newly added v0.9.0 entries against v0.9.0's paired m0pad nutpie cells.
     versions_meta: list[dict[str, Any]] = []
     for vm in prev.get("versions", []):
-        copy = {k: v for k, v in vm.items() if k != "summary"}
+        copy = dict(vm)
         if copy.get("id") == "v0.8.1":
             copy["id"] = "v0.8.1-whitebox"
             copy["label"] = "v0.8.1-whitebox"
         versions_meta.append(copy)
-    versions_meta.append({
-        "id": f"{REV}-blackbox",
-        "label": f"{REV}-blackbox",
-        "git_sha": latest_sha,
-        "budget_note": "m0pad flat-2270 MHz (boost=0, 0 throttles, 0 quarantined), dist fat-LTO, black-box (600s peer cap)",
-    })
-    versions_meta.append({
-        "id": REV,
-        "label": REV,
-        "git_sha": latest_sha,
-        "budget_note": "m0pad flat-2270 MHz (boost=0, 0 throttles, 0 quarantined), dist fat-LTO, white-box (600s peer cap)",
-    })
-    for vm in versions_meta:
-        vm["summary"] = v05._summarize_version(vm["id"], rows)
+    for vid, budget_note in (
+        (
+            f"{REV}-blackbox",
+            "m0pad flat-2270 MHz (boost=0, 0 throttles, 0 quarantined), dist fat-LTO, black-box (600s peer cap)",
+        ),
+        (
+            REV,
+            "m0pad flat-2270 MHz (boost=0, 0 throttles, 0 quarantined), dist fat-LTO, white-box (600s peer cap)",
+        ),
+    ):
+        versions_meta.append({
+            "id": vid,
+            "label": vid,
+            "git_sha": latest_sha,
+            "budget_note": budget_note,
+            "summary": v05._summarize_version(vid, v090_paired_rows),
+        })
 
     return {
         "schema": 1,
         "latest": REV,
         "comparator": v05.CPU_COMPARATOR,
+        "comparator_note": (
+            "Historical versions (v0.2.0..v0.8.1-whitebox) preserve their original paired nutpie "
+            "summaries and reference cells from v0.8.1_cascade_versions.json; v0.9.0-blackbox and "
+            "v0.9.0 summaries are computed against v0.9.0's paired m0pad flat-2270 MHz nutpie cells."
+        ),
         "n_seeds": n_seeds,
         "n_draws": n_draws,
         "versions": versions_meta,

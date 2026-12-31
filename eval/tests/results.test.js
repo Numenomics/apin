@@ -435,12 +435,22 @@ test("v0.9.0 exports all 32 m0pad flat-2270 MHz CPU + 3 GPU + 13 Cross-PPL targe
   const bnnHtml = render("bnn");
   assert.match(bnnHtml, /<h2>Predictions<\/h2>/);
   assert.match(bnnHtml, /<h2>Benchmarks from the papers<\/h2>/);
-  // Cascade versions companion renames v0.8.1 -> v0.8.1-whitebox and appends v0.9.0-blackbox and v0.9.0.
+  // Cascade versions companion renames v0.8.1 -> v0.8.1-whitebox, preserves historical paired nutpie
+  // summaries verbatim, and appends v0.9.0-blackbox and v0.9.0 computed against v0.9.0's paired nutpie.
   const v090Versions = require("../web/data/releases/v0.9.0_cascade_versions.json");
+  const v081VersionsPrev = require("../web/data/releases/v0.8.1_cascade_versions.json");
   assert.equal(v090Versions.latest, "v0.9.0");
   const vids = v090Versions.versions.map((v) => v.id);
   assert.ok(vids.includes("v0.8.1-whitebox") && vids.includes("v0.9.0-blackbox") && vids.includes("v0.9.0"));
   assert.equal(vids.at(-1), "v0.9.0");
+  const v081InPrev = v081VersionsPrev.versions.find((v) => v.id === "v0.8.1");
+  const v081InV090 = v090Versions.versions.find((v) => v.id === "v0.8.1-whitebox");
+  assert.deepEqual(v081InV090.summary, v081InPrev.summary);
+  assert.equal(v081InV090.summary.rel_nutpie, 1.17763);
+  assert.equal(v081InV090.summary.rel_nutpie_wins, 15);
+  assert.equal(v081InV090.summary.rel_nutpie_total, 19);
+  assert.match(v090.cross_ppl.timing_note, /holds per run/);
+  assert.match(v090.cross_ppl.timing_note, /seed medians/);
 });
 
 test("v0.8.1 exports all 32 m0pad flat-2270 MHz CPU + 3 GPU targets, thermal audit, forensic notes, and cascade versions", () => {

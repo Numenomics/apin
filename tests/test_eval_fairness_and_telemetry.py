@@ -501,6 +501,41 @@ def test_export_v08_full_native_plain_stan_diagnostics_and_timing_disclosure(tmp
     assert cs["wall_s"] == pytest.approx(0.40)
     assert cs["total_s"] == pytest.approx(0.52)
 
+    # 2d. Mixed compile-inclusive and compile-separated cases in one full_native block must fail closed.
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    mixed_doc = {
+        **sep_doc,
+        "case_ids": ["exact_bimodal_2d", "exact_funnel_10d"],
+        "cells": [
+            ["b0000-m0", "ok", "Precision", 1000, 0.40, 4000, 0],
+            ["b0001-m0", "ok", "Precision", 1000, 0.50, 4000, 0],
+            ["b0002-m0", "ok", "Precision", 1000, 0.40, 4000, 0],
+            ["b0003-m0", "ok", "Precision", 1000, 0.50, 4000, 0],
+        ],
+        "per_case": {
+            "exact_bimodal_2d": sep_doc["per_case"]["exact_bimodal_2d"],
+            "exact_funnel_10d": {
+                "numenomics_whitebox:/w": {
+                    "n": 2,
+                    "status": {"ok": 2},
+                    "reliability": "ok",
+                    "rungs": {"Precision": 2},
+                    "median_n_rel": 1000.0,
+                    "median_compile_s": 0.15,
+                    "median_wall_s": 0.50,
+                    "median_total_s": 0.50,
+                    "median_evals": 4000.0,
+                    "seed_diag_clean": [True, True],
+                    "bias_ess": {"bias_ess": 800.0},
+                }
+            },
+        },
+    }
+    (mixed_dir / "sota_bakeoff_v08_full_native_dev.json").write_text(json.dumps(mixed_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="mixed full_native compile-time attribution"):
+        v08._build_full_native_block(mixed_dir)
+
 
 # ---------------------------------------------------------------------------
 # 3. _runtime_meta() host physical cores vs pinned-shard CPU affinity

@@ -329,6 +329,11 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
 
     if not cases:
         return None
+    if case_exclude_flags and len(set(case_exclude_flags)) > 1:
+        raise ValueError(
+            "mixed full_native compile-time attribution: cannot combine compile-inclusive "
+            "and compile-separated cases in one full_native block"
+        )
     wall_includes_compile = not (bool(case_exclude_flags) and all(case_exclude_flags))
     if not wall_includes_compile:
         for c in cases:
@@ -340,7 +345,8 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
         "compile_s, warmup_s, and sampling_s are reported separately for transparency."
         if wall_includes_compile
         else "full_native wall_s is sampling-only (warmup_s + sampling_s, matching peers); "
-        "compile_s is attributed separately and total_s equals compile_s + wall_s."
+        "compile_s is attributed separately and total_s = compile_s + wall_s holds per run "
+        "(per-model summary fields report independent seed medians)."
     )
     showcase_path = apin_dir / V08_SHOWCASE_FILE
     showcase = _read(showcase_path) if showcase_path.is_file() else None
