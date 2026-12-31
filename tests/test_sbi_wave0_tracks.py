@@ -304,6 +304,30 @@ def test_tracks_2_3_4_5_6_7_and_5stage_funnel_end_to_end(tmp_path: Path):
     )
     assert t5_nan["escalation"].escalated_rate == 1.0 and t5_nan["escalation"].accepted_rate == 0.0
 
+    # Astra P1-1 regression guard: even a SINGLE `-inf` proposal log_q on a drawn sample MUST escalate!
+    class _NegInfLogQMethod:
+        method_id = "neginf_logq_bad"
+        capability = "normalized_posterior"
+
+        def fit_from_bank(self, bank, rng):
+            return {"d": bank.thetas.shape[1]}, 0
+
+        def infer(self, art, fam, y_obs, oracle, infer_budget, rng):
+            draws = rng.standard_normal((infer_budget, art.payload["d"]))
+            first = draws[0].copy()
+
+            def _lq(th):
+                if np.allclose(th, first):
+                    return -math.inf
+                return -0.5 * float(np.dot(th, th))
+
+            return RepeatedInferenceOutput(draws=draws, log_q_fn=_lq)
+
+    t5_neginf = run_track5_hybrid_evaluable(
+        am_lin, _NegInfLogQMethod(), n_sim=64, n_eval=4, n_draws=32, seed=14, include_non_neural_controls=False
+    )
+    assert t5_neginf["escalation"].escalated_rate == 1.0 and t5_neginf["escalation"].accepted_rate == 0.0
+
     t5 = run_track5_hybrid_evaluable(
         am_lin, AmortizedNPESolver(), n_sim=128, n_eval=8, n_draws=64, seed=14, include_non_neural_controls=True
     )

@@ -1415,15 +1415,16 @@ def run_track5_hybrid_evaluable(
         t_bg0 = time.perf_counter()
         pre_out = wrapped_base.infer(base_art, sf.base, y_i, None, n_draws, r_i)
 
-        # Fail-closed IS ESS gate on pre-escalation proposal: NaN/+inf or zero finite weights ALWAYS escalate!
+        # Fail-closed IS ESS gate on pre-escalation proposal: ANY non-finite log_q (NaN, +inf, -inf)
+        # or zero finite log_p forces ess_ratio = 0.0 (100% escalation)!
         ess_ratio = 0.0
         gate_evals = 0
         if pre_out.log_q_fn is not None and pre_out.draws is not None and pre_out.draws.shape[0] > 0:
             log_q = np.array([float(pre_out.log_q_fn(row)) for row in pre_out.draws], dtype=np.float64)
             log_p = np.asarray(raw_oracle_i.log_joint(pre_out.draws), dtype=np.float64)
             gate_evals += int(pre_out.draws.shape[0])
-            if not (np.any(np.isnan(log_q)) or np.any(np.isposinf(log_q))):
-                finite_mask = np.isfinite(log_p) & np.isfinite(log_q)
+            if np.all(np.isfinite(log_q)):
+                finite_mask = np.isfinite(log_p)
                 if np.any(finite_mask):
                     lw_f = log_p[finite_mask] - log_q[finite_mask]
                     w_f = np.exp(lw_f - float(logsumexp(lw_f)))
@@ -1709,10 +1710,19 @@ def run_track7_calibration_shift_ood_mc(
     rob_list = build_robustness_test_banks(sf, n_eval, n_draws, 0, seed + 13)
     rob_banks = {tb.scenario: tb for tb in rob_list}
 
-    # Fit each method ONCE inside evaluate_frozen_banks and reuse that exact artifact for OOD scoring!
+    # Fit each method ONCE inside evaluate_frozen_banks and capture BOTH the exact artifact AND
+    # the exact evaluated per-observation native `ood_score`s (zero refit, zero inference rerun!).
     captured_arts: dict[str, FrozenArtifact] = {}
+    captured_ood: dict[tuple[str, str], list[float | None]] = {}
     _, all_rows = evaluate_frozen_banks(
-        sf, methods, bank, [id_bank, *rob_list], n_draws, seed + 17, artifacts_out=captured_arts
+        sf,
+        methods,
+        bank,
+        [id_bank, *rob_list],
+        n_draws,
+        seed + 17,
+        artifacts_out=captured_arts,
+        ood_scores_out=captured_ood,
     )
     id_rows = [r for r in all_rows if r.scenario == "in_distribution"]
     rob_rows: dict[str, list[PrismExtendedMethodMetrics]] = {
@@ -1752,23 +1762,13 @@ def run_track7_calibration_shift_ood_mc(
                 s_id = np.asarray(method.ood_scores(art, ys_id_ro), dtype=np.float64).reshape(-1)
                 s_ood = np.asarray(method.ood_scores(art, ys_ood_ro), dtype=np.float64).reshape(-1)
                 source = "method_ood_scores_hook"
-            elif r_id.ood_score_mean is not None or r_ood.ood_score_mean is not None:
-                # Collect native per-observation `RepeatedInferenceOutput.ood_score` using the fitted artifact
-                r_eval = np.random.default_rng(seed + 700)
-                fam_eval = sf.base if sf.base.has_log_density else None
-                outs_id = (
-                    list(adapted.infer_batch(art, fam_eval, ys_id_ro, [None] * len(ys_id_ro), n_draws, r_eval))
-                    if hasattr(adapted, "infer_batch")
-                    else [adapted.infer(art, fam_eval, ys_id_ro[k], None, n_draws, r_eval) for k in range(len(ys_id_ro))]
-                )
-                outs_ood = (
-                    list(adapted.infer_batch(art, fam_eval, ys_ood_ro, [None] * len(ys_ood_ro), n_draws, r_eval))
-                    if hasattr(adapted, "infer_batch")
-                    else [adapted.infer(art, fam_eval, ys_ood_ro[k], None, n_draws, r_eval) for k in range(len(ys_ood_ro))]
-                )
-                vals_id = [o.ood_score for o in outs_id if o.ood_score is not None]
-                vals_ood = [o.ood_score for o in outs_ood if o.ood_score is not None]
-                if len(vals_id) == len(ys_id_ro) and len(vals_ood) == len(ys_ood_ro):
+            else:
+                # Use the EXACT per-observation native `ood_score`s captured during evaluation (no rerun!)
+                raw_id = captured_ood.get((m_id, "in_distribution"), [])
+                raw_ood = captured_ood.get((m_id, "contamination"), [])
+                vals_id = [v for v in raw_id if v is not None]
+                vals_ood = [v for v in raw_ood if v is not None]
+                if len(vals_id) == len(ys_id_ro) and len(vals_ood) == len(ys_ood_ro) and len(vals_id) > 0:
                     s_id = np.asarray(vals_id, dtype=np.float64)
                     s_ood = np.asarray(vals_ood, dtype=np.float64)
                     source = "method_native_ood_score"

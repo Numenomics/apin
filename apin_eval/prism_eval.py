@@ -406,12 +406,12 @@ def _slcp_reference_posterior(y_obs: np.ndarray, n_draws: int, rng: np.random.Ge
 
     Analytical Rao-Blackwellization of SLCP:
       p(th2, th3, th4 | y) ∝ det(Sigma)^(-3/2) exp(-0.5 tr(S_y Sigma^-1)) * P(mu in [-3, 3]^2 | y_bar, Sigma/4)
-    The exact 2D bivariate-normal box probability `P(mu in [-3, 3]^2 | y_bar, Sigma/4)` is evaluated
-    to ~1e-12 accuracy via 16-point Gauss-Legendre quadrature over `mu0` combined with exact
-    conditional Gaussian `norm.cdf` for `mu1 | mu0`, eliminating all boundary-truncation bias even
-    when `P(mu in [-3, 3]^2) ~ 1e-6`. Conditional `(mu0, mu1)` is then drawn from the exact truncated
-    bivariate Gaussian (using the same 16-point conditional weights + exact inverse-CDF for `mu1 | mu0`),
-    and uniform random quadrant sign flips on `(th2, th3)` recover all 4 mirror modes exactly.
+    The 2D bivariate-normal box probability `P(mu in [-3, 3]^2 | y_bar, Sigma/4)` is evaluated via
+    32-point Gauss-Legendre quadrature over the active correlated `mu0` strip combined with exact
+    conditional Gaussian `norm.cdf` for `mu1 | mu0`, eliminating boundary-truncation bias across
+    both tight scales and high correlation. Conditional `(mu0, mu1)` is then drawn from the exact
+    truncated bivariate Gaussian (32-point conditional weights + 3 exact truncated-normal Gibbs
+    sweeps), and uniform random quadrant sign flips on `(th2, th3)` recover all 4 mirror modes.
     """
     n_draws = int(n_draws)
     y_mat = np.asarray(y_obs, dtype=np.float64).reshape(4, 2)
@@ -420,27 +420,40 @@ def _slcp_reference_posterior(y_obs: np.ndarray, n_draws: int, rng: np.random.Ge
     s00 = float(np.sum(yc[:, 0] ** 2))
     s11 = float(np.sum(yc[:, 1] ** 2))
     s01 = float(np.sum(yc[:, 0] * yc[:, 1]))
-    gl_nodes, gl_weights = np.polynomial.legendre.leggauss(20)
+    gl_nodes, gl_weights = np.polynomial.legendre.leggauss(32)
     log_gl_w = np.log(gl_weights)
 
     def _log_box_prob_and_mu_weights(
         s1: np.ndarray, s2: np.ndarray, rho: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Exact `log P(mu in [-3,3]^2 | y_bar, Sigma/4)` via 20-pt GL on `mu0` + exact `norm.cdf` for `mu1 | mu0`."""
+        """Accurate `log P(mu in [-3,3]^2 | y_bar, Sigma/4)` via 32-pt GL over the active correlated strip."""
         sd0 = 0.5 * s1
         sd1 = 0.5 * s2
         sqrt_omr2 = np.sqrt(np.maximum(1.0 - rho * rho, 1e-8))
         sd1_cond = sd1 * sqrt_omr2
-        # Adaptive integration interval on `mu0` clipped to `[-3, 3]` so tight scales (`sd0 ~ 1e-4`) resolve cleanly
+        # Active mu0 interval from marginal N(y_bar0, sd0^2) clipped to [-3, 3]
         a0 = np.maximum(-3.0, y_bar[0] - 8.0 * sd0)
         b0 = np.minimum(3.0, y_bar[0] + 8.0 * sd0)
-        # If the 8-sigma window lies outside [-3, 3], integrate over full [-3, 3]
+        # Intersect with the correlated strip where |m1(mu0)| <= 3 + 8*sd1_cond so sharp high-|rho|
+        # boundary transitions (e.g. |rho| = tanh(3) ~ 0.995) are resolved without under-sampling!
+        slope = rho * sd1 / sd0
+        strong = np.abs(rho) > 0.05
+        safe_slope = np.where(strong, slope, 1.0)
+        p_lo = y_bar[0] + (-3.0 - 8.0 * sd1_cond - y_bar[1]) / safe_slope
+        p_hi = y_bar[0] + (3.0 + 8.0 * sd1_cond - y_bar[1]) / safe_slope
+        c0 = np.minimum(p_lo, p_hi)
+        d0 = np.maximum(p_lo, p_hi)
+        a_int = np.where(strong, np.maximum(a0, c0), a0)
+        b_int = np.where(strong, np.minimum(b0, d0), b0)
+        valid_int = b_int > a_int + 1e-12
+        a0 = np.where(valid_int, a_int, a0)
+        b0 = np.where(valid_int, b_int, b0)
         empty = b0 <= a0 + 1e-12
         a0 = np.where(empty, -3.0, a0)
         b0 = np.where(empty, 3.0, b0)
         half = 0.5 * (b0 - a0)
         mid = 0.5 * (a0 + b0)
-        mu0_grid = mid[:, None] + half[:, None] * gl_nodes[None, :]  # (M, 20)
+        mu0_grid = mid[:, None] + half[:, None] * gl_nodes[None, :]  # (M, 32)
         z0 = (mu0_grid - y_bar[0]) / sd0[:, None]
         log_p0 = -0.5 * (math.log(2.0 * math.pi) + z0 * z0) - np.log(sd0[:, None])
         m1_cond = y_bar[1] + (rho * sd1 / sd0)[:, None] * (mu0_grid - y_bar[0])
@@ -1884,7 +1897,19 @@ def _reference_scores(ref, draws, w, rng):
     return classifier_c2st_accuracy(ref, c, rng), mmd, sliced_wasserstein_w1(ref, c, rng)
 
 
-def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal=False):
+def _score(
+    sf,
+    bank,
+    test,
+    method,
+    art,
+    n_draws,
+    seed,
+    prior_es,
+    *,
+    raw_proposal=False,
+    ood_scores_out: dict[tuple[str, str], list[float | None]] | None = None,
+):
     th, ys = test.test_thetas, test.test_ys
     n = len(th)
     oracles = [sf.base.make_oracle(y) if sf.base.make_oracle else None for y in ys]
@@ -2134,6 +2159,8 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         eff_draws_list, th, alpha=0.10, eval_log_weights_list=eff_lw_list
     )
     orig_w = conf_res.original.mean_finite_width
+    if ood_scores_out is not None:
+        ood_scores_out[(rep.method_id, test.scenario)] = [o.ood_score for o in outputs]
     return rep, PrismExtendedMethodMetrics(
         method_id=rep.method_id,
         family_id=sf.family_id,
@@ -2252,6 +2279,7 @@ def evaluate_frozen_banks(
     *,
     clear_jax_compilations=False,
     artifacts_out: dict[str, FrozenArtifact] | None = None,
+    ood_scores_out: dict[tuple[str, str], list[float | None]] | None = None,
 ):
     """Fit each method once and stream results before training the next method."""
     if (bank.family_id, bank.param_bounds, bank.obs_kind, bank.item_dim) != (
@@ -2315,6 +2343,7 @@ def evaluate_frozen_banks(
                             seed,
                             controls[test.scenario],
                             raw_proposal=raw,
+                            ood_scores_out=ood_scores_out,
                         )
                         if any(isinstance(v, float) and not math.isfinite(v) for v in vars(row).values()):
                             raise ValueError("nonfinite evaluation metric")
