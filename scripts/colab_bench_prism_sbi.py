@@ -62,6 +62,7 @@ from apin_eval.prism_eval import (
     make_exchangeable_normal_varn_structured,
 )
 from apin_eval.sbi import AmortizedNPESolver, PriorOnlyNegativeControl
+from apin_eval.sbi_tracks import build_funnel_stage
 from apin_eval.contenders.prism_contender import PrismContender
 from apin_eval.contenders.sbi_contender import CascadeRepeatedSolver
 
@@ -154,6 +155,13 @@ def _resolve_methods(oracle, selection, *, cpu_threads: int = 1, hardware_profil
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--stage",
+        type=int,
+        choices=(1, 2, 3, 4, 5),
+        default=None,
+        help="5-stage compute funnel preset (1=fast_dev, 2=dev_regression, 3=sealed_promotion, 4=scale_stress, 5=publication)",
+    )
+    parser.add_argument(
         "--panel",
         "--split",
         choices=("dev", "holdout", "all", "frontier", "full"),
@@ -161,14 +169,14 @@ def main(argv=None):
         help="all includes dev and holdout, full also includes frontier",
     )
     parser.add_argument("--methods", default="all", help="all, fast_core or comma-separated method IDs")
-    parser.add_argument("--budgets", default="1000,5000")
+    parser.add_argument("--budgets", default=None, help="comma-separated simulation budgets (default 1000,5000 or stage preset)")
     parser.add_argument("--tracks", default="sbi,amortized", help="sbi,amortized,robustness")
     parser.add_argument("--families", default="")
-    parser.add_argument("--seeds", type=int, default=1, help="number of consecutive seeds")
+    parser.add_argument("--seeds", type=int, default=None, help="number of consecutive seeds")
     parser.add_argument("--seed", type=int, default=20261213)
-    parser.add_argument("--n-eval", type=int, default=40)
-    parser.add_argument("--n-draws", type=int, default=256)
-    parser.add_argument("--n-ref-cases", type=int, default=10)
+    parser.add_argument("--n-eval", type=int, default=None)
+    parser.add_argument("--n-draws", type=int, default=None)
+    parser.add_argument("--n-ref-cases", type=int, default=None)
     parser.add_argument(
         "--timeout-s", type=float, default=0, help="optional wall limit per fit or evaluation"
     )
@@ -185,6 +193,17 @@ def main(argv=None):
     if args.cpu_threads < 1:
         parser.error("--cpu-threads must be >= 1")
     pin_sbi_threads(args.cpu_threads, set_xla=True, set_torch=False, enforce_affinity=True)
+    stage_spec = build_funnel_stage(args.stage) if args.stage is not None else None
+    if args.budgets is None:
+        args.budgets = ",".join(str(b) for b in (stage_spec.budgets if stage_spec else (1000, 5000)))
+    if args.seeds is None:
+        args.seeds = stage_spec.seeds if stage_spec else 1
+    if args.n_eval is None:
+        args.n_eval = stage_spec.n_eval if stage_spec else 40
+    if args.n_draws is None:
+        args.n_draws = stage_spec.n_draws if stage_spec else 256
+    if args.n_ref_cases is None:
+        args.n_ref_cases = stage_spec.n_ref_cases if stage_spec else 10
     budgets = list(dict.fromkeys(int(s) for s in args.budgets.split(",")))
     if min(*budgets, args.seeds, args.n_eval, args.n_draws) < 1 or args.n_ref_cases < 0 or args.timeout_s < 0:
         parser.error("budgets, seeds, observations and draws must be positive")
@@ -196,26 +215,35 @@ def main(argv=None):
         parser.error(f"unknown methods {sorted(_csv(args.methods) - known)}")
     families = _csv(args.families)
     panel = []
-    if args.panel != "frontier":
-        split = "all" if args.panel == "full" else args.panel
-        if tracks & {"sbi", "robustness"}:
-            panel.extend(build_prism_sbi_panel(split=split))
-        if split != "holdout":
+    if stage_spec is not None:
+        for sf in stage_spec.families:
+            if sf.base.has_log_density and "amortized" in tracks:
+                panel.append(sf)
+            elif (not sf.base.has_log_density) and (tracks & {"sbi", "robustness"}):
+                panel.append(sf)
+    else:
+        if args.panel != "frontier":
+            split = "all" if args.panel == "full" else args.panel
+            if tracks & {"sbi", "robustness"}:
+                panel.extend(build_prism_sbi_panel(split=split))
+            if split != "holdout":
+                if "amortized" in tracks:
+                    panel.extend(build_prism_amortized_panel())
+                if "robustness" in tracks:
+                    panel.append(make_exchangeable_normal_varn_structured())
+        if args.panel in {"frontier", "full"}:
+            if tracks & {"sbi", "robustness"}:
+                panel.extend(build_prism_frontier_sbi_families())
             if "amortized" in tracks:
-                panel.extend(build_prism_amortized_panel())
-            if "robustness" in tracks:
-                panel.append(make_exchangeable_normal_varn_structured())
-    if args.panel in {"frontier", "full"}:
-        if tracks & {"sbi", "robustness"}:
-            panel.extend(build_prism_frontier_sbi_families())
-        if "amortized" in tracks:
-            panel.extend(build_prism_frontier_amortized_families())
+                panel.extend(build_prism_frontier_amortized_families())
     if families - {s.family_id for s in panel}:
         parser.error("selected family unavailable for these tracks and split")
     output = Path(args.output)
     output.parent.mkdir(exist_ok=True, parents=True)
     payload = {
         "schema_version": "prism.sbi_bench.v2",
+        "evidence_tier": stage_spec.evidence_tier if stage_spec else ("sealed_promotion" if args.panel == "holdout" else "dev_regression"),
+        "stage": stage_spec.stage if stage_spec else None,
         "hardware": _environment(),
         "config": vars(args),
         "generated_at_epoch": time.time(),
