@@ -147,12 +147,26 @@ def test_scale_free_modrak_sbc_group_safe_mlp_c2st_lc2st_and_inf_ood():
     sbc = compute_modrak_sbc(flip, th, rng, prior_scale=scale)
     assert sbc.bh_min_p < 0.01
 
-    # P2 group-safe MLP C2ST: upsampling 64 identical-distribution draws to 256 must NOT inflate accuracy!
+    # P2 group-safe MLP C2ST: upsampling 64 identical-distribution draws to 256 must NOT inflate accuracy,
+    # and duplicate groups suppress the non-independent binomial p-value (NaN instead of anti-conservative)!
     base64 = rng.standard_normal((64, 2))
     idx = rng.integers(0, 64, size=256)
     ref256 = rng.standard_normal((256, 2))
     r_grp = mlp_c2st_accuracy(ref256, base64[idx], rng, cand_groups=idx, epochs=40)
     assert r_grp.accuracy <= 0.62
+    assert math.isnan(r_grp.p_value_vs_chance)
+
+    # P1-3 normalization fail-closed guard: NaN, +inf, and extreme ratio overflow MUST fail!
+    def _ref_1d(n_mc: int, r: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+        pts = r.standard_normal((n_mc, 1))
+        log_r = -0.5 * (math.log(2.0 * math.pi) + np.sum(pts * pts, axis=1))
+        return pts, log_r
+
+    res_nan = check_density_normalization(lambda p: np.full(p.shape[0], math.nan), _ref_1d, rng, n_mc=512)
+    res_posinf = check_density_normalization(lambda p: np.full(p.shape[0], math.inf), _ref_1d, rng, n_mc=512)
+    res_overflow = check_density_normalization(lambda p: np.full(p.shape[0], 500.0), _ref_1d, rng, n_mc=512)
+    res_neginf = check_density_normalization(lambda p: np.full(p.shape[0], -math.inf), _ref_1d, rng, n_mc=512)
+    assert not res_nan.passed and not res_posinf.passed and not res_overflow.passed and not res_neginf.passed
 
     # P2 OOD AUROC preserves +inf scores (not dropped!) and counts NaNs
     ood_inf = compute_ood_detection_metrics([0.1, 0.2, 0.3, 0.4], [math.inf, math.inf, math.inf, 0.15])

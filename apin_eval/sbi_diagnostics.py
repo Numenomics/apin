@@ -41,7 +41,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 from scipy.spatial.distance import cdist
-from scipy.special import expit
+from scipy.special import expit, logsumexp
 from scipy.stats import binomtest, kstest
 
 from .metrics import normalize_weights, weighted_quantile
@@ -314,7 +314,9 @@ def mlp_c2st_accuracy(
     """Blinded k-fold stratified 2-layer MLP C2ST (sbibm convention, chance = 0.50).
 
     Pass `cand_groups` (source particle indices before resampling) when `cand_draws` comes from
-    weighted resampling so duplicate particles never leak across train/test CV folds.
+    weighted resampling so duplicate particles never leak across train/test CV folds. When
+    duplicate groups are present, `p_value_vs_chance` is set to `NaN` because repeated draws
+    violate binomial independence.
     """
     x0 = np.asarray(ref_draws, dtype=np.float64)
     x1 = np.asarray(cand_draws, dtype=np.float64)
@@ -328,10 +330,13 @@ def mlp_c2st_accuracy(
     X = np.vstack([x0, x1])
     y = np.concatenate([np.zeros(n, dtype=np.float64), np.ones(n, dtype=np.float64)])
     folds0 = np.array_split(rng.permutation(n), n_folds)
+    has_duplicate_groups = False
     if cand_groups is not None:
         g1 = np.asarray(cand_groups[:n], dtype=np.int64)
-        if np.unique(g1).size < n_folds:
+        n_uniq_groups = int(np.unique(g1).size)
+        if n_uniq_groups < n_folds:
             return C2stResult(math.nan, math.nan, math.nan, n, n_folds)
+        has_duplicate_groups = n_uniq_groups < n
         folds1 = [n + idx for idx in _group_folds(g1, n_folds, rng)]
     else:
         folds1 = np.array_split(n + rng.permutation(n), n_folds)
@@ -358,7 +363,10 @@ def mlp_c2st_accuracy(
 
     acc = float(correct / max(total, 1))
     se = float(np.std(fold_accs, ddof=1) / math.sqrt(len(fold_accs))) if len(fold_accs) > 1 else 0.0
-    pval = float(binomtest(correct, total, 0.5, alternative="greater").pvalue) if total > 0 else math.nan
+    if has_duplicate_groups or total <= 0:
+        pval = math.nan
+    else:
+        pval = float(binomtest(correct, total, 0.5, alternative="greater").pvalue)
     return C2stResult(accuracy=acc, se=se, p_value_vs_chance=pval, n_per_class=n, n_folds=n_folds)
 
 
@@ -943,26 +951,51 @@ def check_density_normalization(
     n_mc: int = 4096,
     z_threshold: float = 4.0,
     rel_tol: float = 0.05,
+    max_se: float = 0.25,
 ) -> NormalizationCheckResult:
     """Estimate `Z = integral q(theta) dtheta = E_{r}[q(theta) / r(theta)]` over declared support.
 
-    Flags a density as unnormalized when `|Z - 1| > max(rel_tol, z_threshold * SE)`.
-    Directly catches missing/extra Jacobian terms (e.g., `bayesflow#832` masked coordinates).
+    Fail-closed on invalid log densities (`NaN` or `+inf` in `log_q`, non-finite `log_r`),
+    overflowing importance ratios, or non-finite / excessive Monte Carlo SE (`se > max_se`).
+    Valid `-inf` entries in `log_q` represent zero density (`ratio = 0.0`).
     """
     pts, log_r = sample_ref_and_logp(int(n_mc), rng)
     log_q = np.asarray(log_q_batch_fn(pts), dtype=np.float64).reshape(-1)
     log_r = np.asarray(log_r, dtype=np.float64).reshape(-1)
-    ratios = np.where(np.isfinite(log_q) & np.isfinite(log_r), np.exp(np.clip(log_q - log_r, -700.0, 700.0)), 0.0)
+    n_total = int(log_r.size)
+    if n_total == 0 or log_q.size != n_total or np.any(~np.isfinite(log_r)):
+        return NormalizationCheckResult(math.nan, math.nan, math.inf, False, int(n_mc))
+    if np.any(np.isnan(log_q)):
+        return NormalizationCheckResult(math.nan, math.nan, math.inf, False, n_total)
+    if np.any(np.isposinf(log_q)):
+        return NormalizationCheckResult(math.inf, math.nan, math.inf, False, n_total)
+
+    nonzero = ~np.isneginf(log_q)
+    if not np.any(nonzero):
+        return NormalizationCheckResult(0.0, 0.0, math.inf, False, n_total)
+
+    log_diff = log_q[nonzero] - log_r[nonzero]
+    max_ld = float(np.max(log_diff))
+    # Stabilize in log space first: if ratios exceed 1e130 (or square overflows float64), fail closed!
+    log_est = float(logsumexp(log_diff) - math.log(n_total))
+    if max_ld > 300.0 or log_est > 300.0:
+        est = math.exp(log_est) if log_est < 700.0 else math.inf
+        return NormalizationCheckResult(est, math.inf, math.inf, False, n_total)
+
+    ratios = np.zeros(n_total, dtype=np.float64)
+    ratios[nonzero] = np.exp(np.clip(log_diff, -745.0, 300.0))
     est = float(np.mean(ratios))
-    se = float(np.std(ratios, ddof=1) / math.sqrt(max(ratios.size, 1)))
+    se = float(np.std(ratios, ddof=1) / math.sqrt(max(n_total, 1))) if n_total > 1 else math.inf
+    if not (math.isfinite(est) and math.isfinite(se)):
+        return NormalizationCheckResult(est, se, math.inf, False, n_total)
     z = abs(est - 1.0) / max(se, 1e-12)
-    passed = bool(math.isfinite(est) and (abs(est - 1.0) <= max(rel_tol, z_threshold * se)))
+    passed = bool(se <= max_se and abs(est - 1.0) <= max(rel_tol, z_threshold * se))
     return NormalizationCheckResult(
         integral_est=est,
         integral_se=se,
         z_score=float(z),
         passed=passed,
-        n_mc=int(n_mc),
+        n_mc=n_total,
     )
 
 
@@ -1101,10 +1134,15 @@ def run_negative_control_diagnostic_audit(*, seed: int = 20261231, alpha: float 
     tarp_ok_y = compute_tarp(exact_draws, th_true, rng, ref_bounds=ref_bounds, ref_points=y_dep_refs)
     sbc_ok = compute_modrak_sbc(exact_draws, th_true, rng, prior_scale=prior_sd)
     c2st_ok = mlp_c2st_accuracy(_sample_exact(mu_post[0], 400, rng), _sample_exact(mu_post[0], 400, rng), rng)
-    th_cal = rng.standard_normal((160, 2))
-    y_cal = th_cal @ A.T + rng.normal(0.0, sigma_y, size=(160, 2))
-    approx_exact_cal = y_cal @ gain.T + rng.standard_normal((160, 2)) @ chol_post.T
-    lc2st_ok = lc2st_test(th_cal, y_cal, approx_exact_cal, ys[0], exact_draws[0], rng, n_null=80)
+    n_null_lc2st = max(200, int(math.ceil(2.0 / max(alpha, 1e-4))))
+    # Pick a well-supported in-distribution informative observation (~70th norm percentile, not a sparse tail outlier)
+    y_probe_idx = int(np.argsort(np.linalg.norm(ys, axis=1))[int(0.70 * n_eval)])
+    th_cal = rng.standard_normal((320, 2))
+    y_cal = th_cal @ A.T + rng.normal(0.0, sigma_y, size=(320, 2))
+    approx_exact_cal = y_cal @ gain.T + rng.standard_normal((320, 2)) @ chol_post.T
+    lc2st_ok = lc2st_test(
+        th_cal, y_cal, approx_exact_cal, ys[y_probe_idx], exact_draws[y_probe_idx], rng, n_null=n_null_lc2st
+    )
     trip_ok = compute_conformal_triple(exact_draws, th_true, alpha=0.10)
     norm_ok = check_density_normalization(lambda pts: _log_exact_batch(pts, mu_post[0]), _sample_ref_gauss, rng)
     ok_flagged = (
@@ -1134,12 +1172,14 @@ def run_negative_control_diagnostic_audit(*, seed: int = 20261231, alpha: float 
     prior_draws = [rng.standard_normal((m_draws, 2)) for _ in range(n_eval)]
     tarp_prior_blind = compute_tarp(prior_draws, th_true, rng, ref_bounds=ref_bounds)
     tarp_prior_y = compute_tarp(prior_draws, th_true, rng, ref_bounds=ref_bounds, ref_points=y_dep_refs)
-    approx_prior_cal = rng.standard_normal((160, 2))
-    lc2st_prior = lc2st_test(th_cal, y_cal, approx_prior_cal, ys[0], prior_draws[0], rng, n_null=80)
+    approx_prior_cal = rng.standard_normal((320, 2))
+    lc2st_prior = lc2st_test(
+        th_cal, y_cal, approx_prior_cal, ys[y_probe_idx], prior_draws[y_probe_idx], rng, n_null=n_null_lc2st
+    )
     c2st_prior = mlp_c2st_accuracy(_sample_exact(mu_post[0], 400, rng), rng.standard_normal((400, 2)), rng)
     outcomes["prior_only"] = NegativeControlOutcome(
         corruptor="prior_only",
-        detected=bool(tarp_prior_y.ks_p < alpha and c2st_prior.accuracy > 0.70),
+        detected=bool(tarp_prior_y.ks_p < alpha and lc2st_prior.p_value < alpha and c2st_prior.accuracy > 0.70),
         summary={
             "tarp_y_free_ks_p": round(tarp_prior_blind.ks_p, 4),
             "tarp_y_dep_ks_p": round(tarp_prior_y.ks_p, 6),
