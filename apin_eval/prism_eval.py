@@ -1607,11 +1607,14 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
     declared_cap = method_capability(method, has_oracle=has_oracle)
 
     cold_batch_s: float | None = None
+    warmup_compile_s = 0.0
     if hasattr(method, "warmup_infer") and type(method) is not PriorOnlyNegativeControl:
         warm_rng = np.random.default_rng(seed + 666_666)
-        t_w0 = time.perf_counter()
-        method.warmup_infer(art, family, ys, query_oracles, n_draws, warm_rng)
-        cold_batch_s = float(time.perf_counter() - t_w0)
+        with track_jax_compile_seconds() as warmup_compile_box:
+            t_w0 = time.perf_counter()
+            method.warmup_infer(art, family, ys, query_oracles, n_draws, warm_rng)
+            cold_batch_s = float(time.perf_counter() - t_w0)
+        warmup_compile_s = float(warmup_compile_box[0])
 
     def query(size, offset):
         rng = np.random.default_rng(seed + offset)
@@ -1643,10 +1646,12 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
     # multiplying by K / n_eval.
     net_warm_batch_s = max(0.0, warm_batch_s - steady_compile_s)
     elapsed = net_warm_batch_s / n
-    if cold_batch_s is not None:
-        t_jit_infer_s = float(max(steady_compile_s, max(0.0, cold_batch_s - net_warm_batch_s)))
+    if warmup_compile_s > 0.0 or steady_compile_s > 0.0:
+        t_jit_infer_s = float(max(warmup_compile_s, steady_compile_s))
+    elif cold_batch_s is not None:
+        t_jit_infer_s = float(max(0.0, cold_batch_s - net_warm_batch_s))
     else:
-        t_jit_infer_s = float(steady_compile_s)
+        t_jit_infer_s = 0.0
 
     if hasattr(method, "warmup_infer_b1") and type(method) is not PriorOnlyNegativeControl:
         method.warmup_infer_b1(art, family, ys[:1], query_oracles[:1], n_draws, np.random.default_rng(seed + 666_667))
@@ -2106,16 +2111,13 @@ class OraclePolishedMethodWrapper:
 
     def warmup_infer(self, artifact, family, ys, oracles, infer_budget, rng):
         if hasattr(self._inner, "warmup_infer"):
-            pool = oracle_proposal_count(infer_budget) if any(o is not None for o in oracles) else infer_budget
-            self._inner.warmup_infer(artifact, family, ys, [None] * len(ys), pool, rng)
-            if any(o is not None for o in oracles):
-                # Also warm log_prob kernels across the exact polisher batch shapes.
-                _ = self.infer_batch(artifact, family, ys[:1], oracles[:1], infer_budget, rng)
+            # Run the identical batched workload (sampling + log_prob polishing) so cold vs warm
+            # timings are strictly apples-to-apples and all polisher density shapes are compiled.
+            _ = self.infer_batch(artifact, family, ys, oracles, infer_budget, rng)
 
     def warmup_infer_b1(self, artifact, family, ys1, oracles1, infer_budget, rng):
         if hasattr(self._inner, "warmup_infer_b1"):
-            pool = oracle_proposal_count(infer_budget) if any(o is not None for o in oracles1) else infer_budget
-            self._inner.warmup_infer_b1(artifact, family, ys1, [None] * len(ys1), pool, rng)
+            _ = self.infer_batch(artifact, family, ys1, oracles1, infer_budget, rng)
 
     def infer_batch(self, artifact, family, ys, oracles, infer_budget, rng):
         pool = oracle_proposal_count(infer_budget) if any(o is not None for o in oracles) else infer_budget

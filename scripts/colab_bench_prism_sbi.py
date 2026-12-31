@@ -38,7 +38,11 @@ def _preparse_cpu_threads(argv: list[str] | None) -> int | None:
 
 from apin_eval.sbi_contracts import pin_sbi_threads
 
-if _pre_threads := _preparse_cpu_threads(None):
+# When invoked as a CLI script, always pin CPU threads (defaulting to 1) BEFORE importing
+# NumPy/SciPy/JAX/Torch so OpenBLAS/XLA initialize with the declared thread count.
+if __name__ == "__main__":
+    pin_sbi_threads(_preparse_cpu_threads(None) or 1, set_xla=True, set_torch=False, enforce_affinity=True)
+elif _pre_threads := _preparse_cpu_threads(None):
     pin_sbi_threads(_pre_threads, set_xla=True, set_torch=False, enforce_affinity=True)
 
 from apin_eval.prism_eval import (
@@ -180,7 +184,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.cpu_threads < 1:
         parser.error("--cpu-threads must be >= 1")
-    pin_sbi_threads(args.cpu_threads, set_xla=True, set_torch=False)
+    pin_sbi_threads(args.cpu_threads, set_xla=True, set_torch=False, enforce_affinity=True)
     budgets = list(dict.fromkeys(int(s) for s in args.budgets.split(",")))
     if min(*budgets, args.seeds, args.n_eval, args.n_draws) < 1 or args.n_ref_cases < 0 or args.timeout_s < 0:
         parser.error("budgets, seeds, observations and draws must be positive")
