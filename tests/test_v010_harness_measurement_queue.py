@@ -1058,3 +1058,55 @@ def test_abba_batch_parity_shape_and_nonfinite_checksum_validation() -> None:
         abba_bench.run_abba_grad_benchmark(
             good, NanBatchEval(), n_blocks=1, iters_per_slot=4, warmup_iters=0, require_parity=False
         )
+
+
+def test_r2_turing_jit_seed_int_bias_ess_no_evidence_and_symlink_make_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra R2 fixes: Julia jit_seed is Int, Bias-ESS rejects missing evidence, symlinked make/ dir isolated."""
+    # 1. Julia JIT precompile seed casts XOR to signed Int (not UInt64).
+    assert "Int(xor(UInt64(chain_seeds[1]), UInt64(0x517cc1b727220a95)) & UInt64(0x7fff_ffff_ffff_ffff))" in (
+        turing_adapter._JULIA_RUNNER_SCRIPT
+    )
+
+    # 2. Bias-ESS convergence gate rejects cells where every seed has converged=None and no diagnostics.
+    from apin_eval.frontier_stan import _canonical_target
+
+    plan = co.make_plan(("exact_bimodal_2d",), ["no_diag"], n_seeds=2, n_draws=200, n_null=20)
+    shard = {
+        **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
+        "shard": 0,
+        "cells": [c.to_json() for c in co.shard_cells(plan, 0)],
+    }
+
+    def runner(cell: co.Cell, plan_doc: dict, bundle: Path, pair: tuple[int, int | None]) -> dict[str, Any]:
+        data = json.loads((bundle / "data.json").read_text(encoding="utf-8"))
+        a, b = np.asarray(data["A"]), np.asarray(data["b"])
+        rng = np.random.default_rng(700 + cell.seed)
+        u = _canonical_target(cell.case_id).sample_exact(rng, 200)
+        z = np.linalg.solve(a, (u - b).T).T.reshape(2, 100, 2)
+        return {"status": "ok", "draws": z, "wall_seconds": 1.0, "evals": 1000, "divergences": 0}
+
+    res = co.run_worker(shard, tmp_path / "w_nodiag", method_runner=runner, probe=lambda: 1.0, pairs=[(0, None)])
+    for row in res["rows"]:
+        row["converged"] = None
+        row.pop("max_rhat", None)
+        row.pop("pareto_k", None)
+    doc = co.collect(plan, [res], max_bytes=None)
+    assert doc["per_case"]["exact_bimodal_2d"]["no_diag"]["bias_ess"]["bias_ess"] is not None
+    assert doc["per_case"]["exact_bimodal_2d"]["no_diag"]["time_to_400_bias_ess_s"] is None
+
+    # 3. Symlinked `make` directory inside stock CmdStan must be materialized locally, never mutating target.
+    ext_make = tmp_path / "external_make"
+    ext_make.mkdir()
+    ext_local = ext_make / "local"
+    ext_local.write_text("# external original\n", encoding="utf-8")
+    stock = tmp_path / "stock_symlink_make"
+    stock.mkdir()
+    (stock / "make").symlink_to(ext_make)
+    cache_home = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    tuned = stan_toolchain.tuned_tree(stock)
+    assert not (tuned / "make").is_symlink()
+    assert stan_toolchain.is_tuned_tree(tuned)
+    assert ext_local.read_text(encoding="utf-8") == "# external original\n"

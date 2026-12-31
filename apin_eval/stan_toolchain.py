@@ -148,8 +148,18 @@ def tuned_tree(stock: Path) -> Path:
             shutil.rmtree(partial, ignore_errors=True)
             shutil.copytree(stock, partial, symlinks=True, ignore=_SKIP)
             _ensure_tree_writable(partial)
-            local = partial / "make" / "local"
-            local.parent.mkdir(exist_ok=True)
+            make_dir = partial / "make"
+            if make_dir.is_symlink():
+                target_make = make_dir.resolve()
+                make_dir.unlink()
+                if target_make.is_dir():
+                    shutil.copytree(target_make, make_dir, symlinks=False, ignore=_SKIP)
+                else:
+                    make_dir.mkdir(parents=True, exist_ok=True)
+                _ensure_tree_writable(make_dir)
+            else:
+                make_dir.mkdir(exist_ok=True)
+            local = make_dir / "local"
             previous = local.read_text(encoding="utf-8") if local.is_file() else ""
             already_tuned = is_tuned_tree(partial)
             # Break any symlink or read-only file before writing so external symlink targets

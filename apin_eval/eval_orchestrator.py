@@ -3755,12 +3755,14 @@ def collect(
     from .open_ended import suite_cell_open_score
 
     def _bias_ess_seed_convergence_gate(cell_rows: Sequence[Mapping[str, Any]], expected_n: int) -> tuple[bool, float | None]:
-        """Require EVERY seed to be `ok` and converged (no divergent/non-finite R-hat or failed Pareto-k)."""
+        """Require EVERY seed to be `ok` with positive convergence evidence (no missing/divergent/non-finite R-hat or failed Pareto-k)."""
         if not cell_rows or len(cell_rows) < expected_n:
             return False, None
         has_any_conv = any(r.get("converged") is not None for r in cell_rows)
         has_any_rhat = any("max_rhat" in r for r in cell_rows)
         has_any_pareto = any("pareto_k" in r for r in cell_rows)
+        if not (has_any_conv or has_any_rhat or has_any_pareto):
+            return False, None
         worst_rhat: float | None = None
         for r in cell_rows:
             if r.get("status") != "ok":
@@ -3770,6 +3772,7 @@ def collect(
                 return False, None
             if has_any_conv and conv is not True:
                 return False, None
+            has_seed_evidence = conv is True
             if has_any_rhat:
                 rh = r.get("max_rhat")
                 if (
@@ -3781,6 +3784,7 @@ def collect(
                 ):
                     return False, None
                 worst_rhat = float(rh) if worst_rhat is None else max(worst_rhat, float(rh))
+                has_seed_evidence = True
             if has_any_pareto:
                 pk = r.get("pareto_k")
                 if (
@@ -3791,6 +3795,9 @@ def collect(
                     or float(pk) > 0.5
                 ):
                     return False, None
+                has_seed_evidence = True
+            if not has_seed_evidence:
+                return False, None
         return True, worst_rhat
 
     rankings = {}

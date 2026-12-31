@@ -515,7 +515,8 @@ function main()
     d = model.dim
 
     # Tiny untimed JIT precompile pass (excluded from warmup/sampling wall time)
-    _ = _run_single_chain(prob, chain_seeds[1] ⊻ 0x517cc1b727220a95, 2, 2, metric_name, target_accept, min(max_depth, 3), init_radius)
+    jit_seed = Int(xor(UInt64(chain_seeds[1]), UInt64(0x517cc1b727220a95)) & UInt64(0x7fff_ffff_ffff_ffff))
+    _ = _run_single_chain(prob, jit_seed, 2, 2, metric_name, target_accept, min(max_depth, 3), init_radius)
 
     # Reset apin-meter counters after JIT precompile so precompile evals are not charged to sampling
     if reset_meter
