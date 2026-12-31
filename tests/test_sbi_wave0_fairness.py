@@ -490,3 +490,132 @@ def test_prism_contender_reports_capability_ledger_and_profile(monkeypatch):
     assert row.method_peak_rss_mb is None
     assert row.budget_ledger["total_simulations"] == 128
     assert row.budget_ledger["selection"] > 0 and row.budget_ledger["calibration"] > 0
+
+
+def test_prism_ffi_nested_set_schema_kind_3_and_graceful_fallback(monkeypatch):
+    import ctypes
+    import apin_eval.contenders.prism_contender as pc
+    from apin_eval.contenders.prism_contender import ParamBound, _PrismFFI, _RustPrismHandle
+
+    seen_codes: list[int] = []
+    mode = {"behavior": "accept_3"}
+
+    class _FakeLib:
+        numenomics_prism_fit_dense = staticmethod(lambda *a: 0)
+        numenomics_prism_sample_dense = staticmethod(lambda *a: 0)
+        numenomics_prism_log_prob_dense = staticmethod(lambda *a: 0)
+        numenomics_prism_free = staticmethod(lambda ptr: None)
+        numenomics_prism_sample_sets = staticmethod(lambda *a: 0)
+        numenomics_prism_log_prob_sets = staticmethod(lambda *a: 0)
+
+        def numenomics_prism_fit_sets(
+            self,
+            schema_code,
+            flat,
+            offsets,
+            n_train,
+            item_dim,
+            th,
+            d_theta,
+            kinds,
+            lo,
+            hi,
+            cfg_bytes,
+            seed,
+            out_model,
+            out_summ,
+            out_err,
+        ):
+            code = int(schema_code.value)
+            seen_codes.append(code)
+            if code == 3 and mode["behavior"] == "reject_3_legacy":
+                return -9
+            if code == 3 and mode["behavior"] == "reject_3_runtime":
+                return -6
+            out_model._obj.value = 0x1234
+            return 0
+
+    fake_lib = _FakeLib()
+    # Stub attribute assignment for ctypes argtypes/restype on fake methods
+    for name in (
+        "numenomics_prism_fit_dense",
+        "numenomics_prism_sample_dense",
+        "numenomics_prism_log_prob_dense",
+        "numenomics_prism_free",
+        "numenomics_prism_fit_sets",
+        "numenomics_prism_sample_sets",
+        "numenomics_prism_log_prob_sets",
+    ):
+        fn = getattr(fake_lib, name)
+        wrapper = type("_Fn", (), {"__call__": staticmethod(fn)})()
+        setattr(fake_lib, name, wrapper)
+
+    monkeypatch.setattr(
+        pc._native,
+        "consume_error",
+        lambda lib, err: "invalid schema_kind 3 in numenomics_prism_fit_sets"
+        if mode["behavior"] == "reject_3_legacy"
+        else "numerical failure inside nested fit",
+    )
+    monkeypatch.setattr(pc._native, "take_string", lambda lib, ptr: '{"ok": true}')
+
+    ffi = _PrismFFI(fake_lib)
+    ys = [np.array([[0.0, 1.0], [1.0, -0.5]], dtype=np.float64) for _ in range(4)]
+    th = np.zeros((4, 2), dtype=np.float64)
+    bounds = (ParamBound(), ParamBound())
+
+    # 1. Native schema_kind=3 succeeds on first call.
+    h1 = _RustPrismHandle(ffi, obs_kind="nested_set", item_dim=2, ys_list=ys, thetas=th, bounds=bounds, config_json=None, seed=1)
+    assert seen_codes == [3]
+    assert h1.summary == {"ok": True}
+
+    # 2. Legacy library rejecting schema_kind=3 gracefully falls back to schema_kind=1.
+    seen_codes.clear()
+    mode["behavior"] = "reject_3_legacy"
+    _RustPrismHandle(ffi, obs_kind="nested_set", item_dim=2, ys_list=ys, thetas=th, bounds=bounds, config_json=None, seed=1)
+    assert seen_codes == [3, 1]
+
+    # 3. Real runtime failure on schema_kind=3 MUST fail closed (no silent fallback!).
+    seen_codes.clear()
+    mode["behavior"] = "reject_3_runtime"
+    with pytest.raises(RuntimeError, match="numerical failure inside nested fit"):
+        _RustPrismHandle(ffi, obs_kind="nested_set", item_dim=2, ys_list=ys, thetas=th, bounds=bounds, config_json=None, seed=1)
+    assert seen_codes == [3]
+
+
+def test_prism_ffi_prior_shift_resample_validation_and_dispatch():
+    import ctypes
+    from apin_eval.contenders.prism_contender import _PrismFFI
+
+    calls = []
+
+    def _prior_shift(cand, lr, n_cand, d_th, n_out, seed, out_draws, out_ess, out_k, out_err):
+        calls.append((int(n_cand), int(d_th), int(n_out), int(seed.value)))
+        for i in range(int(n_out) * int(d_th)):
+            out_draws[i] = float(i)
+        out_ess[0] = 42.5
+        out_k[0] = 0.25
+        return 0
+
+    class _FakeLib:
+        pass
+
+    fake_lib = _FakeLib()
+    for name in (
+        "numenomics_prism_fit_dense",
+        "numenomics_prism_sample_dense",
+        "numenomics_prism_log_prob_dense",
+        "numenomics_prism_free",
+    ):
+        setattr(fake_lib, name, type("_Fn", (), {"__call__": staticmethod(lambda *a: 0)})())
+    setattr(fake_lib, "numenomics_prism_prior_shift_resample", type("_Fn", (), {"__call__": staticmethod(_prior_shift)})())
+
+    ffi = _PrismFFI(fake_lib)
+    assert ffi.has_prior_shift is True
+    draws, ess, k_hat = ffi.prior_shift_resample(
+        np.zeros((16, 3), dtype=np.float64), np.zeros(16, dtype=np.float64), n_out=8, seed=77
+    )
+    assert calls == [(16, 3, 8, 77)]
+    assert draws.shape == (8, 3) and ess == 42.5 and k_hat == 0.25
+    with pytest.raises(ValueError, match="mismatches"):
+        ffi.prior_shift_resample(np.zeros((16, 3)), np.zeros(10), n_out=8, seed=77)
