@@ -49,6 +49,7 @@ const {
   runCostGap,
   runsOf,
 } = require("../web/results.js");
+const v090 = require("../web/data/releases/v0.9.0.json");
 const v081 = require("../web/data/releases/v0.8.1.json");
 const v080 = require("../web/data/releases/v0.8.0.json");
 const v072 = require("../web/data/releases/v0.7.2.json");
@@ -377,17 +378,69 @@ test("v0.7.2 friends split into 110 applied/textbook rows and 60 BNN predictions
   }
 });
 
-test("release index defaults to v0.8.1 with v0.8.0, v0.7.2, v0.7.1, v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
-  assert.equal(manifest.releases.length, 9);
+test("release index defaults to v0.9.0 with v0.8.1, v0.8.0, v0.7.2, v0.7.1, v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
+  assert.equal(manifest.releases.length, 10);
   const [latest, ...archived] = manifest.releases;
-  assert.equal(manifest.default_rev, "v0.8.1");
+  assert.equal(manifest.default_rev, "v0.9.0");
   assert.equal(manifest.baseline_rev, undefined);
-  assert.equal(latest.rev, "v0.8.1");
+  assert.equal(latest.rev, "v0.9.0");
   assert.equal(latest.archived, false);
-  assert.deepEqual(archived.map((r) => r.rev), ["v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
+  assert.deepEqual(archived.map((r) => r.rev), ["v0.8.1", "v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
   assert.ok(archived.every((r) => r.archived === true));
   assert.equal(require(`../web/data/releases/${latest.rev}.json`).source_format, "apin_sota_bakeoff");
-  assert.deepEqual(latest.summary, v081.summary);
+  assert.deepEqual(latest.summary, v090.summary);
+});
+
+test("v0.9.0 exports all 32 m0pad flat-2270 MHz CPU + 3 GPU + 13 Cross-PPL targets, 8 thermal audits, and cascade versions", () => {
+  assert.equal(v090.rev, "v0.9.0");
+  assert.equal(v090.date, "2026-12-31");
+  assert.equal(v090.provenance.engine.numenomics_git_sha.slice(0, 8), "ca804b87");
+  assert.equal(v090.provenance.host.hostname, "m0pad");
+  assert.equal(v090.provenance.host.host_physical_cores, 6);
+  assert.equal(v090.provenance.host.logical_cpus, 12);
+  assert.equal(v090.provenance.host.throttle_events, 0);
+  assert.match(v090.provenance.methodology_note, /2270 MHz/);
+  assert.equal(v090.paper_evals.n_targets, 35);
+  assert.equal(v090.paper_evals.n_ood_targets, 9);
+  assert.equal(v090.paper_evals.n_sealed_holdout_targets, 2);
+  assert.equal(v090.paper_evals.n_seeds, 4);
+  const v090Rows = benchmarkRows(v090);
+  const bySection = Object.fromEntries(
+    ["synthetic", "posteriordb", "applied", "bnn", "gpu"].map((s) => [s, v090Rows.filter((r) => sectionOf(r) === s).length]),
+  );
+  assert.deepEqual(bySection, { synthetic: 5, posteriordb: 15, applied: 10, bnn: 2, gpu: 3 });
+  assert.deepEqual(
+    ownMethods(v090Rows.filter((r) => r.suite < 2)).map(({ id, name, mark }) => [id, name, mark]),
+    [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]],
+  );
+  // 13-model v09_pymc_jax Cross-PPL split is exported with compile-separated timing attribution.
+  assert.equal(v090.cross_ppl.n_targets, 13);
+  assert.equal(v090.cross_ppl.wall_s_includes_compile, false);
+  for (const t of v090.cross_ppl.targets) {
+    const a = t.methods.numenomics.apin;
+    assert.ok(typeof a.compile_s === "number" && a.compile_s >= 0);
+    assert.ok(typeof a.sample_s === "number" && a.sample_s > 0);
+    assert.ok(typeof a.total_s === "number" && a.total_s >= a.wall_s);
+  }
+  // Thermal audit is recorded for all 8 CPU splits (0 throttle events, <=0.50% clock spread).
+  const audits = Object.entries(v090.provenance.thermal_audit);
+  assert.equal(audits.length, 8);
+  assert.equal(audits.filter(([, a]) => a.passed).length, 4);
+  assert.ok(audits.every(([, a]) => a.throttle_events === 0 && a.max_freq_spread_pct <= 0.5));
+  // Drawer and tabs render cleanly with v0.9.0 alongside v0.8.1 and v0.8.0.
+  const render = viewer(bundle("v0.9.0"));
+  const drawerHtml = render("posteriordb", { open: "pdb_garch11" });
+  assert.match(drawerHtml, /Heat and clock/);
+  assert.match(drawerHtml, /6 cores, 12 logical CPUs/);
+  const bnnHtml = render("bnn");
+  assert.match(bnnHtml, /<h2>Predictions<\/h2>/);
+  assert.match(bnnHtml, /<h2>Benchmarks from the papers<\/h2>/);
+  // Cascade versions companion renames v0.8.1 -> v0.8.1-whitebox and appends v0.9.0-blackbox and v0.9.0.
+  const v090Versions = require("../web/data/releases/v0.9.0_cascade_versions.json");
+  assert.equal(v090Versions.latest, "v0.9.0");
+  const vids = v090Versions.versions.map((v) => v.id);
+  assert.ok(vids.includes("v0.8.1-whitebox") && vids.includes("v0.9.0-blackbox") && vids.includes("v0.9.0"));
+  assert.equal(vids.at(-1), "v0.9.0");
 });
 
 test("v0.8.1 exports all 32 m0pad flat-2270 MHz CPU + 3 GPU targets, thermal audit, forensic notes, and cascade versions", () => {

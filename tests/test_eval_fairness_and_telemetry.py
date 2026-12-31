@@ -439,6 +439,67 @@ def test_export_v08_full_native_plain_stan_diagnostics_and_timing_disclosure(tmp
     assert c1["min_ess_bulk_per_s"] == 810.0
     assert c1["min_ess_tail_per_s"] == 605.0
     assert c1["divs"] == 2
+    assert built["wall_s_includes_compile"] is True
+
+    # 2c. Post-apin#153 native `.num` runs with compile-separated `wall_s`
+    #     (`compile_seconds_scope="setup_and_compile"` or `total_s == compile_s + wall_s`)
+    #     attribute `compile_s`, `sample_s`/`sampling_s`, `wall_s`, and `total_s` separately
+    #     and set `wall_s_includes_compile = False`.
+    sep_dir = tmp_path / "separated"
+    sep_dir.mkdir()
+    sep_doc = {
+        "schema": v05.RUN_SCHEMA,
+        "plan_id": "plan_sep",
+        "split": "v08_dev",
+        "hardware_profile": "cpu-4",
+        "quarantined_shards": [],
+        "quarantine_policy": "excluded",
+        "n_draws": 1000,
+        "n_seeds": 2,
+        "case_ids": ["exact_bimodal_2d"],
+        "methods": ["numenomics_whitebox:/w"],
+        "cells_columns": list(v05.CELLS_COLUMNS),
+        "cells": [
+            ["b0000-m0", "ok", "Precision", 1000, 0.40, 4000, 0],
+            ["b0001-m0", "ok", "Precision", 1000, 0.40, 4000, 0],
+        ],
+        "per_case": {
+            "exact_bimodal_2d": {
+                "numenomics_whitebox:/w": {
+                    "n": 2,
+                    "status": {"ok": 2},
+                    "reliability": "ok",
+                    "rungs": {"Precision": 2},
+                    "median_n_rel": 1000.0,
+                    "median_compile_s": 0.12,
+                    "median_warmup_s": 0.15,
+                    "median_sample_s": 0.25,
+                    "median_wall_s": 0.40,
+                    "median_evals": 4000.0,
+                    "median_min_ess_bulk": 2000.0,
+                    "median_min_ess_tail": 1600.0,
+                    "median_max_rhat": 1.003,
+                    "median_divs": 0.0,
+                    "seed_diag_clean": [True, True],
+                    "diagnostics": {"compile_seconds_scope": "setup_and_compile"},
+                    "bias_ess": {"bias_ess": 900.0},
+                }
+            }
+        },
+        "shards": [{"shard": 0, "calibration": {"drift": 0.01}}],
+    }
+    (sep_dir / "sota_bakeoff_v08_full_native_dev.json").write_text(json.dumps(sep_doc), encoding="utf-8")
+    built_sep = v08._build_full_native_block(sep_dir)
+    assert built_sep is not None
+    assert built_sep["wall_s_includes_compile"] is False
+    assert "sampling-only" in built_sep["timing_note"]
+    cs = built_sep["cases"][0]
+    assert cs["compile_s"] == pytest.approx(0.12)
+    assert cs["warmup_s"] == pytest.approx(0.15)
+    assert cs["sampling_s"] == pytest.approx(0.25)
+    assert cs["sample_s"] == pytest.approx(0.25)
+    assert cs["wall_s"] == pytest.approx(0.40)
+    assert cs["total_s"] == pytest.approx(0.52)
 
 
 # ---------------------------------------------------------------------------
