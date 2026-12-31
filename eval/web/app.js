@@ -104,7 +104,7 @@ const names = {
   frontier_ill_posed_inverse_64d: "Ill-posed inverse",
   frontier_damped_spectral_24d: "Damped spectroscopy",
 };
-const { engineName, outcome, lower, measure, benchmarkRows, winners, cleanRuns, verdict, versionVerdict, sectionOf, versionMeasure, costs, comparable, costGap } = EvalResults;
+const { engineName, outcome, lower, measure, benchmarkRows, winners, cleanRuns, verdict, versionVerdict, sectionOf, versionMeasure, costs, comparable, costGap, runCostGap } = EvalResults;
 const esc = (v) =>
   String(v ?? "")
     .replaceAll("&", "&amp;")
@@ -290,8 +290,11 @@ const ordered = (v) => {
   return [...own, ...samplers(v.rows).filter((id) => !own.includes(id))];
 };
 
-const segment = (attr, name, items) => `<div class="seg" role="group" aria-label="${name}">${items.map((i) =>
-  `<button data-${attr}="${esc(i.id)}" aria-pressed="${i.pressed}"${i.on ? "" : ` disabled title="${esc(i.why)}"`}>${esc(i.text)}</button>`).join("")}</div>`;
+// An option that is off stays focusable, so that everyone can reach the reason, which shows on hover and focus.
+const segment = (attr, name, items) => `<div class="seg" role="group" aria-label="${name}">${items.map((i) => {
+  const why = `why-${attr}-${String(i.id).replace(/[^\w-]+/g, "-")}`;
+  return `<button data-${attr}="${esc(i.id)}" aria-pressed="${i.pressed}"${i.on ? "" : ` aria-disabled="true" aria-describedby="${why}"`}>${esc(i.text)}</button>${i.on ? "" : `<span class="why" role="tooltip" id="${why}">${esc(i.why)}</span>`}`;
+}).join("")}</div>`;
 function controls(v) {
   const { title, groups = [["", Infinity]] } = families[v.family];
   const why = (id) => !costs.includes(id) ? "Not recorded here" : v.tab === "versions" ? "Not compared between versions"
@@ -379,8 +382,8 @@ function scoreCells(v, r, ids) {
   return ids.map((id, i) => {
     const m = r.methods[id];
     if (!m || outcome(m) === "missing") return absent(v, i, "N/A", "Not run on this model");
-    if (values[i] == null && costs.includes(v.key)) return absent(v, i, `–<small>${ratio(m, id)}</small>`, costGap(m, v.key));
-    if (!compared[i]) return `<td class="flat${divider(v, i)}" title="Some runs did not converge, so it is not compared">${fmt(values[i], v.key)}<small>${ratio(m, id)}</small></td>`;
+    if (values[i] == null && costs.includes(v.key)) return absent(v, i, `${noted("–", costGap(m, v.key))}<small>${ratio(m, id)}</small>`);
+    if (!compared[i]) return `<td class="flat${divider(v, i)}">${noted(fmt(values[i], v.key), NOT_COMPARED)}<small>${ratio(m, id)}</small></td>`;
     if (values[i] == null) return verdict(m) ? absent(v, i, `–<small>${ratio(m, id)}</small>`)
       : absent(v, i, "–", legacy(m) ? "Incomplete (legacy)" : "Not recorded");
     return `<td ${heatCell(strengths[i], divider(v, i))}>${fmt(values[i], v.key)}<small>${ratio(m, id)}</small></td>`;
@@ -390,6 +393,10 @@ function shareCell({ k, n }, extra = "") {
   if (!n) return `<td class="absent${extra}" title="Not recorded">–</td>`;
   return `<td class="${extra}" ${tint((k / n) ** 2)}>${fraction({ k, n, word: "clean" })}<small>${Math.round((100 * k) / n)}%</small></td>`;
 }
+// A value or a dash with its reason, for the pointer and for a screen reader.
+const noted = (text, reason) => `<span role="img" title="${esc(reason)}" aria-label="${text === "–" ? "" : text + ". "}${esc(reason)}">${text}</span>`;
+const NOT_COMPARED = "Some runs did not converge, so it is not compared";
+const excluded = (m, key) => valueOf(m, key) != null && !comparable(m, key);
 const scroller = (table) => `<div class="scroll" tabindex="0" role="group" aria-label="Table, scrolls sideways">${table}</div>`;
 const section = (title, caption, body, aside = "") => `<section class="block"><div class="block-head"><h2>${title}</h2>${aside}</div>
   ${caption ? `<p class="lede">${caption}</p>` : ""}${body}</section>`;
@@ -411,7 +418,7 @@ function overview(v) {
  * reach, so each line draws its phases: filled when counted, dashed when left out. */
 function costKey(v) {
   if (v.key === "max_rss_mb")
-    return `<div class="cost-key"><p><b>Peak memory.</b> The most memory that a run held at once, as the median over runs. Samplers without colour did not converge on that model, so they are not compared.</p></div>`;
+    return `<div class="cost-key"><p><b>Peak memory.</b> The most memory that a run held at once, as the median over runs. Faint marks and cells without colour are samplers that did not converge on that model. They are not compared, and lists put them last.</p></div>`;
   if (!costs.includes(v.key)) return "";
   const phases = (on) => `<span class="phases">${["Compile", "Warmup", "Sampling"].map((name, i) => `<i class="${on[i] ? "on" : ""}">${on[i] ? name : `<s>${name}</s>`}</i>`).join("")}</span>`;
   const lines = [
@@ -512,8 +519,8 @@ function number(m, k, note = "") {
     : m.gpu && m.max_rhat > 1.05 ? `<span class="alert">R̂ ${m.max_rhat.toFixed(2)}</span>` : ratio(m);
   const small = [note && esc(note), runs].filter(Boolean).join(" ");
   const exact = valueOf(m, k);
-  const gap = m && costs.includes(k) ? costGap(m, k) : null;
-  return `<span class="num"${gap ? ` title="${gap}"` : Number.isFinite(exact) ? ` title="${exact}${costs.includes(k) ? (k === "max_rss_mb" ? " MB" : " s") : ""}"` : ""}>${m ? fmt(exact, k) : "–"}${small ? `<small>${small}</small>` : ""}</span>`;
+  const gap = m && costs.includes(k) ? costGap(m, k) ?? (excluded(m, k) ? NOT_COMPARED : null) : null;
+  return `<span class="num"${gap ? "" : Number.isFinite(exact) ? ` title="${exact}${costs.includes(k) ? (k === "max_rss_mb" ? " MB" : " s") : ""}"` : ""}>${gap ? noted(fmt(exact, k), gap) : m ? fmt(exact, k) : "–"}${small ? `<small>${small}</small>` : ""}</span>`;
 }
 const peersOf = (v, r) => Object.fromEntries(Object.entries(r.methods).filter(([id]) => !ownOf(v, id)));
 function bestPeer(v, r) {
@@ -534,14 +541,17 @@ function chainEss(m, key) {
 }
 const lift = (v, i) => (v.own.length < 2 ? "" : i ? " low" : " high");
 
+// A reading that is shown but not compared is drawn faint, with the reason in its tooltip.
+const off = (m, key) => (excluded(m, key) ? " off" : "");
+const offNote = (m, key) => (excluded(m, key) ? ". " + NOT_COMPARED : "");
 function modelRow(v, r, scale) {
   const open = s.open === r.target;
   const best = bestPeer(v, r);
   const noReference = r.unavailable?.includes(v.key);
   const marks = [
     ...Object.entries(peersOf(v, r)).filter(([id]) => !reference(id)).map(([id, m]) =>
-      ({ kind: "peer", value: valueOf(m, v.key), title: engineName(id) + " " + fmt(valueOf(m, v.key), v.key) })),
-    ...v.own.map((o, i) => ({ kind: o.mark + lift(v, i), value: valueOf(r.methods[o.id], v.key), title: o.name })).reverse(),
+      ({ kind: "peer" + off(m, v.key), value: valueOf(m, v.key), title: engineName(id) + " " + fmt(valueOf(m, v.key), v.key) + offNote(m, v.key) })),
+    ...v.own.map((o, i) => ({ kind: o.mark + lift(v, i) + off(r.methods[o.id], v.key), value: valueOf(r.methods[o.id], v.key), title: o.name + offNote(r.methods[o.id], v.key) })).reverse(),
   ];
   const cells = noReference ? `<span class="num none">No reference draws</span>`
     : v.own.map((o) => number(r.methods[o.id], v.key)).join("") +
@@ -579,7 +589,10 @@ const seconds = (x) => (Number.isFinite(x) ? (x > 0 && x < 0.01 ? "<0.01" : fmt(
 const basis = (m) => m?.status === "skipped" ? (m.skip_reason === "grade_a_only" ? "Analytic only" : "Continuous only")
   : { trained_under_meter: "Fitted here", inference_with_supplied_artifact: "Pretrained" }[m?.provenance] ?? "Analytic";
 function detailColumns(v, hasEss) {
-  const score = { title: costs.includes(v.key) ? (v.key === "max_rss_mb" ? "Memory" : "To 400") : v.family === "ess" ? "Bias-ESS" : v.options[v.key][0], text: (m) => fmt(valueOf(m, v.key), v.key) };
+  const score = { title: costs.includes(v.key) ? (v.key === "max_rss_mb" ? "Memory" : "To 400") : v.family === "ess" ? "Bias-ESS" : v.options[v.key][0], text: (m) => {
+    const text = fmt(valueOf(m, v.key), v.key), reason = costs.includes(v.key) && (costGap(m, v.key) ?? (excluded(m, v.key) ? NOT_COMPARED : null));
+    return reason ? noted(text, reason) : text;
+  } };
   if (v.family === "ess") return [score,
     hasEss ? { title: "ESS", quiet: true, text: (m) => fmt(chainEss(m, v.key), v.key) } : { title: "Wall time", quiet: true, text: (m) => seconds(m.wall_s) },
     { title: "Clean runs", always: true, text: (m) => verdict(m) ? ratio(m) : "–" }];
@@ -589,7 +602,9 @@ function detailColumns(v, hasEss) {
 function ranked(v, r) {
   const rank = (m) => { const x = valueOf(m, v.key); return x == null ? Infinity : ascending(v.key) ? x : -x; };
   return ordered({ ...v, rows: [r] }).filter((id) => r.methods[id]).map((id) => [id, r.methods[id]])
-    .sort((a, b) => { const x = rank(a[1]), y = rank(b[1]); return x === y ? 0 : x - y; });
+    .sort((a, b) => { const last = excluded(a[1], v.key) - excluded(b[1], v.key);
+      if (last && rank(a[1]) !== Infinity && rank(b[1]) !== Infinity) return last;
+      const x = rank(a[1]), y = rank(b[1]); return x === y ? 0 : x - y; });
 }
 function fieldTable(v, entries, fields) {
   const used = fields.filter(([k]) => entries.some(([, m]) => (m[k] ?? "") !== "" || isInfinite(m, k)));
@@ -638,7 +653,7 @@ function methodLines(v, r, entries, scale) {
     const own = id === "native" ? { mark: "native" } : ownOf(v, id), done = !legacy(m) && outcome(m) !== "missing";
     const note = legacy(m) ? "Incomplete (legacy)" : reference(id) ? "reference" : hasEss ? seconds(m.wall_s) : "";
     return `<div class="row sub"><span class="name">${fullName(v, id)}${note ? ` <small class="aside">${note}</small>` : ""}</span>
-      ${charts.dots(scale, [{ kind: (own?.mark ?? "peer") + " solo", value: valueOf(m, v.key), alt: hasEss ? chainEss(m, v.key) : null }])}
+      ${charts.dots(scale, [{ kind: (own?.mark ?? "peer") + " solo" + off(m, v.key), title: excluded(m, v.key) ? NOT_COMPARED : "", value: valueOf(m, v.key), alt: hasEss ? chainEss(m, v.key) : null }])}
       ${columns.map((c) => `<span class="num${c.quiet ? " quiet" : ""}">${done || c.always || c === columns[0] || c.title === "Basis" ? c.text(m) : "–"}</span>`).join("")}<span></span></div>`;
   }).join("");
   const essNote = !hasEss ? "" : " The circle is the usual ESS, calculated from the chains alone." + (v.tab === "gpu"
@@ -702,7 +717,7 @@ const rateOf = (m, kind) => m.wall_s > 0 && m[`min_ess_${kind}`] != null ? m[`mi
 const rhatText = (x) => x == null ? "–" : `<span class="${x > EvalResults.RHAT.clean ? "alert" : ""}">${x.toFixed(x < 2 ? 3 : 2)}</span>`;
 const costCell = (key) => (m) => {
   const gap = costGap(m, key);
-  return gap ? `<span title="${gap}">–</span>` : fmt(measure(m, key), key);
+  return gap ? noted("–", gap) : excluded(m, key) ? noted(fmt(measure(m, key), key), NOT_COMPARED) : fmt(measure(m, key), key);
 };
 const metricGroups = [
   ["Chains alone (ArviZ)", [
@@ -747,6 +762,8 @@ const REFEREE_TESTS = [
   ["T1_location", "T1 Location", "whitened means"], ["T2_copula", "T2 Dependence", "rank copula"], ["T3_sliced_w1", "T3 Shape", "sliced W₁ over marginals and projections"],
   ["T4_mmd2", "T4 Joint", "asinh-MMD² of the joint distribution"], ["T5_domain", "T5 Modes and tails", "mode or tail mass"],
 ];
+// Whether this release records a cost at all. If so, every sampler gets the column.
+const records = (key) => rows.some((r) => Object.values(r.methods).some((m) => m[key] !== undefined || m.seeds?.[key] !== undefined));
 /* Every run of one sampler, with a switch between samplers. */
 function runPane(v, entries) {
   const listed = entries.filter(([, m]) => EvalResults.runsOf(m).length);
@@ -760,8 +777,8 @@ function runPane(v, entries) {
     ["min Bulk-ESS", (run) => fmt(run.bulk, "count")], ["min Tail-ESS", (run) => fmt(run.tail, "count")],
     ["Divergences", (run) => run.divs == null ? missingDivs(id, m) : `<span class="${run.divs ? "caution" : ""}">${fmt(run.divs, "divs")}</span>`],
     optional("ebfmi", "E-BFMI", (x) => fmt(x)), optional("pareto", "Pareto k̂", (x) => fmt(x)), optional("kish", "Kish ESS", (x) => fmt(x, "count")),
-    optional("warm400", "To 400 ESS, warm", (x) => fmt(x, "time_to_400_min_ess_warm_s")), optional("cold400", "To 400 ESS, cold", (x) => fmt(x, "time_to_400_min_ess_cold_s")),
-    optional("rss", "Peak memory", (x) => fmt(x, "max_rss_mb")),
+    ...Object.entries({ time_to_400_min_ess_warm_s: "To 400 ESS, warm", time_to_400_min_ess_cold_s: "To 400 ESS, cold", max_rss_mb: "Peak memory" })
+      .filter(([key]) => records(key)).map(([key, title]) => [title, (run) => { const gap = runCostGap(run, key); return gap ? noted("–", gap) : fmt(run[key], key); }]),
     ["Bias-ESS", (run) => fmt(run.bias, "bias_ess")],
     ["RefereeV2", (run) => `${tier(run.tier, 1)}${run.n ? `<small>${fmt(run.n, "count")} i.i.d. draws</small>` : ""}`],
     ["Diagnostics", (run) => !run.ok ? `<span class="alert">${esc(run.status)}</span>` : FLAGS[run.flag] ? `<span class="${FLAGS[run.flag][0]}">${FLAGS[run.flag][1]}</span>` : m.divs_unreported ? missingDivs(id, m) : "–"],
@@ -1141,7 +1158,7 @@ $("main").addEventListener?.("toggle", scrollCues, { capture: true });
 globalThis.addEventListener?.("resize", scrollCues);
 $("main").onclick = (ev) => {
   const b = ev.target.closest("button");
-  if (!b || b.disabled) return;
+  if (!b || b.disabled || b.getAttribute("aria-disabled") === "true") return;
   const d = b.dataset;
   if (d.copy) return void copySource(b);
   if (d.retry) return void (sources = null, render());

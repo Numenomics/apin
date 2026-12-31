@@ -45,6 +45,8 @@ const {
   heat,
   costs,
   costGap,
+  comparable,
+  runCostGap,
   runsOf,
 } = require("../web/results.js");
 const v081 = require("../web/data/releases/v0.8.1.json");
@@ -1526,12 +1528,12 @@ test("a tab without the chosen lane falls back and keeps the choice", () => {
   const pressed = (html) => [...html.matchAll(/data-scope="([^"]+)" aria-pressed="true"/g)].map((m) => m[1]);
   assert.deepEqual(pressed(render("synthetic", { lane: "cpu-1" })), ["cpu-1"]);
   assert.deepEqual(pressed(render("bnn", { lane: "cpu-1" })), ["cpu-4"]);
-  assert.match(render("bnn"), /data-scope="cpu-1" aria-pressed="false" disabled/);
-  assert.match(render("gpu"), /data-measure="bias_ess_per_1k_evals" aria-pressed="false" disabled/);
+  assert.match(render("bnn"), /data-scope="cpu-1" aria-pressed="false" aria-disabled="true"/);
+  assert.match(render("gpu"), /data-measure="bias_ess_per_1k_evals" aria-pressed="false" aria-disabled="true"/);
   assert.match(render("overview", { lane: "cpu-1" }), /Only run on four threads/);
 });
 
-const buttons = (html, attr) => [...html.matchAll(new RegExp(`data-${attr}="([^"]+)" aria-pressed="(true|false)"( disabled)?`, "g"))]
+const buttons = (html, attr) => [...html.matchAll(new RegExp(`data-${attr}="([^"]+)" aria-pressed="(true|false)"( aria-disabled="true")?`, "g"))]
   .map(([, id, on, off]) => ({ id, pressed: on === "true", disabled: Boolean(off) }));
 const pressedIn = (html, attr) => buttons(html, attr).filter((b) => b.pressed).map((b) => b.id);
 const cpuTabs = ["overview", "synthetic", "posteriordb", "applied", "bnn", "versions"];
@@ -1567,7 +1569,7 @@ test("releases missing rate measures or four-thread data fall back to recorded o
   const noSeconds = strip(["bias_ess_per_s"]);
   const onlyRuns = strip(["bias_ess_per_s", "bias_ess_per_1k_evals"]);
   for (const tab of cpuTabs) {
-    assert.match(noSeconds(tab), /data-measure="bias_ess_per_s" aria-pressed="false" disabled/, tab);
+    assert.match(noSeconds(tab), /data-measure="bias_ess_per_s" aria-pressed="false" aria-disabled="true"/, tab);
     assert.deepEqual(pressedIn(noSeconds(tab), "measure"), ["bias_ess_per_1k_evals"], tab);
     assert.deepEqual(pressedIn(onlyRuns(tab), "measure"), ["bias_ess"], tab);
   }
@@ -1577,7 +1579,7 @@ test("releases missing rate measures or four-thread data fall back to recorded o
     targets: data.cascade_versions.targets.filter((r) => r.lane === "cpu-1") } },
   benchmarkRows(data).filter((r) => r.lane === "cpu-1"));
   for (const tab of ["overview", "synthetic", "versions"]) {
-    assert.match(single(tab), /data-scope="cpu-4" aria-pressed="false" disabled/, tab);
+    assert.match(single(tab), /data-scope="cpu-4" aria-pressed="false" aria-disabled="true"/, tab);
     assert.deepEqual(pressedIn(single(tab), "scope"), ["cpu-1"], tab);
   }
 });
@@ -2328,7 +2330,7 @@ test("a cell without a cost shows a dash with its reason and never wins", () => 
   const ids = Object.keys(row.methods);
   for (const key of costs) {
     assert.deepEqual([...winners(row, key)], ["nutpie"], key);
-    assert.deepEqual(standing([row], ids, key)[0].id, key === RSS ? "numpyro" : "nutpie");
+    assert.deepEqual(standing([row], ids, key)[0].id, "nutpie");
   }
   for (const key of [WARM, COLD, BIAS]) {
     const cells = scoreRow(render("overview", { ess: key }));
@@ -2343,7 +2345,7 @@ test("a cell without a cost shows a dash with its reason and never wins", () => 
   const memory = scoreRow(render("overview", { ess: RSS }));
   assert.deepEqual(memory.map(cellText), ["800\u00a0MB", "40.0\u00a0MB", "–", "–", "–"]);
   assert.match(memory[0], /--tint:100\.0%/);
-  assert.match(memory[1], /class="flat"[^>]*title="Some runs did not converge, so it is not compared"/);
+  assert.match(memory[1], /class="flat"><span role="img" title="Some runs did not converge, so it is not compared"/);
   assert.equal(costGap({ status: ["ok", "timeout"], [WARM]: null }, WARM), "Some runs did not finish");
 });
 
@@ -2354,14 +2356,14 @@ test("releases without costs keep their page, disable the switches and explain t
       const html = render(tab);
       const off = buttons(html, "measure").filter((b) => costs.includes(b.id));
       assert.ok(off.length === 4 && off.every((b) => b.disabled && !b.pressed), `${rev} ${tab}`);
-      assert.match(html, tab === "versions" ? /disabled title="Not compared between versions"/ : /disabled title="Not recorded here\. Releases before v0\.10\.0 do not have it"/);
+      assert.match(html, tab === "versions" ? /role="tooltip"[^>]*>Not compared between versions</ : /role="tooltip"[^>]*>Not recorded here\. Releases before v0\.10\.0 do not have it</);
       assert.doesNotMatch(html, /cost-key|class="flat"[^>]*not compared/);
       // A reader who arrives with a cost selected gets the default measure, not an empty page.
       if (rev === manifest.default_rev) assert.equal(render(tab, { ess: WARM }), html, `${rev} ${tab}`);
     }
   }
   const drawer = viewer(bundle("v0.8.1"))("synthetic", { open: "exact_multimodal_4d" }).split('class="detail drawer"')[1];
-  assert.match(drawer, /<span title="Not recorded\. Releases before v0\.10\.0 do not have it">–<\/span>/);
+  assert.match(drawer, /<span role="img" title="Not recorded\. Releases before v0\.10\.0 do not have it" aria-label="[^"]+">–<\/span>/);
   assert.doesNotMatch(drawer, /To 400 ESS, warm|>Peak memory</);
 });
 
@@ -2391,8 +2393,8 @@ test("the drawer lists the costs of every sampler and every seed", () => {
   assert.match(drawer, /<h3>Cold time to 400 ESS<\/h3>/);
   const seeds = drawer.split("<h3>Every run</h3>")[1].split("</table>")[0];
   assert.match(seeds, />To 400 ESS, warm<[\s\S]*<td>200 ms<\/td><td>11\.0 s<\/td><td>1\.00 GB<\/td>/);
-  assert.match(seeds, /<td>300 ms<\/td><td>–<\/td><td>2\.00 GB<\/td>/);
-  assert.deepEqual(runsOf(benchmarkRows(doc)[0].methods.nutpie).map((x) => x.cold400), [11, null]);
+  assert.match(seeds, /<td>300 ms<\/td><td><span role="img" title="Not recorded for this run"[^>]*>–<\/span><\/td><td>2\.00 GB<\/td>/);
+  assert.deepEqual(runsOf(benchmarkRows(doc)[0].methods.nutpie).map((x) => x[COLD]), [11, null]);
 });
 
 test("the cost scales have round units and stay inside the plot", () => {
@@ -2402,4 +2404,72 @@ test("the cost scales have round units and stay inside the plot", () => {
   assert.deepEqual(texts(RSS, [100]), ["64 MB", "256 MB", "1 GB", "4 GB", "16 GB"]);
   const wide = charts.scale(WARM, [0.0005, 5000]);
   assert.ok(wide.x(0.0005) === 0 && wide.x(5000) === 100 && wide.x(1) > 0);
+});
+
+/* A sampler that says itself that a run did not converge, although R-hat looks fine. */
+const denied = { seed_converged: [true, false], seed_max_rhat: [1.001, 1.002], median_max_rhat: 1.002 };
+const rssCells = { numpyro: { ...denied, median_max_rss_mb: 40, seed_max_rss_mb: [40, 40], [WARM]: 0.1, [`seed_${WARM}`]: [0.1, 0.1] },
+  nutpie: { seed_converged: [true, true], median_max_rss_mb: 800, seed_max_rss_mb: [800, 800], [WARM]: 3, [`seed_${WARM}`]: [3, 3] } };
+
+test("an explicit seed_converged false excludes a sampler whatever its R-hat, in uploads and releases", () => {
+  const published = structuredClone(bundle("v0.8.1"));
+  const target = published.paper_evals.targets.find((t) => t.target === "exact_multimodal_4d");
+  target.methods = Object.fromEntries([["numpyro", 40, false], ["nutpie", 800, true]].map(([id, rss, last]) => [id, {
+    gate: true, min_ess: 100, apin: { bias_ess: 100, wall_s: 2, max_rhat: 1.002, rungs: "Standard×2", max_rss_mb: rss, [WARM]: rss / 100 },
+    seeds: { status: ["ok", "ok"], time_s: [2, 2], max_rhat: [1.002, 1.002], divs: [0, 0], diag_clean: [true, true], converged: [true, last] } }]));
+  for (const row of [benchmarkRows(upload010(rssCells))[0], benchmarkRows(published).find((r) => r.target === "exact_multimodal_4d" && r.suite === 0)]) {
+    assert.equal(comparable(row.methods.numpyro, RSS), false);
+    assert.equal(comparable(row.methods.nutpie, RSS), true);
+    assert.equal(measure(row.methods.numpyro, RSS), 40);
+    assert.equal(measure(row.methods.numpyro, WARM), null);
+    for (const key of [RSS, WARM]) assert.deepEqual([...winners(row, key)], ["nutpie"]);
+    assert.equal(standing([row], ["numpyro", "nutpie"], RSS)[0].id, "nutpie");
+  }
+});
+
+test("suite plots and the drawer show excluded memory faintly and after compared readings", () => {
+  const html = viewer(upload010({ ...rssCells, stanli: {} }))("synthetic", { ess: RSS, open: "exact_bimodal_2d" });
+  const [suite, drawer] = html.split('class="detail drawer"');
+  assert.match(suite, /class="mark peer off" title="NumPyro 40\.0\u00a0MB\. Some runs did not converge/);
+  assert.match(suite, /class="mark peer" title="nutpie 800\u00a0MB"/);
+  const order = [...drawer.split('class="plain metrics"')[1].split("</table>")[0].matchAll(/<th scope="row">([^<]+)/g)].map((x) => x[1]);
+  assert.deepEqual(order, ["nutpie", "NumPyro", "Stanli"]);
+  assert.match(drawer, /class="mark peer solo off" title="Some runs did not converge/);
+  assert.match(drawer, /<span role="img" title="Some runs did not converge, so it is not compared" aria-label="40\.0\u00a0MB\. Some[^"]*">40\.0/);
+});
+
+test("each run gates its own times, explains its dashes and keeps its memory", () => {
+  const cell = { status: { ok: 4 }, seed_max_rhat: [1.001, 1.2, 1.002, null], seed_converged: [true, null, false, null], seed_divs: [0, 0, 0, 0],
+    seed_diag_clean: [true, false, true, null], [`seed_${WARM}`]: [1, 2, 3, 4], seed_max_rss_mb: [64, 65, 66, 67] };
+  const doc = upload010({ nutpie: cell, stanli: { [`seed_${WARM}`]: undefined } });
+  const runs = runsOf(benchmarkRows(doc)[0].methods.nutpie);
+  assert.deepEqual(runs.map((x) => x[WARM]), [1, null, null, null]);
+  assert.deepEqual(runs.map((x) => x[RSS]), [64, 65, 66, 67]);
+  const stopped = runsOf({ status: ["ok", "timeout"], seeds: { status: ["ok", "timeout"], max_rhat: [1, 1], [WARM]: [1, 2], [RSS]: [5, 6] } });
+  assert.deepEqual(stopped.map((x) => [x[WARM], x[RSS]]), [[1, 5], [null, 6]]);
+  assert.equal(runCostGap(stopped[1], WARM), "This run did not finish");
+  const pane = (run) => viewer(doc)("synthetic", { open: "exact_bimodal_2d", run }).split("<h3>Every run</h3>")[1].split("</table>")[0];
+  assert.equal(pane("nutpie").match(/aria-label="This run did not converge, so there is no time to 400"/g).length, 2);
+  assert.match(pane("nutpie"), /aria-label="No convergence diagnostic was recorded for this run"/);
+  // The release records the columns, so a sampler without them keeps them, with a reason.
+  assert.match(pane("stanli"), />To 400 ESS, warm<[\s\S]*>Peak memory<[\s\S]*aria-label="Not recorded for this run"/);
+});
+
+test("an unavailable option can be focused, names its reason and does nothing", () => {
+  const data = bundle("v0.8.1"), ctx = viewerContext(data, benchmarkRows(data));
+  runInNewContext("current = { data }; rows = dataset; render()", ctx);
+  const main = ctx.document.getElementById("main"), html = main.innerHTML.split("</nav>")[1];
+  assert.doesNotMatch(html.split("<h2>")[0], /<button[^>]* disabled/);
+  const off = [...html.matchAll(/<button[^>]*aria-disabled="true" aria-describedby="([^"]+)"/g)].map((x) => x[1]);
+  assert.ok(off.length >= 4 && new Set(off).size === off.length);
+  for (const id of off) assert.match(html, new RegExp(`<span class="why" role="tooltip" id="${id}">[^<]+<`));
+  const click = (disabled) => {
+    const b = { dataset: { measure: "bias_ess" }, getAttribute: () => disabled, matches: () => false };
+    ctx.document.querySelectorAll = () => []; ctx.document.querySelector = () => null; ctx.CSS = { escape: String };
+    main.getBoundingClientRect = () => ({ top: 0 });
+    main.onclick({ target: { closest: () => b } });
+    return runInNewContext("s.ess", ctx);
+  };
+  assert.equal(click("true"), "bias_ess_per_s");
+  assert.equal(click(null), "bias_ess");
 });

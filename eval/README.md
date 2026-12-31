@@ -61,7 +61,7 @@ Rules the page keeps:
 - A paired risk contrast is shown only if it agrees with the Cascade result of the same release. Peers carried over from an older release keep contrasts against the older Cascade.
 - Versions are summarised within one suite and thread count, and a failed run counts as zero.
 - Development splits (dev, val, holdout) are not shown as groups.
-- Lower is better for the costs (`costs` in `results.js`): the three times to 400 and peak memory. They are never zero. A cell without one shows a dash, and its tooltip says why: not recorded before v0.10.0, not converged, or not finished. The memory of a sampler that did not converge is shown without colour and cannot be the best. The Versions tab does not compare costs.
+- Lower is better for the costs (`costs` in `results.js`): the three times to 400 and peak memory. They are never zero. A cell without one shows a dash, and its tooltip says why: not recorded before v0.10.0, not converged, or not finished. The memory of a sampler that did not converge is shown without colour or as a faint mark, sorts last and cannot be the best. The Versions tab does not compare costs.
 
 ### Costs, from v0.10.0 on
 
@@ -72,7 +72,7 @@ Rules the page keeps:
 | `time_to_400_bias_ess_s` | Warmup, and sampling scaled to a Bias-ESS of 400. |
 | `max_rss_mb` | Peak resident memory in MiB. The release stores the median seed (`median_max_rss_mb` of the run document). |
 
-A time is null unless every seed converged. `cost_context` in the exporter keeps that null and leaves an unrecorded field out, because the page explains the two differently. The drawer also lists `seed_*` values of the warm time, the cold time and the memory.
+A time is null unless every seed converged. `seed_converged` is exported too: one explicit `false` makes the sampler not converged for the costs, whatever its R̂ says. `cost_context` in the exporter keeps that null and leaves an unrecorded field out, because the page explains the two differently. The drawer also lists `seed_*` values of the warm time, the cold time and the memory.
 
 ### Fields that light up on their own
 

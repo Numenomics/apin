@@ -428,7 +428,7 @@ const EvalResults = (() => {
     out.evals = posNum(apin?.evals) ?? posNum(cell.evals) ?? out.evals;
     for (const key of ["n_rel", "diag_clean", "rung", "bias_ess", "pareto_k", "kish_ess",
       "min_ess_bulk", "min_ess_tail", "compile_s", "ebfmi", "reliability", "referee",
-      "time_to_400_min_ess_warm_s", "time_to_400_min_ess_cold_s", "max_rss_mb"])
+      "time_to_400_min_ess_warm_s", "time_to_400_min_ess_cold_s", "max_rss_mb", "converged"])
       if (seeds[key]) out.seeds[key] = seeds[key];
     if (seeds.diag_clean) out.gate = diagnosticGate(seeds.diag_clean, divsUnreported);
     if (apin?.wall_s != null) out.time_s = apin.wall_s;
@@ -636,12 +636,24 @@ const EvalResults = (() => {
   // 400 ESS unless every run converged. Memory is a plain reading, so it is kept but not compared.
   const timesTo400 = ["time_to_400_min_ess_warm_s", "time_to_400_min_ess_cold_s", "time_to_400_bias_ess_s"];
   const costs = [...timesTo400, "max_rss_mb"];
-  const unconverged = (m) => finiteNum(m?.max_rhat) > RHAT.clean || runsOf(m).some((run) => run.state === "far" || run.state === "failed");
+  // One run that failed, or that says itself that it did not converge, is enough, whatever its R-hat.
+  const unconverged = (m) => m?.converged === false || finiteNum(m?.max_rhat) > RHAT.clean || runsOf(m).some((run) => !run.settled);
   const comparable = (m, key) => key !== "max_rss_mb" || !unconverged(m);
   const measure = (cell, key) =>
     key === "iid" ? weakest(cell)
       : costs.includes(key) ? (timesTo400.includes(key) && unconverged(cell) ? null : posNum(cell?.[key]))
       : finiteNum(cell?.predictive?.[key] ?? cell?.[key]);
+  /* Why one run has no value for a cost, in words. Null when it has one. A time needs that run to
+   * finish and converge. Memory is read from every run. */
+  function runCostGap(run, key) {
+    if (run[key] != null) return null;
+    if (timesTo400.includes(key)) {
+      if (run.status !== "ok") return "This run did not finish";
+      if (!run.settled) return "This run did not converge, so there is no time to 400";
+      if (!run.evidence) return "No convergence diagnostic was recorded for this run";
+    }
+    return "Not recorded for this run";
+  }
   // Why a cost has no value, in words. Null when it has one.
   function costGap(m, key) {
     if (outcome(m) === "ok" && measure(m, key) !== null) return null;
@@ -732,6 +744,9 @@ const EvalResults = (() => {
       const rate = (key) => { const x = finiteNum(at(key)); return x != null && wall > 0 ? x / wall : null; };
       const ok = ["ok", "unverified"].includes(statuses[i] ?? "ok");
       const far = rhat != null ? rhat > RHAT.clean : clean === false && !(divs > 0);
+      const said = at("converged");
+      const settled = ok && !far && said !== false, evidence = rhat != null || said === true;
+      const time = (key) => (settled && evidence && (statuses[i] ?? "ok") === "ok" ? posNum(at(key)) : null);
       const state = !ok ? "failed" : far ? "far" : divs > 0 || clean === false ? "near"
         : clean === true && !unreported(m) ? "clean" : rhat != null ? "partial" : null;
       const silent = state === "clean" && ((rung != null && iidSize(rung, m.n_draws) < cellSizes(m).Exploratory) || (bias != null && bias <= 2));
@@ -740,7 +755,8 @@ const EvalResults = (() => {
         tier: tierOf(rung), n: rung == null ? null : iidSize(rung, m.n_draws),
         bulk: finiteNum(at("min_ess_bulk")), tail: finiteNum(at("min_ess_tail")),
         bulkRate: rate("min_ess_bulk"), tailRate: rate("min_ess_tail"), biasRate: rate("bias_ess"),
-        warm400: posNum(at("time_to_400_min_ess_warm_s")), cold400: posNum(at("time_to_400_min_ess_cold_s")), rss: posNum(at("max_rss_mb")),
+        settled, evidence, max_rss_mb: posNum(at("max_rss_mb")),
+        time_to_400_min_ess_warm_s: time("time_to_400_min_ess_warm_s"), time_to_400_min_ess_cold_s: time("time_to_400_min_ess_cold_s"),
         compile: finiteNum(at("compile_s")), ebfmi: finiteNum(at("ebfmi")), kish: finiteNum(at("kish_ess")), referee: at("referee"),
         flag: silent ? "silent_fail" : state === "clean" ? "clean" : ["far", "near", "failed"].includes(state) ? "flagged" : null,
       };
@@ -873,7 +889,7 @@ const EvalResults = (() => {
   function standing(rows, engines, key) {
     const ranked = engines.map((id) => {
       const cells = rows.map((r) => r.methods[id]);
-      return { id, cells, ...distribution(cells, key) };
+      return { id, cells, ...distribution(cells.filter((m) => comparable(m, key)), key) };
     });
     const order = (v) => v == null ? Infinity : key === "coverage_90" ? Math.abs(v - 0.9) : lower.includes(key) ? v : -v;
     return ranked.sort((a, b) => order(a.median) - order(b.median));
@@ -1765,6 +1781,7 @@ const EvalResults = (() => {
     costs,
     comparable,
     costGap,
+    runCostGap,
     measure,
     benchmarkRows,
     restoreArchive,

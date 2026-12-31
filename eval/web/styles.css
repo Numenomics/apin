@@ -199,11 +199,13 @@ main button {
   border-color: var(--num-plum);
 }
 .tabs button:disabled,
-.seg button:disabled {
+.seg [aria-disabled="true"],
+.seg [aria-disabled="true"]:hover {
   color: var(--num-muted);
   cursor: default;
 }
 .controls {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -237,6 +239,22 @@ main button {
 .seg [aria-pressed="true"]:hover {
   background: var(--num-plum);
   color: var(--num-on-accent);
+}
+
+/* Placed against the bar, so that the rounded clip of the switch does not cut it off. */
+.why {
+  display: none;
+  position: absolute;
+  z-index: 3;
+  top: calc(100% + 1px);
+  left: 0;
+  max-width: 100%;
+  padding: 5px 12px;
+  background: var(--num-ink);
+  color: var(--num-paper);
+}
+.seg [aria-disabled="true"]:is(:hover, :focus) + .why {
+  display: block;
 }
 
 .block {
@@ -451,6 +469,10 @@ button.row:hover {
   width: 14px;
   height: 14px;
   outline: 2px solid var(--num-paper);
+}
+.plot > .mark.off {
+  opacity: 0.4;
+  filter: grayscale(1);
 }
 .plot > .high {
   top: 33%;

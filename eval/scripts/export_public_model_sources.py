@@ -178,7 +178,7 @@ _ROW_FIELDS = {
 }
 # One value for each seed.
 _SEED_FIELDS = {
-    **_fields("score[]", "bias_ess compile_s diag_clean divs ebfmi evals kish_ess max_rhat min_ess_bulk min_ess_tail"
+    **_fields("score[]", "bias_ess compile_s converged diag_clean divs ebfmi evals kish_ess max_rhat min_ess_bulk min_ess_tail"
                          " n_rel pareto_k time_s max_rss_mb time_to_400_min_ess_cold_s time_to_400_min_ess_warm_s"),
     **_fields("label[]", "reliability rung status"),
     **_fields("referee[]", "referee"),
