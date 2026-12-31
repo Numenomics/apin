@@ -62,7 +62,14 @@ from apin_eval.prism_eval import (
     make_exchangeable_normal_varn_structured,
 )
 from apin_eval.sbi import AmortizedNPESolver, PriorOnlyNegativeControl
-from apin_eval.sbi_tracks import build_funnel_stage
+from apin_eval.sbi_tracks import (
+    PriorModelControl,
+    SummaryLogisticModelClassifier,
+    build_funnel_stage,
+    evaluate_model_comparison_task,
+    make_mc_ar1_vs_ar2,
+    make_mc_gauss_vs_student_t,
+)
 from apin_eval.contenders.prism_contender import PrismContender
 from apin_eval.contenders.sbi_contender import CascadeRepeatedSolver
 
@@ -194,6 +201,13 @@ def main(argv=None):
         parser.error("--cpu-threads must be >= 1")
     pin_sbi_threads(args.cpu_threads, set_xla=True, set_torch=False, enforce_affinity=True)
     stage_spec = build_funnel_stage(args.stage) if args.stage is not None else None
+    stage_overridden = False
+    if stage_spec is not None:
+        if any(
+            x is not None
+            for x in (args.budgets, args.seeds, args.n_eval, args.n_draws, args.n_ref_cases)
+        ) or bool(_csv(args.families)):
+            stage_overridden = True
     if args.budgets is None:
         args.budgets = ",".join(str(b) for b in (stage_spec.budgets if stage_spec else (1000, 5000)))
     if args.seeds is None:
@@ -208,7 +222,7 @@ def main(argv=None):
     if min(*budgets, args.seeds, args.n_eval, args.n_draws) < 1 or args.n_ref_cases < 0 or args.timeout_s < 0:
         parser.error("budgets, seeds, observations and draws must be positive")
     tracks = _csv(args.tracks)
-    if not tracks or tracks - {"sbi", "amortized", "robustness"}:
+    if not tracks or tracks - {"sbi", "amortized", "robustness", "model_comparison"}:
         parser.error("unknown or empty track selection")
     known = {m.method_id for m in _resolve_methods(True, "all", cpu_threads=args.cpu_threads)}
     if args.methods not in {"all", "fast_core"} and _csv(args.methods) - known:
@@ -221,6 +235,8 @@ def main(argv=None):
                 panel.append(sf)
             elif (not sf.base.has_log_density) and (tracks & {"sbi", "robustness"}):
                 panel.append(sf)
+        if len(panel) < len(stage_spec.families):
+            stage_overridden = True
     else:
         if args.panel != "frontier":
             split = "all" if args.panel == "full" else args.panel
@@ -238,18 +254,24 @@ def main(argv=None):
                 panel.extend(build_prism_frontier_amortized_families())
     if families - {s.family_id for s in panel}:
         parser.error("selected family unavailable for these tracks and split")
+    if stage_spec is not None:
+        evidence_tier = "custom_override" if stage_overridden else stage_spec.evidence_tier
+    else:
+        evidence_tier = "sealed_promotion" if args.panel == "holdout" else "dev_regression"
     output = Path(args.output)
     output.parent.mkdir(exist_ok=True, parents=True)
     payload = {
         "schema_version": "prism.sbi_bench.v2",
-        "evidence_tier": stage_spec.evidence_tier if stage_spec else ("sealed_promotion" if args.panel == "holdout" else "dev_regression"),
+        "evidence_tier": evidence_tier,
         "stage": stage_spec.stage if stage_spec else None,
+        "stage_overridden": stage_overridden,
         "hardware": _environment(),
         "config": vars(args),
         "generated_at_epoch": time.time(),
         "track_a_sbi": [],
         "track_c_amortized": [],
         "track_d_robustness": [],
+        "track_e_model_comparison": [],
     }
 
     def record(row):
@@ -310,7 +332,25 @@ def main(argv=None):
                     on_result=lambda row: record(asdict(row)),
                     cell_guard=partial(_deadline, args.timeout_s),
                 )
-    if not any(payload[k] for k in ("track_a_sbi", "track_c_amortized", "track_d_robustness")):
+    run_mc = bool((stage_spec is not None and stage_spec.include_model_comparison) or ("model_comparison" in tracks))
+    if run_mc:
+        mc_methods = [PriorModelControl(), SummaryLogisticModelClassifier()]
+        mc_train = min(max(budgets), 2000)
+        mc_eval = max(args.n_eval, 100)
+        for seed in range(args.seed, args.seed + args.seeds):
+            for task in (make_mc_gauss_vs_student_t(), make_mc_ar1_vs_ar2()):
+                for rep in evaluate_model_comparison_task(task, mc_methods, n_train=mc_train, n_eval=mc_eval, seed=seed):
+                    row = asdict(rep)
+                    payload["track_e_model_comparison"].append(row)
+                    tmp = output.with_name(output.name + ".tmp")
+                    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False))
+                    tmp.replace(output)
+                    print(json.dumps(row), flush=True)
+
+    if not any(
+        payload[k]
+        for k in ("track_a_sbi", "track_c_amortized", "track_d_robustness", "track_e_model_comparison")
+    ):
         parser.error("no cells selected")
     print(f"Saved {output}", flush=True)
 

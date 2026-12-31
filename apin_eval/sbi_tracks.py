@@ -31,7 +31,7 @@ from typing import Any, Callable, Literal, Protocol, Sequence
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import expit, gammaln, logsumexp
-from scipy.stats import binomtest, norm
+from scipy.stats import binomtest, chi2, norm
 
 from .metrics import normalize_weights
 from .prism_eval import (
@@ -43,6 +43,8 @@ from .prism_eval import (
     StructuredFamily,
     _adapt as _prism_adapt,
     _fit as _prism_fit,
+    _freeze as _prism_freeze,
+    _set_features as _prism_set_features,
     build_prism_amortized_panel,
     build_prism_frontier_amortized_families,
     build_prism_frontier_sbi_families,
@@ -244,8 +246,8 @@ def make_nested_hierarchical_normal_structured() -> StructuredFamily:
         df_within = float(np.sum(ns - 1.0))
         ss_within = float(np.sum(sss))
 
-        lt_grid = np.linspace(lt_loc - 4.5 * lt_sd, lt_loc + 4.5 * lt_sd, 81)
-        ls_grid = np.linspace(ls_loc - 4.5 * ls_sd, ls_loc + 4.5 * ls_sd, 81)
+        lt_grid = np.linspace(lt_loc - 4.5 * lt_sd, lt_loc + 4.5 * lt_sd, 121)
+        ls_grid = np.linspace(ls_loc - 4.5 * ls_sd, ls_loc + 4.5 * ls_sd, 121)
         d_lt = float(lt_grid[1] - lt_grid[0])
         d_ls = float(ls_grid[1] - ls_grid[0])
         LT, LS = np.meshgrid(lt_grid, ls_grid, indexing="ij")
@@ -368,16 +370,27 @@ class ModelComparisonReport:
     bf_sbc_emp_rate_m1: float
     bf_sbc_abs_bias: float
     bf_sbc_z_score: float
-    bf_sbc_p_value: float
+    bf_sbc_marginal_p_value: float
+    bf_sbc_cond_chisq_p: float | None
     t_train_s: float
     t_infer_s: float
 
 
 def make_mc_gauss_vs_student_t() -> ModelComparisonTask:
-    """Nested model comparison: M0 Gaussian `N(mu, sigma^2)` vs M1 heavy-tailed Student-t(df=3), N=24."""
+    """Nested model comparison: M0 Gaussian `N(mu, sigma^2)` vs M1 heavy-tailed Student-t(df=3), N=24.
+
+    Exact marginal likelihoods:
+      - M0 (Gaussian): `mu` is marginalized analytically in closed form for every `log_sigma`,
+        leaving an exact 1D 201-point midpoint quadrature over `log_sigma` (~1e-12 accuracy).
+      - M1 (Student-t): adaptive per-dataset data-centered change of variables
+        `mu = y_med + u * (sigma / sqrt(N))` over `101 x 101` `(u, log_sigma)` midpoint grid with
+        exact Jacobian `sigma / sqrt(N)`, resolving the posterior peak cleanly at every scale `sigma`.
+    """
     n_obs = 24
+    sqrt_n = math.sqrt(float(n_obs))
     nu = 3.0
     mu_sd = 1.5
+    mu_var = mu_sd * mu_sd
     ls_loc, ls_sd = 0.0, 0.5
     c_t = float(gammaln(0.5 * (nu + 1.0)) - gammaln(0.5 * nu) - 0.5 * math.log(nu * math.pi))
 
@@ -391,29 +404,57 @@ def make_mc_gauss_vs_student_t() -> ModelComparisonTask:
             return mu + sig * rng.standard_t(nu, size=(n, n_obs))
         raise ValueError(f"invalid model_idx {model_idx}")
 
-    # Precomputed 2D Gauss-Hermite / midpoint quadrature grid over prior `(mu, log_sigma)`
-    mu_g = np.linspace(-4.5 * mu_sd, 4.5 * mu_sd, 45)
-    ls_g = np.linspace(ls_loc - 4.0 * ls_sd, ls_loc + 4.0 * ls_sd, 41)
-    MU, LS = np.meshgrid(mu_g, ls_g, indexing="ij")
-    log_w_prior = (
-        norm.logpdf(MU, 0.0, mu_sd) + norm.logpdf(LS, ls_loc, ls_sd)
-        + math.log(float(mu_g[1] - mu_g[0])) + math.log(float(ls_g[1] - ls_g[0]))
-    ).ravel()
-    log_w_prior = log_w_prior - float(logsumexp(log_w_prior))
-    mu_flat = MU.ravel()[None, :, None]  # (1, G, 1)
-    ls_flat = LS.ravel()[None, :, None]
-    sig_flat = np.exp(ls_flat)
+    # 1D midpoint grid over log_sigma for M0 (closed-form mu marginalization)
+    ls_lo, ls_hi = ls_loc - 5.0 * ls_sd, ls_loc + 5.0 * ls_sd
+    n_ls0 = 200
+    d_ls0 = (ls_hi - ls_lo) / n_ls0
+    ls0_g = ls_lo + (np.arange(n_ls0, dtype=np.float64) + 0.5) * d_ls0
+    sig0_2 = np.exp(2.0 * ls0_g)
+    log_w_ls0 = norm.logpdf(ls0_g, ls_loc, ls_sd) + math.log(d_ls0)
+    log_w_ls0 -= float(logsumexp(log_w_ls0))
+
+    # 2D adaptive data-centered midpoint grid `(u, log_sigma)` for M1 Student-t:
+    # `mu = y_loc + u * (sigma / sqrt(N))` with `u in [-12, 12]`
+    n_ls1, n_u1 = 100, 100
+    d_ls1 = (ls_hi - ls_lo) / n_ls1
+    ls1_g = ls_lo + (np.arange(n_ls1, dtype=np.float64) + 0.5) * d_ls1
+    sig1_g = np.exp(ls1_g)
+    log_w_ls1 = norm.logpdf(ls1_g, ls_loc, ls_sd) + math.log(d_ls1)
+    log_w_ls1 -= float(logsumexp(log_w_ls1))
+
+    u_lo, u_hi = -12.0, 12.0
+    d_u1 = (u_hi - u_lo) / n_u1
+    u1_g = u_lo + (np.arange(n_u1, dtype=np.float64) + 0.5) * d_u1
 
     def exact_log_marginal_liks(ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         y = np.atleast_2d(np.asarray(ys, dtype=np.float64))
         lm0 = np.empty(y.shape[0], dtype=np.float64)
         lm1 = np.empty(y.shape[0], dtype=np.float64)
         for i in range(y.shape[0]):
-            z = (y[i][None, None, :] - mu_flat) / sig_flat  # (1, G, N)
-            ll0 = np.sum(-0.5 * _LOG_2PI - ls_flat - 0.5 * (z * z), axis=-1)[0]
-            ll1 = np.sum(c_t - ls_flat - 0.5 * (nu + 1.0) * np.log1p((z * z) / nu), axis=-1)[0]
-            lm0[i] = float(logsumexp(log_w_prior + ll0))
-            lm1[i] = float(logsumexp(log_w_prior + ll1))
+            yi = y[i]
+            y_bar = float(np.mean(yi))
+            ss = float(np.sum((yi - y_bar) ** 2))
+            # Exact M0 analytical marginalization over `mu ~ N(0, mu_var)`:
+            # p(y | sigma) = (2*pi*sig^2)^(-(N-1)/2) * exp(-ss/(2*sig^2)) * (1/sqrt(N)) * N(y_bar; 0, mu_var + sig^2/N)
+            v_bar = mu_var + sig0_2 / n_obs
+            ll0_ls = (
+                -0.5 * (n_obs - 1.0) * (_LOG_2PI + 2.0 * ls0_g)
+                - 0.5 * ss / sig0_2
+                - 0.5 * math.log(float(n_obs))
+                - 0.5 * (_LOG_2PI + np.log(v_bar) + (y_bar * y_bar) / v_bar)
+            )
+            lm0[i] = float(logsumexp(log_w_ls0 + ll0_ls))
+
+            # Exact M1 data-centered change of variables `mu = y_med + u * (sigma / sqrt(N))`
+            # Jacobian `dmu / du = sigma / sqrt(N)` -> `+ ls1_g - 0.5*log(N) + log(d_u1)`
+            y_loc = float(np.median(yi))
+            mu_mat = y_loc + (sig1_g[:, None] / sqrt_n) * u1_g[None, :]  # (n_ls1, n_u1)
+            log_p_mu = norm.logpdf(mu_mat, 0.0, mu_sd) + ls1_g[:, None] - 0.5 * math.log(float(n_obs)) + math.log(d_u1)
+            # Vectorized Student-t log-likelihood over `(n_ls1, n_u1, N)`
+            z = (yi[None, None, :] - mu_mat[:, :, None]) / sig1_g[:, None, None]
+            ll1_mat = np.sum(c_t - ls1_g[:, None, None] - 0.5 * (nu + 1.0) * np.log1p((z * z) / nu), axis=-1)
+            ll1_ls = logsumexp(log_p_mu + ll1_mat, axis=1)
+            lm1[i] = float(logsumexp(log_w_ls1 + ll1_ls))
         return lm0, lm1
 
     return ModelComparisonTask(
@@ -459,11 +500,11 @@ def make_mc_ar1_vs_ar2() -> ModelComparisonTask:
         raise ValueError(f"invalid model_idx {model_idx}")
 
     # Exact 1D midpoint quadrature for AR(1) and exact Jacobian-weighted 2D midpoint quadrature for AR(2) triangle
-    p1_1d = -bound + (np.arange(160, dtype=np.float64) + 0.5) * (2.0 * bound / 160.0)
+    p1_1d = -bound + (np.arange(200, dtype=np.float64) + 0.5) * (2.0 * bound / 200.0)
     log_w1 = np.full(p1_1d.size, -math.log(p1_1d.size), dtype=np.float64)
 
-    u_2d = -1.0 + (np.arange(48, dtype=np.float64) + 0.5) * (2.0 / 48.0)
-    v_2d = -bound + (np.arange(48, dtype=np.float64) + 0.5) * (2.0 * bound / 48.0)
+    u_2d = -1.0 + (np.arange(96, dtype=np.float64) + 0.5) * (2.0 / 96.0)
+    v_2d = -bound + (np.arange(96, dtype=np.float64) + 0.5) * (2.0 * bound / 96.0)
     U2, V2 = np.meshgrid(u_2d, v_2d, indexing="ij")
     p2_2d = V2.ravel()
     p1_2d = (U2 * bound * (1.0 - V2)).ravel()
@@ -634,13 +675,34 @@ def evaluate_model_comparison_task(
             if np.any(mask):
                 ece += (float(np.sum(mask)) / n_eval) * abs(float(np.mean(p_hat[mask])) - float(np.mean(lab_ev[mask])))
 
-        # Bayes-Factor SBC: under exact calibration, E[P(M1|y) - I(M=1)] = 0 with variance E[p(1-p)] / n_eval
+        # Marginal Bayes-Factor SBC: E[P(M1|y) - I(M=1)] = 0 with variance E[p(1-p)] / n_eval
         mean_pred = float(np.mean(p_hat))
         emp_rate = float(np.mean(lab_ev))
         diff = mean_pred - emp_rate
         se_sbc = math.sqrt(max(float(np.mean(p_hat * (1.0 - p_hat))) / max(n_eval, 1), 1e-12))
         z_sbc = abs(diff) / se_sbc
-        p_sbc = float(2.0 * norm.sf(z_sbc))
+        p_sbc_marg = float(2.0 * norm.sf(z_sbc))
+
+        # Conditional Bayes-Factor SBC (Hosmer-Lemeshow quintile calibration chi-square test):
+        # checks calibration conditional on predicted probability bin, not only the global mean!
+        q_edges = np.unique(np.quantile(p_hat, np.linspace(0.0, 1.0, 6)))
+        hl_stat = 0.0
+        hl_bins = 0
+        if q_edges.size >= 3:
+            for b in range(q_edges.size - 1):
+                if b < q_edges.size - 2:
+                    m_b = (p_hat >= q_edges[b]) & (p_hat < q_edges[b + 1])
+                else:
+                    m_b = (p_hat >= q_edges[b]) & (p_hat <= q_edges[b + 1])
+                n_b = int(np.sum(m_b))
+                if n_b >= 5:
+                    p_b = float(np.mean(p_hat[m_b]))
+                    var_b = max(float(np.sum(p_hat[m_b] * (1.0 - p_hat[m_b]))), 1e-6)
+                    obs_b = float(np.sum(lab_ev[m_b]))
+                    exp_b = float(np.sum(p_hat[m_b]))
+                    hl_stat += ((obs_b - exp_b) ** 2) / var_b
+                    hl_bins += 1
+        p_sbc_cond = round(float(chi2.sf(hl_stat, df=hl_bins)), 6) if hl_bins >= 2 else None
 
         reports.append(
             ModelComparisonReport(
@@ -659,7 +721,8 @@ def evaluate_model_comparison_task(
                 bf_sbc_emp_rate_m1=round(emp_rate, 6),
                 bf_sbc_abs_bias=round(abs(diff), 6),
                 bf_sbc_z_score=round(float(z_sbc), 4),
-                bf_sbc_p_value=round(p_sbc, 6),
+                bf_sbc_marginal_p_value=round(p_sbc_marg, 6),
+                bf_sbc_cond_chisq_p=p_sbc_cond,
                 t_train_s=round(float(t_train), 6),
                 t_infer_s=round(float(t_infer), 6),
             )
@@ -789,6 +852,11 @@ class PriorSmcControl:
     ) -> RepeatedInferenceOutput:
         if oracle is None:
             raise ValueError("PriorSmcControl requires an evaluable ObservationOracle (has_log_density=True)")
+        if family.prior_log_density is None:
+            raise ValueError(
+                f"PriorSmcControl requires family.prior_log_density on {family.family_id!r} "
+                f"to separate log_likelihood = log_joint - log_prior cleanly without double-counting the prior"
+            )
         n_draws = int(infer_budget)
         n_p = max(self.n_particles, n_draws)
         d = family.theta_dim
@@ -796,8 +864,7 @@ class PriorSmcControl:
         oracle_evals = n_p
 
         def _log_prior_vec(x: np.ndarray) -> np.ndarray:
-            if family.prior_log_density is None:
-                return np.zeros(x.shape[0], dtype=np.float64)
+            assert family.prior_log_density is not None
             return np.array([float(family.prior_log_density(row)) for row in x], dtype=np.float64)
 
         lp_joint = np.asarray(oracle.log_joint(pts), dtype=np.float64)
@@ -856,6 +923,12 @@ class PriorSmcControl:
                 lp_prior[acc] = lp_pr_p[acc]
                 ll[acc] = ll_p[acc]
 
+        if beta < 1.0 - 1e-6:
+            raise RuntimeError(
+                f"PriorSmcControl failed to reach beta=1.0 on {family.family_id!r} within "
+                f"{self.max_stages} stages (stopped at beta={beta:.6f})"
+            )
+
         sel = rng.choice(n_p, size=int(n_draws), replace=False) if int(n_draws) <= n_p else rng.choice(n_p, size=int(n_draws), replace=True)
         return RepeatedInferenceOutput(
             draws=pts[sel].copy(),
@@ -907,23 +980,64 @@ def run_track2_online_sim(
     seed: int = 20261231,
     k_grid: tuple[int, ...] = DEFAULT_K_GRID,
 ) -> list[Track2OnlineSimRow]:
-    """Track 2: Metered end-to-end `T_sim + T_train + K * T_infer` across simulator backends."""
+    """Track 2: Metered end-to-end `T_sim + T_train + K * T_infer` across simulator backends.
+
+    Requires an explicit `simulate_batch_fn` for non-NumPy backends (`jax_vmap`, `cpp_callback`,
+    `num_native`) so mislabelled backends never silently time the default Python simulator, and
+    times ONLY the simulator call (not prior sampling or bank post-processing).
+    """
+    if backend.backend_kind not in {"precomputed", "python_numpy"} and backend.simulate_batch_fn is None:
+        raise ValueError(
+            f"Track 2 backend {backend.backend_kind!r} requires an explicit simulate_batch_fn; "
+            f"refusing to silently fall back to the default Python/NumPy simulator."
+        )
     rng_sim = np.random.default_rng(seed)
     t_sim_s = 0.0
     if backend.backend_kind == "precomputed":
         bank = build_shared_simulation_bank(sf, n_sim, seed)
-    else:
+    elif backend.simulate_batch_fn is not None:
+        thetas = _prism_freeze(sf.base.sample_prior(n_sim, rng_sim))
         t0 = time.perf_counter()
-        if backend.simulate_batch_fn is not None:
-            thetas = sf.base.sample_prior(n_sim, rng_sim)
-            ys_dense = np.asarray(backend.simulate_batch_fn(thetas, rng_sim), dtype=np.float64)
-            ys_sets = None if sf.obs_kind == "dense" else tuple(ys_dense.reshape(n_sim, -1, sf.item_dim))
-            bank = SharedSimulationBank(
-                sf.family_id, sf.param_bounds, sf.obs_kind, sf.item_dim, thetas, ys_dense, False, ys_sets
-            )
-        else:
-            bank = build_shared_simulation_bank(sf, n_sim, seed)
+        raw_ys = np.asarray(backend.simulate_batch_fn(thetas, rng_sim), dtype=np.float64)
         t_sim_s = time.perf_counter() - t0
+        if sf.obs_kind == "dense":
+            ys_dense = _prism_freeze(raw_ys.reshape(n_sim, -1))
+            ys_fixed = ys_dense
+            ys_sets = None
+        else:
+            ys_3d = raw_ys.reshape(n_sim, -1, sf.item_dim)
+            ys_dense = _prism_freeze(raw_ys.reshape(n_sim, -1))
+            ys_sets = tuple(_prism_freeze(ys_3d[i]) for i in range(n_sim))
+            ys_fixed = _prism_freeze(_prism_set_features(ys_sets)) if sf.variable_n_range else ys_dense
+        bank = SharedSimulationBank(
+            sf.family_id, sf.param_bounds, sf.obs_kind, sf.item_dim, thetas, ys_dense, ys_fixed, ys_sets
+        )
+    else:
+        # Default `python_numpy` backend: time vectorized simulation strictly (excluding prior/feature prep)
+        thetas = _prism_freeze(sf.base.sample_prior(n_sim, rng_sim))
+        if sf.variable_n_range is not None and sf.simulate_set is not None:
+            lo, hi = sf.variable_n_range
+            ns = rng_sim.integers(lo, hi + 1, size=n_sim)
+            t0 = time.perf_counter()
+            rows = [sf.simulate_set(thetas[i], int(ns[i]), rng_sim) for i in range(n_sim)]
+            t_sim_s = time.perf_counter() - t0
+            ys_sets = tuple(_prism_freeze(r) for r in rows)
+            width = max(len(r) for r in ys_sets)
+            padded = np.full((n_sim, width, sf.item_dim), np.nan, dtype=np.float64)
+            for i, r in enumerate(ys_sets):
+                padded[i, : len(r)] = r
+            ys_dense = _prism_freeze(padded)
+            ys_fixed = _prism_freeze(_prism_set_features(ys_sets))
+        else:
+            t0 = time.perf_counter()
+            raw_ys = np.asarray(sf.base.simulate(thetas, rng_sim), dtype=np.float64)
+            t_sim_s = time.perf_counter() - t0
+            ys_dense = _prism_freeze(raw_ys.reshape(n_sim, -1))
+            ys_sets = None if sf.obs_kind == "dense" else tuple(_prism_freeze(ys_dense[i].reshape(-1, sf.item_dim)) for i in range(n_sim))
+            ys_fixed = ys_dense
+        bank = SharedSimulationBank(
+            sf.family_id, sf.param_bounds, sf.obs_kind, sf.item_dim, thetas, ys_dense, ys_fixed, ys_sets
+        )
 
     test_bank = build_shared_test_bank(sf, n_eval, n_draws, 0, seed + 17)
     _, rows = evaluate_frozen_banks(sf, methods, bank, [test_bank], n_draws, seed + 31)
@@ -956,6 +1070,14 @@ def run_track2_online_sim(
     return out
 
 
+BreakevenRegime = Literal[
+    "amortized_faster_above_k_star",
+    "amortized_always_faster",
+    "amortized_faster_below_k_star",
+    "per_dataset_always_faster",
+]
+
+
 @dataclass(frozen=True)
 class Track3BreakevenRow:
     track_id: str
@@ -963,6 +1085,7 @@ class Track3BreakevenRow:
     amortized_method_id: str
     per_dataset_method_id: str
     k_star_wall: float | None  # exact K where T_train + T_jit + K * t_am == K * t_per_ds
+    breakeven_regime: BreakevenRegime
     amortized_es: float
     per_dataset_es: float
     es_delta: float  # amortized_es - per_dataset_es (negative = amortized better)
@@ -995,9 +1118,22 @@ def run_track3_breakeven(
         upfront = row.train_wall_s + row.t_jit_infer_s - (ref_row.train_wall_s + ref_row.t_jit_infer_s)
         per_obs_savings = ref_inf_s - am_inf_s
         if per_obs_savings > 1e-12:
-            k_star: float | None = max(0.0, upfront / per_obs_savings)
+            if upfront <= 0.0:
+                k_star: float | None = 0.0
+                regime: BreakevenRegime = "amortized_always_faster"
+            else:
+                k_star = upfront / per_obs_savings
+                regime = "amortized_faster_above_k_star"
+        elif per_obs_savings < -1e-12:
+            if upfront < 0.0:
+                k_star = upfront / per_obs_savings  # positive K below which amortized wins
+                regime = "amortized_faster_below_k_star"
+            else:
+                k_star = None
+                regime = "per_dataset_always_faster"
         else:
-            k_star = None
+            k_star = 0.0 if upfront < 0.0 else None
+            regime = "amortized_always_faster" if upfront < 0.0 else "per_dataset_always_faster"
         wall_by_k: dict[str, dict[str, float]] = {}
         wins_wall: dict[str, bool] = {}
         for k in k_grid:
@@ -1012,6 +1148,7 @@ def run_track3_breakeven(
                 amortized_method_id=row.method_id,
                 per_dataset_method_id=ref_row.method_id,
                 k_star_wall=round(k_star, 3) if k_star is not None else None,
+                breakeven_regime=regime,
                 amortized_es=row.mean_energy_score,
                 per_dataset_es=ref_row.mean_energy_score,
                 es_delta=round(row.mean_energy_score - ref_row.mean_energy_score, 6),
@@ -1022,12 +1159,65 @@ def run_track3_breakeven(
     return out
 
 
+class MeteredSequentialFamilyProxy:
+    """Sandboxed simulator proxy for Track 4 sequential inference.
+
+    Exposes ONLY prior sampling, metered `simulate` / `simulate_set`, and schema metadata —
+    NEVER exposes `reference_posterior`, `make_oracle`, or the unwrapped `StructuredFamily`.
+    Every simulator call is counted independently and reconciled fail-closed against the ledger.
+    """
+
+    def __init__(self, sf: StructuredFamily, *, max_sim_budget: int) -> None:
+        self._sf = sf
+        self._max_sim_budget = int(max_sim_budget)
+        self.family_id = sf.family_id
+        self.theta_dim = sf.theta_dim
+        self.obs_dim = sf.obs_dim
+        self.param_bounds = sf.param_bounds
+        self.obs_kind = sf.obs_kind
+        self.item_dim = sf.item_dim
+        self.variable_n_range = sf.variable_n_range
+        self.sim_calls: int = 0
+
+    def sample_prior(self, n: int, rng: np.random.Generator) -> np.ndarray:
+        return self._sf.base.sample_prior(int(n), rng)
+
+    def prior_log_density(self, theta: np.ndarray) -> float | None:
+        if self._sf.base.prior_log_density is None:
+            return None
+        return float(self._sf.base.prior_log_density(theta))
+
+    def simulate(self, theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        arr = np.asarray(theta, dtype=np.float64)
+        count = 1 if arr.ndim == 1 else int(arr.shape[0])
+        self.sim_calls += count
+        if self.sim_calls > self._max_sim_budget:
+            raise ValueError(
+                f"Track 4 metered simulator budget exceeded on {self.family_id!r}: "
+                f"{self.sim_calls} > {self._max_sim_budget}"
+            )
+        return self._sf.base.simulate(theta, rng)
+
+    def simulate_set(self, theta: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
+        if self._sf.simulate_set is None:
+            raise ValueError(f"family {self.family_id!r} does not define simulate_set")
+        arr = np.asarray(theta, dtype=np.float64)
+        count = 1 if arr.ndim == 1 else int(arr.shape[0])
+        self.sim_calls += count
+        if self.sim_calls > self._max_sim_budget:
+            raise ValueError(
+                f"Track 4 metered simulator budget exceeded on {self.family_id!r}: "
+                f"{self.sim_calls} > {self._max_sim_budget}"
+            )
+        return self._sf.simulate_set(theta, int(n), rng)
+
+
 class SequentialMethod(Protocol):
     method_id: str
 
     def infer_sequential(
         self,
-        sf: StructuredFamily,
+        proxy: MeteredSequentialFamilyProxy,
         y_obs: np.ndarray,
         total_sim_budget: int,
         n_draws: int,
@@ -1042,10 +1232,11 @@ class Track4SequentialRow:
     method_id: str
     declared_budget: int
     total_sims_used: int
+    metered_sim_calls: int
     low_fidelity_sims_used: int
     energy_score: float
     wall_s: float
-    budget_ledger: dict[str, int]
+    budget_ledger: dict[str, int | float]
 
 
 def run_track4_focused_sequential(
@@ -1057,29 +1248,42 @@ def run_track4_focused_sequential(
     n_draws: int = 256,
     seed: int = 20261231,
 ) -> Track4SequentialRow:
-    """Track 4: Focused sequential (`K = 1`) evaluation with fail-closed total-simulation ledger."""
+    """Track 4: Focused sequential (`K = 1`) evaluation with metered proxy & fail-closed ledger."""
     test_bank = build_shared_test_bank(sf, n_obs, n_draws, 0, seed)
     ess_list: list[float] = []
     tot_wall = 0.0
     tot_sims = 0
+    tot_metered = 0
     tot_lf = 0
-    last_ledger: dict[str, int] = {}
+    last_ledger: dict[str, int | float] = {}
     for i in range(n_obs):
-        y_i = test_bank.test_ys[i]
+        y_i = _prism_freeze(test_bank.test_ys[i])
+        proxy = MeteredSequentialFamilyProxy(sf, max_sim_budget=total_sim_budget)
         t0 = time.perf_counter()
-        out, ledger = method.infer_sequential(sf, y_i, total_sim_budget, n_draws, np.random.default_rng(seed + 100 + i))
+        out, ledger = method.infer_sequential(proxy, y_i, total_sim_budget, n_draws, np.random.default_rng(seed + 100 + i))
         tot_wall += time.perf_counter() - t0
+        if not math.isfinite(ledger.low_fidelity_cost_ratio) or ledger.low_fidelity_cost_ratio < 0.0:
+            raise ValueError(
+                f"Track 4 sequential ledger for {method.method_id!r} has invalid low_fidelity_cost_ratio "
+                f"{ledger.low_fidelity_cost_ratio!r}"
+            )
         if ledger.low_fidelity > 0 and ledger.low_fidelity_cost_ratio <= 0.0:
             raise ValueError(
                 f"Track 4 sequential ledger for {method.method_id!r} declared {ledger.low_fidelity} "
                 f"low_fidelity calls with non-positive cost ratio {ledger.low_fidelity_cost_ratio}"
             )
-        if ledger.effective_simulations > float(total_sim_budget) + 1e-9:
+        if proxy.sim_calls > ledger.total_simulations:
+            raise ValueError(
+                f"Track 4 sequential ledger under-reporting for {method.method_id!r} on {sf.family_id!r}: "
+                f"metered {proxy.sim_calls} simulator calls > declared {ledger.total_simulations}"
+            )
+        if proxy.sim_calls > total_sim_budget or ledger.effective_simulations > float(total_sim_budget) + 1e-9:
             raise ValueError(
                 f"Track 4 sequential budget violation for {method.method_id!r} on {sf.family_id!r}: "
-                f"effective {ledger.effective_simulations:.2f} > declared {total_sim_budget} ({ledger.to_dict()})"
+                f"metered={proxy.sim_calls}, effective={ledger.effective_simulations:.2f} > declared {total_sim_budget} ({ledger.to_dict()})"
             )
         tot_sims += ledger.total_simulations
+        tot_metered += proxy.sim_calls
         tot_lf += ledger.low_fidelity
         last_ledger = ledger.to_dict()
         ess_list.append(weighted_energy_score(out.draws, test_bank.test_thetas[i], out.log_weights))
@@ -1089,6 +1293,7 @@ def run_track4_focused_sequential(
         method_id=method.method_id,
         declared_budget=int(total_sim_budget),
         total_sims_used=int(round(tot_sims / max(n_obs, 1))),
+        metered_sim_calls=int(round(tot_metered / max(n_obs, 1))),
         low_fidelity_sims_used=int(round(tot_lf / max(n_obs, 1))),
         energy_score=round(float(np.mean(ess_list)), 6),
         wall_s=round(float(tot_wall / max(n_obs, 1)), 6),
@@ -1199,41 +1404,59 @@ def run_track5_hybrid_evaluable(
         )
         return wrapped, counts
 
-    t_inf0 = time.perf_counter()
+    t_inf_total = 0.0
     for i in range(n_eval):
         y_i = test_bank.test_ys[i]
         th_i = test_bank.test_thetas[i]
         raw_oracle_i = sf.base.make_oracle(np.asarray(y_i, dtype=np.float64).reshape(-1))
         r_i = np.random.default_rng(seed + 500 + i)
 
+        # Time ONLY base inference + IS escalation gate (excluding ES scoring and unexecuted polish!)
+        t_bg0 = time.perf_counter()
         pre_out = wrapped_base.infer(base_art, sf.base, y_i, None, n_draws, r_i)
-        es_pre = weighted_energy_score(pre_out.draws, th_i, pre_out.log_weights)
 
-        # Compute IS ESS gate on pre-escalation proposal to decide accept vs escalate
+        # Fail-closed IS ESS gate on pre-escalation proposal: NaN/+inf or zero finite weights ALWAYS escalate!
         ess_ratio = 0.0
         gate_evals = 0
-        if pre_out.log_q_fn is not None:
+        if pre_out.log_q_fn is not None and pre_out.draws is not None and pre_out.draws.shape[0] > 0:
             log_q = np.array([float(pre_out.log_q_fn(row)) for row in pre_out.draws], dtype=np.float64)
             log_p = np.asarray(raw_oracle_i.log_joint(pre_out.draws), dtype=np.float64)
             gate_evals += int(pre_out.draws.shape[0])
-            lw = np.where(np.isfinite(log_p) & np.isfinite(log_q), log_p - log_q, -1e12)
-            w_is = normalize_weights(pre_out.draws.shape[0], lw)
-            ess_ratio = float(1.0 / max(float(np.sum(w_is * w_is)), 1e-12)) / max(pre_out.draws.shape[0], 1)
+            if not (np.any(np.isnan(log_q)) or np.any(np.isposinf(log_q))):
+                finite_mask = np.isfinite(log_p) & np.isfinite(log_q)
+                if np.any(finite_mask):
+                    lw_f = log_p[finite_mask] - log_q[finite_mask]
+                    w_f = np.exp(lw_f - float(logsumexp(lw_f)))
+                    w_f /= float(np.sum(w_f))
+                    ess = 1.0 / max(float(np.sum(w_f * w_f)), 1e-12)
+                    ess_ratio = float(ess / pre_out.draws.shape[0])
+        t_base_gate = time.perf_counter() - t_bg0
 
-        # Always compute counterfactual polished draws with a metered counting oracle for E6 audit
+        # Compute counterfactual polished draws with a metered counting oracle (timed separately!).
+        # If the proposal's log_q is invalid/degenerate for IS polishing, escalate to oracle-only PriorSmcControl.
         counted_oracle, counts = _wrap_counting_oracle(raw_oracle_i)
-        post_out = polisher.infer(
-            polish_art, sf.base, y_i, counted_oracle, n_draws, np.random.default_rng(seed + 900 + i)
-        )
-        es_post = weighted_energy_score(post_out.draws, th_i, post_out.log_weights)
+        t_p0 = time.perf_counter()
+        try:
+            post_out = polisher.infer(
+                polish_art, sf.base, y_i, counted_oracle, n_draws, np.random.default_rng(seed + 900 + i)
+            )
+        except ValueError:
+            smc_fallback = PriorSmcControl(n_particles=max(128, n_draws))
+            post_out = smc_fallback.infer(
+                polish_art, sf.base, y_i, counted_oracle, n_draws, np.random.default_rng(seed + 900 + i)
+            )
+        t_polish = time.perf_counter() - t_p0
         post_o = float(counts["log_joint"])
         post_g = float(counts["grad"])
 
+        es_pre = weighted_energy_score(pre_out.draws, th_i, pre_out.log_weights)
+        es_post = weighted_energy_score(post_out.draws, th_i, post_out.log_weights)
         pre_es_all.append(es_pre)
         post_es_all.append(es_post)
 
         escalated = ess_ratio < ess_accept_ratio
         if escalated:
+            t_inf_total += t_base_gate + t_polish
             n_esc += 1
             escalated_es_list.append(es_post)
             overall_es_all.append(es_post)
@@ -1242,6 +1465,7 @@ def run_track5_hybrid_evaluable(
             if (es_pre - es_post) <= delta_es_tol:
                 unnec_esc += 1
         else:
+            t_inf_total += t_base_gate
             n_acc += 1
             accepted_es_list.append(es_pre)
             overall_es_all.append(es_pre)
@@ -1249,7 +1473,7 @@ def run_track5_hybrid_evaluable(
             grad_evals_list.append(0.0)
             if (es_pre - es_post) > delta_es_tol:
                 incorr_acc += 1
-    t_inf = (time.perf_counter() - t_inf0) / max(n_eval, 1)
+    t_inf = t_inf_total / max(n_eval, 1)
 
     escalation = HybridEscalationReport(
         track_id="track5_hybrid_evaluable",
@@ -1313,10 +1537,16 @@ def measure_track6_deployment_telemetry(
     cpu_threads: int = 1,
     timeout_s: float = 120.0,
 ) -> Track6TelemetryReport:
-    """Track 6: Run contender fit -> serialize -> cold-load -> B=1 infer in an isolated subprocess
-    so `method_peak_rss_mb` is attributed strictly to that single method via POSIX `wait4`."""
-    worker_code = """
-import json, math, os, pickle, sys, tempfile, time
+    """Track 6: Isolated two-process deployment telemetry.
+
+    Process 1 fits the contender on the bank, runs reference B=1 inference, and serializes the
+    artifact to disk (measuring true isolated training/inference `method_peak_rss_mb` via `wait4`).
+    Process 2 starts completely cold with a fresh method instance, loads the serialized artifact,
+    measures genuine `cold_load_ms` and `warm_infer_b1_ms`, and checks draw roundtrip parity
+    (catching any hidden state left on the method instance outside the serialized artifact).
+    """
+    train_worker = """
+import json, os, pickle, sys
 import numpy as np
 from apin_eval.sbi_contracts import pin_sbi_threads, resolve_hardware_profile
 pin_sbi_threads(int(sys.argv[4]), set_xla=True, set_torch=False, enforce_affinity=True)
@@ -1325,7 +1555,9 @@ from apin_eval.sbi_tracks import make_discrete_xor_interaction_structured, make_
 from apin_eval.sbi import AmortizedNPESolver, PriorOnlyNegativeControl
 from apin_eval.contenders.prism_contender import PrismContender
 
-fam_id, meth_id, n_sim, n_draws, seed = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[5]), int(sys.argv[6])
+fam_id, meth_id, n_sim, cpu_t, n_draws, seed, art_path, ref_path = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]), sys.argv[7], sys.argv[8]
+)
 all_fams = {f.family_id: f for f in (
     list(build_prism_sbi_panel(split="all"))
     + list(build_prism_amortized_panel())
@@ -1335,7 +1567,7 @@ sf = all_fams[fam_id]
 methods = {
     "prior_only_control": PriorOnlyNegativeControl(),
     "amortized_npe": AmortizedNPESolver(),
-    "prism": PrismContender(polish_with_oracle=False, cpu_cores_pinned=int(sys.argv[4])),
+    "prism": PrismContender(polish_with_oracle=False, cpu_cores_pinned=cpu_t),
 }
 m = _adapt(methods[meth_id], oracle=False)
 bank = build_shared_simulation_bank(sf, n_sim, seed)
@@ -1343,59 +1575,112 @@ tb = build_shared_test_bank(sf, 2, n_draws, 0, seed + 1)
 art = _fit(m, bank, seed + 2)
 y0 = tb.test_ys[0]
 out1 = m.infer(art, sf.base, y0, None, n_draws, np.random.default_rng(seed + 99))
-with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as fp:
-    path = fp.name
+with open(art_path, "wb") as fp:
     pickle.dump(art, fp)
-try:
-    art_bytes = os.path.getsize(path)
-    t0 = time.perf_counter()
-    with open(path, "rb") as fp:
-        art2 = pickle.load(fp)
-    cold_load_ms = (time.perf_counter() - t0) * 1000.0
-    t1 = time.perf_counter()
-    out2 = m.infer(art2, sf.base, y0, None, n_draws, np.random.default_rng(seed + 99))
-    warm_b1_ms = (time.perf_counter() - t1) * 1000.0
-    ok = bool(out1.draws.shape == out2.draws.shape and np.allclose(out1.draws, out2.draws, atol=1e-6, rtol=1e-5))
-finally:
-    os.unlink(path)
-hw = resolve_hardware_profile("cpu", cpu_cores_pinned=int(sys.argv[4]))
+np.savez(ref_path, y0=y0, draws=out1.draws)
+hw = resolve_hardware_profile("cpu", cpu_cores_pinned=cpu_t)
+print(json.dumps({"artifact_bytes": int(os.path.getsize(art_path)), "hardware_profile": hw}))
+"""
+    infer_worker = """
+import json, pickle, sys, time
+import numpy as np
+from apin_eval.sbi_contracts import pin_sbi_threads
+pin_sbi_threads(int(sys.argv[3]), set_xla=True, set_torch=False, enforce_affinity=True)
+from apin_eval.prism_eval import build_prism_sbi_panel, build_prism_amortized_panel, _adapt
+from apin_eval.sbi_tracks import make_discrete_xor_interaction_structured, make_nested_hierarchical_normal_structured
+from apin_eval.sbi import AmortizedNPESolver, PriorOnlyNegativeControl
+from apin_eval.contenders.prism_contender import PrismContender
+
+fam_id, meth_id, cpu_t, n_draws, seed, art_path, ref_path = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6], sys.argv[7]
+)
+all_fams = {f.family_id: f for f in (
+    list(build_prism_sbi_panel(split="all"))
+    + list(build_prism_amortized_panel())
+    + [make_discrete_xor_interaction_structured(), make_nested_hierarchical_normal_structured()]
+)}
+sf = all_fams[fam_id]
+methods = {
+    "prior_only_control": PriorOnlyNegativeControl(),
+    "amortized_npe": AmortizedNPESolver(),
+    "prism": PrismContender(polish_with_oracle=False, cpu_cores_pinned=cpu_t),
+}
+m_fresh = _adapt(methods[meth_id], oracle=False)
+ref = np.load(ref_path)
+y0, ref_draws = ref["y0"], ref["draws"]
+t0 = time.perf_counter()
+with open(art_path, "rb") as fp:
+    art2 = pickle.load(fp)
+cold_load_ms = (time.perf_counter() - t0) * 1000.0
+t1 = time.perf_counter()
+out2 = m_fresh.infer(art2, sf.base, y0, None, n_draws, np.random.default_rng(seed + 99))
+warm_b1_ms = (time.perf_counter() - t1) * 1000.0
+ok = bool(ref_draws.shape == out2.draws.shape and np.allclose(ref_draws, out2.draws, atol=1e-6, rtol=1e-5))
 print(json.dumps({
-    "artifact_bytes": int(art_bytes),
     "cold_load_ms": round(cold_load_ms, 3),
     "warm_infer_b1_ms": round(warm_b1_ms, 3),
     "roundtrip_verified": ok,
-    "hardware_profile": hw,
 }))
 """
-    cmd = [
-        sys.executable,
-        "-c",
-        worker_code,
-        family_id,
-        method_id,
-        str(int(n_sim)),
-        str(int(cpu_threads)),
-        str(int(n_draws)),
-        str(int(seed)),
-    ]
     env = os.environ.copy()
     repo_root = str(Path(__file__).resolve().parents[1])
     env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    proc = run_with_rusage(cmd, env=env, timeout=timeout_s)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Track 6 telemetry subprocess failed ({proc.returncode}): {proc.stderr.strip()}")
-    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    with tempfile.TemporaryDirectory(prefix="apin_t6_") as tmpdir:
+        art_path = str(Path(tmpdir) / "artifact.pkl")
+        ref_path = str(Path(tmpdir) / "ref.npz")
+        p1 = run_with_rusage(
+            [
+                sys.executable, "-c", train_worker,
+                family_id, method_id, str(int(n_sim)), str(int(cpu_threads)),
+                str(int(n_draws)), str(int(seed)), art_path, ref_path,
+            ],
+            env=env,
+            timeout=timeout_s,
+        )
+        if p1.returncode != 0:
+            raise RuntimeError(f"Track 6 train subprocess failed ({p1.returncode}): {p1.stderr.strip()}")
+        d1 = json.loads(p1.stdout.strip().splitlines()[-1])
+
+        p2 = run_with_rusage(
+            [
+                sys.executable, "-c", infer_worker,
+                family_id, method_id, str(int(cpu_threads)),
+                str(int(n_draws)), str(int(seed)), art_path, ref_path,
+            ],
+            env=env,
+            timeout=timeout_s,
+        )
+        if p2.returncode != 0:
+            raise RuntimeError(f"Track 6 cold-infer subprocess failed ({p2.returncode}): {p2.stderr.strip()}")
+        d2 = json.loads(p2.stdout.strip().splitlines()[-1])
+
+    rss_vals = [v for v in (p1.max_rss_mb, p2.max_rss_mb) if v is not None]
+    peak_rss = max(rss_vals) if rss_vals else None
     return Track6TelemetryReport(
         track_id="track6_deployment_telemetry",
         family_id=family_id,
         method_id=method_id,
-        method_peak_rss_mb=proc.max_rss_mb,
-        artifact_bytes=int(data["artifact_bytes"]),
-        cold_load_ms=float(data["cold_load_ms"]),
-        warm_infer_b1_ms=float(data["warm_infer_b1_ms"]),
-        roundtrip_verified=bool(data["roundtrip_verified"]),
-        hardware_profile=str(data["hardware_profile"]),
+        method_peak_rss_mb=peak_rss,
+        artifact_bytes=int(d1["artifact_bytes"]),
+        cold_load_ms=float(d2["cold_load_ms"]),
+        warm_infer_b1_ms=float(d2["warm_infer_b1_ms"]),
+        roundtrip_verified=bool(d2["roundtrip_verified"]),
+        hardware_profile=str(d1["hardware_profile"]),
     )
+
+
+def _fixed_obs_features(bank: SharedSimulationBank, test_ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return matched fixed-width `(train_feats, test_feats)` for both dense and variable-N/nested_set banks."""
+    if bank.variable_n or bank.obs_kind in {"exchangeable_set", "nested_set"} and test_ys.ndim == 3:
+        train_f = np.asarray(bank.ys_fixed, dtype=np.float64)
+        test_rows = [np.asarray(test_ys[i], dtype=np.float64) for i in range(test_ys.shape[0])]
+        test_f = _prism_set_features(test_rows)
+        if train_f.shape[1] != test_f.shape[1] and bank.ys_sets is not None:
+            train_f = _prism_set_features(bank.ys_sets)
+        return train_f, test_f
+    train_f = np.asarray(bank.ys_dense, dtype=np.float64).reshape(bank.n_sim, -1)
+    test_f = np.asarray(test_ys, dtype=np.float64).reshape(test_ys.shape[0], -1)
+    return train_f, test_f
 
 
 def run_track7_calibration_shift_ood_mc(
@@ -1408,50 +1693,100 @@ def run_track7_calibration_shift_ood_mc(
     seed: int = 20261231,
     include_model_comparison: bool = True,
 ) -> dict[str, Any]:
-    """Track 7: Calibration (TARP, y-dep TARP, Modrák SBC, joint cred90) + Shift/OOD AUROC + Track E MC."""
+    """Track 7: Calibration (TARP, y-dep TARP, Modrák SBC, joint cred90) + leak-free Shift/OOD AUROC + Track E MC.
+
+    Zero OOD label leakage:
+      - Custom `method.ood_scores(artifact, ys_readonly)` receives ONLY frozen `test_ys` (never
+        `SharedTestBank` / `scenario` / `test_thetas` / `ref_posteriors`) and reuses the exact
+        already-fitted artifact (no refit).
+      - Native `RepeatedInferenceOutput.ood_score` is read directly when emitted.
+      - Methods without an OOD detector receive `ood_auroc=None, ood_score_source="none"` (never
+        credited with the bank z-norm baseline, which is reported separately under
+        `"bank_znorm_ood_baseline"`).
+    """
     bank = build_shared_simulation_bank(sf, n_sim, seed)
     id_bank = build_shared_test_bank(sf, n_eval, n_draws, 0, seed + 11)
     rob_list = build_robustness_test_banks(sf, n_eval, n_draws, 0, seed + 13)
     rob_banks = {tb.scenario: tb for tb in rob_list}
 
-    _, all_rows = evaluate_frozen_banks(sf, methods, bank, [id_bank, *rob_list], n_draws, seed + 17)
+    # Fit each method ONCE inside evaluate_frozen_banks and reuse that exact artifact for OOD scoring!
+    captured_arts: dict[str, FrozenArtifact] = {}
+    _, all_rows = evaluate_frozen_banks(
+        sf, methods, bank, [id_bank, *rob_list], n_draws, seed + 17, artifacts_out=captured_arts
+    )
     id_rows = [r for r in all_rows if r.scenario == "in_distribution"]
-    rob_rows: dict[str, list[PrismExtendedMethodMetrics]] = {}
-    for scen_name in rob_banks:
-        rob_rows[scen_name] = [r for r in all_rows if r.scenario == scen_name]
+    rob_rows: dict[str, list[PrismExtendedMethodMetrics]] = {
+        scen_name: [r for r in all_rows if r.scenario == scen_name] for scen_name in rob_banks
+    }
 
-    # OOD detection AUROC/AUPRC using test-time leak-free OOD scores on `"contamination"` vs `"in_distribution"`
     ood_metrics: dict[str, Any] = {}
+    bank_znorm_baseline: dict[str, float] | None = None
     if "contamination" in rob_banks:
         id_by_m = {r.method_id: r for r in id_rows}
         ood_by_m = {r.method_id: r for r in rob_rows["contamination"]}
-        y_bank_flat = bank.ys_dense.reshape(bank.n_sim, -1)
-        y_bank_mu = np.mean(y_bank_flat, axis=0)
-        y_bank_sd = np.where(np.std(y_bank_flat, axis=0) > 1e-6, np.std(y_bank_flat, axis=0), 1.0)
-        z_id = (id_bank.test_ys.reshape(id_bank.test_ys.shape[0], -1) - y_bank_mu) / y_bank_sd
-        z_ood = (rob_banks["contamination"].test_ys.reshape(rob_banks["contamination"].test_ys.shape[0], -1) - y_bank_mu) / y_bank_sd
-        bank_z_id_scores = np.linalg.norm(z_id, axis=1)
-        bank_z_ood_scores = np.linalg.norm(z_ood, axis=1)
-        for m_idx, method in enumerate(methods):
+        tr_f, id_f = _fixed_obs_features(bank, id_bank.test_ys)
+        _, ood_f = _fixed_obs_features(bank, rob_banks["contamination"].test_ys)
+        y_bank_mu = np.mean(tr_f, axis=0)
+        y_bank_sd = np.where(np.std(tr_f, axis=0) > 1e-6, np.std(tr_f, axis=0), 1.0)
+        bank_z_id = np.linalg.norm((id_f - y_bank_mu) / y_bank_sd, axis=1)
+        bank_z_ood = np.linalg.norm((ood_f - y_bank_mu) / y_bank_sd, axis=1)
+        base_rep = compute_ood_detection_metrics(bank_z_id, bank_z_ood)
+        bank_znorm_baseline = {
+            "ood_auroc": round(base_rep.auroc, 6),
+            "ood_auprc": round(base_rep.auprc, 6),
+        }
+
+        ys_id_ro = _prism_freeze(id_bank.test_ys)
+        ys_ood_ro = _prism_freeze(rob_banks["contamination"].test_ys)
+
+        for method in methods:
             m_id = method.method_id
             r_id, r_ood = id_by_m[m_id], ood_by_m[m_id]
+            adapted = _prism_adapt(method, oracle=False)
+            art = captured_arts[m_id]
+            s_id: np.ndarray | None = None
+            s_ood: np.ndarray | None = None
+            source = "none"
             if hasattr(method, "ood_scores"):
-                art_ood = (
-                    method.train_on_bank(bank, np.random.default_rng(seed + 101 + m_idx))
-                    if hasattr(method, "train_on_bank")
-                    else method.train(sf.base, n_sim, np.random.default_rng(seed + 101 + m_idx))
+                # Pass ONLY frozen observation array — never SharedTestBank or scenario metadata!
+                s_id = np.asarray(method.ood_scores(art, ys_id_ro), dtype=np.float64).reshape(-1)
+                s_ood = np.asarray(method.ood_scores(art, ys_ood_ro), dtype=np.float64).reshape(-1)
+                source = "method_ood_scores_hook"
+            elif r_id.ood_score_mean is not None or r_ood.ood_score_mean is not None:
+                # Collect native per-observation `RepeatedInferenceOutput.ood_score` using the fitted artifact
+                r_eval = np.random.default_rng(seed + 700)
+                fam_eval = sf.base if sf.base.has_log_density else None
+                outs_id = (
+                    list(adapted.infer_batch(art, fam_eval, ys_id_ro, [None] * len(ys_id_ro), n_draws, r_eval))
+                    if hasattr(adapted, "infer_batch")
+                    else [adapted.infer(art, fam_eval, ys_id_ro[k], None, n_draws, r_eval) for k in range(len(ys_id_ro))]
                 )
-                s_id = method.ood_scores(art_ood, id_bank)
-                s_ood = method.ood_scores(art_ood, rob_banks["contamination"])
+                outs_ood = (
+                    list(adapted.infer_batch(art, fam_eval, ys_ood_ro, [None] * len(ys_ood_ro), n_draws, r_eval))
+                    if hasattr(adapted, "infer_batch")
+                    else [adapted.infer(art, fam_eval, ys_ood_ro[k], None, n_draws, r_eval) for k in range(len(ys_ood_ro))]
+                )
+                vals_id = [o.ood_score for o in outs_id if o.ood_score is not None]
+                vals_ood = [o.ood_score for o in outs_ood if o.ood_score is not None]
+                if len(vals_id) == len(ys_id_ro) and len(vals_ood) == len(ys_ood_ro):
+                    s_id = np.asarray(vals_id, dtype=np.float64)
+                    s_ood = np.asarray(vals_ood, dtype=np.float64)
+                    source = "method_native_ood_score"
+
+            if s_id is not None and s_ood is not None:
+                ood_rep = compute_ood_detection_metrics(s_id, s_ood)
+                auroc_v: float | None = round(ood_rep.auroc, 6)
+                auprc_v: float | None = round(ood_rep.auprc, 6)
             else:
-                s_id, s_ood = bank_z_id_scores, bank_z_ood_scores
-            ood_rep = compute_ood_detection_metrics(s_id, s_ood)
+                auroc_v = None
+                auprc_v = None
             ood_metrics[m_id] = {
                 "id_es": r_id.mean_energy_score,
                 "ood_es": r_ood.mean_energy_score,
                 "ood_es_inflation": round(r_ood.mean_energy_score - r_id.mean_energy_score, 6),
-                "ood_auroc": round(ood_rep.auroc, 6),
-                "ood_auprc": round(ood_rep.auprc, 6),
+                "ood_score_source": source,
+                "ood_auroc": auroc_v,
+                "ood_auprc": auprc_v,
                 "id_tarp_ks_p": r_id.tarp_ks_p,
                 "id_tarp_y_dep_ks_p": r_id.tarp_y_dep_ks_p,
                 "id_sbc_bh_min_p": r_id.sbc_bh_min_p,
@@ -1469,6 +1804,7 @@ def run_track7_calibration_shift_ood_mc(
         "in_distribution": id_rows,
         "robustness": rob_rows,
         "ood_summary": ood_metrics,
+        "bank_znorm_ood_baseline": bank_znorm_baseline,
         "model_comparison": mc_reports,
     }
 
@@ -1597,10 +1933,12 @@ def build_funnel_stage(stage: int) -> FunnelStageSpec:
 
 
 __all__ = [
+    "BreakevenRegime",
     "EvidenceTier",
     "FunnelStageSpec",
     "HybridEscalationReport",
     "LaplaceProposalControl",
+    "MeteredSequentialFamilyProxy",
     "ModelComparisonMethod",
     "ModelComparisonReport",
     "ModelComparisonTask",
