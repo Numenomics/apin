@@ -1,0 +1,218 @@
+"""Unit and CPU-smoke tests for the GPU-focused SBI benchmark lane (`apin_eval.sbi_gpu_lane`)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from apin_eval.sbi_gpu_lane import (
+    GpuEnvironmentReport,
+    GpuMemoryMonitor,
+    build_gpu_sbi_methods,
+    build_gpu_sbi_preset,
+    probe_gpu_sbi_environment,
+    run_gpu_sbi_benchmark,
+    summarize_gpu_sbi_results,
+    write_gpu_sbi_report,
+)
+from scripts import bench_gpu_sbi
+
+
+def test_probe_gpu_sbi_environment_detects_rtx5090_and_sm120_advisory():
+    def fake_smi(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="NVIDIA GeForce RTX 5090, 572.16, 32607, 12.0\n", stderr=""
+        )
+
+    rep = probe_gpu_sbi_environment(smi_runner=fake_smi)
+    assert rep.nvidia_smi_available is True
+    assert rep.gpu_name == "NVIDIA GeForce RTX 5090"
+    assert rep.driver_version == "572.16"
+    assert rep.total_vram_mb == pytest.approx(32607.0)
+    assert rep.cuda_compute_capability == "12.0"
+    assert rep.hardware_used == "cuda"
+    assert rep.hardware_profile == "gpu-5090"
+    assert rep.sm_120_tf32_advisory is True
+    assert rep.t4_bf16_advisory is False
+
+
+def test_probe_gpu_sbi_environment_detects_t4_and_rejects_mismatched_override():
+    def fake_smi(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="Tesla T4, 550.54, 15360, 7.5\n", stderr=""
+        )
+
+    rep = probe_gpu_sbi_environment(smi_runner=fake_smi)
+    assert rep.hardware_profile == "gpu-T4"
+    assert rep.t4_bf16_advisory is True
+    assert rep.sm_120_tf32_advisory is False
+
+    with pytest.raises(ValueError, match="contradicts"):
+        probe_gpu_sbi_environment(hardware_profile_override="gpu-5090", smi_runner=fake_smi)
+
+
+def test_gpu_memory_monitor_tracks_nvidia_smi_peak_and_delta():
+    readings = iter([1000.0, 1450.0, 2380.0, 1900.0])
+
+    def fake_query():
+        try:
+            return next(readings)
+        except StopIteration:
+            return 1900.0
+
+    with GpuMemoryMonitor(poll_interval_s=0.05, enable_nvidia_smi_poll=True, smi_query_fn=fake_query) as mon:
+        time.sleep(0.16)
+
+    snap = mon.snapshot
+    assert snap.nvidia_smi_baseline_mb == pytest.approx(1000.0)
+    assert snap.nvidia_smi_peak_mb == pytest.approx(2380.0)
+    assert snap.nvidia_smi_delta_mb == pytest.approx(1380.0)
+    assert snap.peak_vram_mb == pytest.approx(1380.0)
+
+
+def test_gpu_sbi_presets_cover_all_tiers_and_validate_methods():
+    smoke = build_gpu_sbi_preset("gpu_smoke")
+    core = build_gpu_sbi_preset("gpu_core_5090")
+    sealed = build_gpu_sbi_preset("gpu_sealed_5090")
+    frontier = build_gpu_sbi_preset("gpu_frontier_scale")
+
+    assert smoke.evidence_tier == "fast_dev"
+    assert core.evidence_tier == "dev_regression"
+    assert core.budgets == (10000, 20000, 50000)
+    assert sealed.evidence_tier == "sealed_promotion"
+    assert len(sealed.families) == 5
+    assert frontier.evidence_tier == "scale_stress"
+    assert "frontier_hierarchical_ddm_24d" in {f.family_id for f in frontier.families}
+    assert "frontier_damped_spectral_24d" in {f.family_id for f in frontier.families}
+
+    with pytest.raises(ValueError, match="unknown GPU SBI preset"):
+        build_gpu_sbi_preset("nonexistent_preset")
+
+    flagship = build_gpu_sbi_methods("gpu_flagship")
+    ids = {m.method_id for m in flagship}
+    assert {
+        "prior_only_control",
+        "prism",
+        "bf_coupling_affine",
+        "bf_flow_matching",
+        "bf_meanflow",
+        "sbi_npe_nsf",
+        "sbi_fmpe",
+    } <= ids
+
+
+def test_run_gpu_sbi_benchmark_fails_closed_without_gpu():
+    cpu_env = GpuEnvironmentReport(
+        platform="linux",
+        python="3.12",
+        wsl2_detected=False,
+        dxg_device_present=False,
+        nvidia_smi_available=False,
+        gpu_name=None,
+        driver_version=None,
+        total_vram_mb=None,
+        cuda_compute_capability=None,
+        torch_cuda_available=False,
+        jax_gpu_available=False,
+        vulkan_icd_detected=False,
+        vulkan_icd_files=(),
+        vulkan_wsl2_dozen_detected=False,
+        hardware_used="cpu",
+        hardware_profile="cpu-1",
+        sm_120_tf32_advisory=False,
+        t4_bf16_advisory=False,
+    )
+    preset = build_gpu_sbi_preset("gpu_smoke")
+    with pytest.raises(RuntimeError, match="require_gpu=True"):
+        run_gpu_sbi_benchmark(
+            preset,
+            methods_factory=lambda sf: build_gpu_sbi_methods("prior_only_control"),
+            require_gpu=True,
+            env_report=cpu_env,
+        )
+
+
+def test_summarize_gpu_sbi_results_separates_capabilities():
+    rows = [
+        {
+            "family_id": "slcp",
+            "n_sim": 10000,
+            "hardware_profile": "gpu-5090",
+            "method_id": "bf_coupling_spline",
+            "capability": "normalized_posterior",
+            "mean_energy_score": 1.85,
+            "es_skill": 0.31,
+            "mean_heldout_log_q": -5.1,
+            "t_train_s": 8.2,
+            "peak_vram_mb": 1200.0,
+        },
+        {
+            "family_id": "slcp",
+            "n_sim": 10000,
+            "hardware_profile": "gpu-5090",
+            "method_id": "bf_flow_matching",
+            "capability": "posterior_sampler",
+            "mean_energy_score": 1.80,
+            "es_skill": 0.33,
+            "mean_heldout_log_q": -999.0,  # Must be suppressed for posterior_sampler
+            "t_train_s": 6.5,
+            "peak_vram_mb": 950.0,
+        },
+    ]
+    summary = summarize_gpu_sbi_results(rows)
+    assert len(summary["normalized_posterior"]) == 1
+    assert summary["normalized_posterior"][0]["mean_heldout_log_q"] == pytest.approx(-5.1)
+    assert len(summary["posterior_sampler"]) == 1
+    assert summary["posterior_sampler"][0]["mean_heldout_log_q"] is None
+
+
+def test_bench_gpu_sbi_cli_cpu_smoke_roundtrip(tmp_path: Path):
+    out_file = tmp_path / "gpu_sbi_smoke.json"
+    rc = bench_gpu_sbi.main(
+        [
+            "--preset",
+            "gpu_smoke",
+            "--families",
+            "slcp",
+            "--methods",
+            "prior_only_control,frozen_bank_abc",
+            "--budgets",
+            "64",
+            "--seeds",
+            "1",
+            "--n-eval",
+            "4",
+            "--n-draws",
+            "32",
+            "--n-ref-cases",
+            "0",
+            "--allow-cpu-smoke",
+            "--output",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["schema_version"] == "prism.sbi_gpu_lane.v1"
+    assert data["evidence_tier"] == "custom_override"
+    assert data["preset_overridden"] is True
+    assert len(data["rows"]) == 2
+    assert {r["method_id"] for r in data["rows"]} == {"prior_only_control", "frozen_bank_abc"}
+    assert all(
+        "vram" in r
+        and "t_sim_bank_s" in r
+        and "adapter_name" in r
+        and "precision_mode" in r
+        and "compile_s" in r
+        and "peak_rss_mb" in r
+        for r in data["rows"]
+    )
+    assert len(data["summary"]["normalized_posterior"]) == 1
+    assert len(data["summary"]["posterior_sampler"]) == 1
+    # Verify atomic writer enforces allow_nan=False
+    with pytest.raises(ValueError):
+        write_gpu_sbi_report({"bad": float("nan")}, tmp_path / "nan.json")
