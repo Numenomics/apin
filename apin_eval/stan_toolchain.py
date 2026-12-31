@@ -150,7 +150,7 @@ def tuned_tree(stock: Path) -> Path:
             _ensure_tree_writable(partial)
             make_dir = partial / "make"
             if make_dir.is_symlink():
-                target_make = make_dir.resolve()
+                target_make = (stock / "make").resolve()
                 make_dir.unlink()
                 if target_make.is_dir():
                     shutil.copytree(target_make, make_dir, symlinks=False, ignore=_SKIP)

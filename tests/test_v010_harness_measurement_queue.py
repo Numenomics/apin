@@ -1110,3 +1110,17 @@ def test_r2_turing_jit_seed_int_bias_ess_no_evidence_and_symlink_make_dir(
     assert not (tuned / "make").is_symlink()
     assert stan_toolchain.is_tuned_tree(tuned)
     assert ext_local.read_text(encoding="utf-8") == "# external original\n"
+
+    # 3b. Relative symlinked `make/` directory resolves against `stock`, preserving original Makefiles.
+    rel_make = tmp_path / "rel_shared_make"
+    rel_make.mkdir()
+    (rel_make / "program").write_text("# makefile rule\n", encoding="utf-8")
+    (rel_make / "local").write_text("# relative original\n", encoding="utf-8")
+    stock_rel = tmp_path / "stock_rel_symlink_make"
+    stock_rel.mkdir()
+    (stock_rel / "make").symlink_to(Path("..") / "rel_shared_make")
+    tuned_rel = stan_toolchain.tuned_tree(stock_rel)
+    assert not (tuned_rel / "make").is_symlink()
+    assert (tuned_rel / "make" / "program").read_text(encoding="utf-8") == "# makefile rule\n"
+    assert stan_toolchain.is_tuned_tree(tuned_rel)
+    assert (rel_make / "local").read_text(encoding="utf-8") == "# relative original\n"
