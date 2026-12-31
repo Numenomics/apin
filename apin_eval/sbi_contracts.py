@@ -20,6 +20,7 @@ and peer baseline adapters (`bayesflow`, `sbi`):
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -314,8 +315,8 @@ class SimulationBudgetLedger:
             val = getattr(self, field_name)
             if not isinstance(val, int) or isinstance(val, bool) or val < 0:
                 raise ValueError(f"SimulationBudgetLedger.{field_name} must be a non-negative int, got {val!r}")
-        if self.low_fidelity_cost_ratio < 0.0:
-            raise ValueError(f"low_fidelity_cost_ratio must be >= 0, got {self.low_fidelity_cost_ratio}")
+        if not math.isfinite(self.low_fidelity_cost_ratio) or self.low_fidelity_cost_ratio < 0.0:
+            raise ValueError(f"low_fidelity_cost_ratio must be finite and >= 0, got {self.low_fidelity_cost_ratio}")
 
     @property
     def total_simulations(self) -> int:

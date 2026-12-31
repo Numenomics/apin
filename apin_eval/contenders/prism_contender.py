@@ -285,7 +285,7 @@ class _RustPrismHandle:
             )
             fn_name = "numenomics_prism_fit_dense"
         else:
-            schema_code = 1 if self.obs_kind == "exchangeable_set" else 2
+            schema_code = 1 if self.obs_kind in {"exchangeable_set", "nested_set"} else 2
             flat, offsets = _pack_csr_sets(ys_list, item_dim)
             self.d_y = 0
             rc = ffi.lib.numenomics_prism_fit_sets(
@@ -595,7 +595,7 @@ class _StructuredSummaryEncoder:
         self.item_dim = item_dim
         self._rff_w: np.ndarray | None = None
         self._rff_b: np.ndarray | None = None
-        if obs_kind == "exchangeable_set":
+        if obs_kind in {"exchangeable_set", "nested_set"}:
             self._rff_w = rng.standard_normal((item_dim, 24)) / math.sqrt(max(item_dim, 1))
             self._rff_b = rng.uniform(-1.5, 1.5, size=24)
 
@@ -665,7 +665,7 @@ class _StructuredSummaryEncoder:
             mx = np.max(mat, axis=0)
             cnt = np.array([math.log(max(n_it, 1)), 1.0 / math.sqrt(max(n_it, 1))], dtype=np.float64)
             parts = [mu, sd, mn, mx, cnt]
-            if self.obs_kind == "exchangeable_set":
+            if self.obs_kind in {"exchangeable_set", "nested_set"}:
                 if self.item_dim <= 8:
                     cov = (centered.T @ centered) / max(n_it, 1)
                     iu = np.triu_indices(self.item_dim)

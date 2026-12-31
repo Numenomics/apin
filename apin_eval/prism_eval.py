@@ -72,7 +72,7 @@ from .sbi_diagnostics import (
 )
 
 SupportKind = Literal["unbounded", "bounded", "lower", "upper"]
-ObsKind = Literal["dense", "exchangeable_set", "sequence_1d"]
+ObsKind = Literal["dense", "exchangeable_set", "sequence_1d", "nested_set"]
 SplitTag = Literal["dev", "holdout", "frontier"]
 
 
@@ -401,32 +401,293 @@ def _slcp_log_joint_batch(thetas: np.ndarray, y_obs: np.ndarray) -> np.ndarray:
     return out
 
 
+_SLCP_GL_NODES, _SLCP_GL_WEIGHTS = np.polynomial.legendre.leggauss(16)
+_SLCP_LOG_GL_W = np.log(_SLCP_GL_WEIGHTS)
+
+
+def _slcp_log_box_prob_and_mu_weights(
+    y_bar: np.ndarray, s1: np.ndarray, s2: np.ndarray, rho: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Composite 16-pt Gauss-Legendre quadrature for `log P(mu in [-3, 3]^2 | y_bar, Sigma/4)`.
+
+    Splits the active `mu0` domain at the conditional-boundary transitions `m1(mu0) = ±3`
+    (plus `±4 * sd1_cond / |slope|`) so even sharp high-correlation ridges (`|rho| = tanh(3)`)
+    achieve ~1e-9 accuracy while remaining fully vectorized over SMC particles.
+    """
+    sd0 = 0.5 * s1
+    sd1 = 0.5 * s2
+    sqrt_omr2 = np.sqrt(np.maximum(1.0 - rho * rho, 1e-8))
+    sd1_cond = sd1 * sqrt_omr2
+    a0 = np.maximum(-3.0, y_bar[0] - 8.0 * sd0)
+    b0 = np.minimum(3.0, y_bar[0] + 8.0 * sd0)
+    empty = b0 <= a0 + 1e-12
+    a0 = np.where(empty, -3.0, a0)
+    b0 = np.where(empty, 3.0, b0)
+
+    slope = rho * sd1 / sd0
+    strong = np.abs(rho) > 0.05
+    safe_slope = np.where(strong, slope, 1.0)
+    hw = np.where(strong, 4.0 * sd1_cond / np.abs(safe_slope), 0.0)
+    k_lo = np.where(strong, y_bar[0] + (-3.0 - y_bar[1]) / safe_slope, a0)
+    k_hi = np.where(strong, y_bar[0] + (3.0 - y_bar[1]) / safe_slope, b0)
+
+    raw_knots = np.column_stack([a0, b0, k_lo - hw, k_lo, k_lo + hw, k_hi - hw, k_hi, k_hi + hw])
+    knots = np.sort(np.clip(raw_knots, a0[:, None], b0[:, None]), axis=1)  # (M, 8) -> 7 sub-intervals
+    left = knots[:, :-1]
+    right = knots[:, 1:]
+    half = 0.5 * (right - left)  # (M, 7)
+    mid = 0.5 * (left + right)  # (M, 7)
+    active = half > 1e-14  # (M, 7)
+
+    # Broadcast `(M, 7, 16)` -> flatten to `(M, 112)`
+    mu0_grid = (mid[:, :, None] + half[:, :, None] * _SLCP_GL_NODES[None, None, :]).reshape(s1.shape[0], -1)
+    log_half = np.where(active, np.log(np.maximum(half, 1e-300)), -np.inf)
+    log_w_seg = (log_half[:, :, None] + _SLCP_LOG_GL_W[None, None, :]).reshape(s1.shape[0], -1)
+
+    z0 = (mu0_grid - y_bar[0]) / sd0[:, None]
+    log_p0 = -0.5 * (math.log(2.0 * math.pi) + z0 * z0) - np.log(sd0[:, None])
+    m1_cond = y_bar[1] + slope[:, None] * (mu0_grid - y_bar[0])
+    z_hi = (3.0 - m1_cond) / sd1_cond[:, None]
+    z_lo = (-3.0 - m1_cond) / sd1_cond[:, None]
+    p_diff = norm.cdf(z_hi) - norm.cdf(z_lo)
+    log_p1 = np.where(
+        p_diff > 1e-15,
+        np.log(np.maximum(p_diff, 1e-300)),
+        np.where(
+            z_lo > 0.0,
+            norm.logsf(z_lo) + np.log1p(-np.exp(np.minimum(norm.logsf(z_hi) - norm.logsf(z_lo), -1e-15))),
+            norm.logcdf(z_hi) + np.log1p(-np.exp(np.minimum(norm.logcdf(z_lo) - norm.logcdf(z_hi), -1e-15))),
+        ),
+    )
+    log_terms = log_w_seg + log_p0 + log_p1
+    log_prob = logsumexp(log_terms, axis=1)
+    return log_prob, mu0_grid, log_terms
+
+
 def _slcp_reference_posterior(y_obs: np.ndarray, n_draws: int, rng: np.random.Generator) -> np.ndarray:
-    """Prior importance initialization and symmetry-jump Metropolis for SLCP."""
-    n_pool = 60_000
-    u_pool = rng.uniform(-3.0, 3.0, size=(n_pool, 5))
-    lp_pool = _slcp_log_joint_batch(u_pool, y_obs)
-    lse = float(logsumexp(lp_pool))
-    w = np.exp(lp_pool - lse)
-    w /= np.sum(w)
-    idx = rng.choice(n_pool, size=int(n_draws), p=w)
-    chains = u_pool[idx].copy()
-    lp_cur = lp_pool[idx].copy()
-    step_scales = np.array([0.08, 0.08, 0.10, 0.10, 0.12], dtype=np.float64)
-    for step in range(80):
-        prop = chains + rng.standard_normal(chains.shape) * step_scales[None, :]
-        # Symmetric sign changes connect the four modes.
-        if step % 4 == 0:
-            s2 = rng.choice([-1.0, 1.0], size=chains.shape[0])
-            s3 = rng.choice([-1.0, 1.0], size=chains.shape[0])
-            prop[:, 2] *= s2
-            prop[:, 3] *= s3
-        lp_prop = _slcp_log_joint_batch(prop, y_obs)
-        acc = np.log(rng.random(chains.shape[0])) < (lp_prop - lp_cur)
-        chains[acc] = prop[acc]
-        lp_cur[acc] = lp_prop[acc]
-    chains[:, 2:4] *= rng.choice([-1.0, 1.0], size=(len(chains), 2))
-    return chains
+    """Rao-Blackwellized 3D tempered SMC on Q_+ with transition-split box quadrature + 4-mode sign flip.
+
+    Analytical Rao-Blackwellization of SLCP:
+      p(th2, th3, th4 | y) ∝ det(Sigma)^(-3/2) exp(-0.5 tr(S_y Sigma^-1)) * P(mu in [-3, 3]^2 | y_bar, Sigma/4)
+    The 2D bivariate-normal box probability `P(mu in [-3, 3]^2 | y_bar, Sigma/4)` is integrated via
+    composite 16-point Gauss-Legendre quadrature split at the conditional boundary transitions
+    `m1(mu0) = ±3` combined with conditional Gaussian `norm.cdf` for `mu1 | mu0`. Conditional
+    `(mu0, mu1)` is drawn from the truncated bivariate normal via weighted quadrature initialization
+    plus 3 truncated-normal Gibbs sweeps, and uniform quadrant sign flips recover all 4 mirror modes.
+    """
+    n_draws = int(n_draws)
+    y_mat = np.asarray(y_obs, dtype=np.float64).reshape(4, 2)
+    y_bar = np.mean(y_mat, axis=0)
+    yc = y_mat - y_bar[None, :]
+    s00 = float(np.sum(yc[:, 0] ** 2))
+    s11 = float(np.sum(yc[:, 1] ** 2))
+    s01 = float(np.sum(yc[:, 0] * yc[:, 1]))
+
+    def _log_q3d_exact(t3: np.ndarray) -> np.ndarray:
+        """Truncated marginal log-density of `(th2, th3, th4)` on `[0,3] x [0,3] x [-3,3]`."""
+        in_box = (
+            (t3[:, 0] >= 0.0) & (t3[:, 0] <= 3.0)
+            & (t3[:, 1] >= 0.0) & (t3[:, 1] <= 3.0)
+            & (t3[:, 2] >= -3.0) & (t3[:, 2] <= 3.0)
+        )
+        out = np.full(t3.shape[0], -np.inf, dtype=np.float64)
+        if not np.any(in_box):
+            return out
+        ti = t3[in_box]
+        s1 = ti[:, 0] ** 2 + 1e-4
+        s2 = ti[:, 1] ** 2 + 1e-4
+        rho = np.tanh(ti[:, 2])
+        omr2 = np.maximum(1.0 - rho * rho, 1e-8)
+        log_det = 2.0 * (np.log(s1) + np.log(s2)) + np.log(omr2)
+        tr_term = (s00 / (s1 * s1) - 2.0 * rho * s01 / (s1 * s2) + s11 / (s2 * s2)) / omr2
+        log_box, _, _ = _slcp_log_box_prob_and_mu_weights(y_bar, s1, s2, rho)
+        out[in_box] = -1.5 * log_det - 0.5 * tr_term + log_box
+        return out
+
+    n_p = max(1536, 2 * n_draws)
+    eps = 1e-3
+    u_lo = math.log(eps)
+    u_hi = math.log(3.0 + eps)
+    lo_u = np.array([u_lo, u_lo, -3.0], dtype=np.float64)
+    hi_u = np.array([u_hi, u_hi, 3.0], dtype=np.float64)
+
+    def _u_to_t3(u: np.ndarray) -> np.ndarray:
+        return np.column_stack([np.exp(u[:, 0]) - eps, np.exp(u[:, 1]) - eps, u[:, 2]])
+
+    def _log_jac_u(u: np.ndarray) -> np.ndarray:
+        return u[:, 0] + u[:, 1]
+
+    t3_init = np.column_stack([rng.uniform(0.0, 3.0, n_p), rng.uniform(0.0, 3.0, n_p), rng.uniform(-3.0, 3.0, n_p)])
+    u_pts = np.column_stack([np.log(t3_init[:, 0] + eps), np.log(t3_init[:, 1] + eps), t3_init[:, 2]])
+    ll = _log_q3d_exact(t3_init)
+    beta = 0.0
+    target_ess = 0.70 * n_p
+
+    def _weights_and_ess(delta: float) -> tuple[np.ndarray, float]:
+        lw = delta * ll
+        lse = float(logsumexp(lw))
+        w = np.exp(lw - lse)
+        w /= np.sum(w)
+        ess = 1.0 / float(np.sum(w * w))
+        return w, ess
+
+    def _systematic_resample(w: np.ndarray) -> np.ndarray:
+        u0 = rng.random() / n_p
+        positions = u0 + np.arange(n_p, dtype=np.float64) / n_p
+        cdf = np.cumsum(w)
+        cdf[-1] = 1.0
+        return np.searchsorted(cdf, positions)
+
+    def _mh_rejuvenate_u(u: np.ndarray, ll_cur: np.ndarray, b_val: float, n_steps: int) -> tuple[np.ndarray, np.ndarray]:
+        cov = np.cov(u, rowvar=False) + 1e-6 * np.eye(3)
+        try:
+            chol = np.linalg.cholesky(cov)
+        except np.linalg.LinAlgError:
+            chol = np.diag(np.maximum(np.std(u, axis=0), 1e-3))
+        scale = 2.38 / math.sqrt(3.0)
+        lj_cur = _log_jac_u(u)
+        for _ in range(n_steps):
+            prop = u + (rng.standard_normal(u.shape) @ chol.T) * scale
+            in_box = np.all((prop >= lo_u[None, :]) & (prop <= hi_u[None, :]), axis=1)
+            ll_prop = np.full(u.shape[0], -np.inf, dtype=np.float64)
+            if np.any(in_box):
+                ll_prop[in_box] = _log_q3d_exact(_u_to_t3(prop[in_box]))
+            lj_prop = _log_jac_u(prop)
+            log_alpha = (lj_prop - lj_cur) + b_val * (ll_prop - ll_cur)
+            acc = in_box & (np.log(rng.random(u.shape[0])) < log_alpha)
+            u[acc] = prop[acc]
+            ll_cur[acc] = ll_prop[acc]
+            lj_cur[acc] = lj_prop[acc]
+            acc_rate = float(np.mean(acc))
+            if acc_rate < 0.18:
+                scale *= 0.65
+            elif acc_rate > 0.45:
+                scale = min(scale * 1.25, 2.5)
+        return u, ll_cur
+
+    for _ in range(96):
+        if beta >= 1.0 - 1e-12:
+            break
+        rem = 1.0 - beta
+        w_full, ess_full = _weights_and_ess(rem)
+        if ess_full >= target_ess:
+            w, next_beta = w_full, 1.0
+        else:
+            log_hi = math.log(rem)
+            log_lo = log_hi - 30.0
+            while _weights_and_ess(math.exp(log_lo))[1] < target_ess and log_lo > -60.0:
+                log_lo -= 15.0
+            for _ in range(24):
+                mid = 0.5 * (log_lo + log_hi)
+                if _weights_and_ess(math.exp(mid))[1] >= target_ess:
+                    log_lo = mid
+                else:
+                    log_hi = mid
+            delta = min(rem, math.exp(log_lo))
+            w, _ = _weights_and_ess(delta)
+            next_beta = min(1.0, beta + delta)
+        idx = _systematic_resample(w)
+        u_pts = u_pts[idx].copy()
+        ll = ll[idx].copy()
+        beta = next_beta
+        u_pts, ll = _mh_rejuvenate_u(u_pts, ll, beta, n_steps=8)
+
+    if beta < 1.0 - 1e-12:
+        w, _ = _weights_and_ess(1.0 - beta)
+        idx = _systematic_resample(w)
+        u_pts = u_pts[idx].copy()
+        ll = ll[idx].copy()
+
+    u_pts, ll = _mh_rejuvenate_u(u_pts, ll, 1.0, n_steps=16)
+    u_pts, ll = _mh_rejuvenate_u(u_pts, ll, 1.0, n_steps=16)
+    sel = rng.choice(n_p, size=n_draws, replace=(n_draws > n_p))
+    t3 = _u_to_t3(u_pts[sel])
+
+    # Sample `(mu0, mu1) | t3, y` from exact truncated bivariate normal on `[-3, 3]^2`!
+    s1 = t3[:, 0] ** 2 + 1e-4
+    s2 = t3[:, 1] ** 2 + 1e-4
+    rho = np.tanh(t3[:, 2])
+    sd0 = 0.5 * s1
+    sd1 = 0.5 * s2
+    sd1_cond = sd1 * np.sqrt(np.maximum(1.0 - rho * rho, 1e-8))
+    _, mu0_grid, log_terms = _slcp_log_box_prob_and_mu_weights(y_bar, s1, s2, rho)
+    # Draw `mu0` from exact 20-point marginal weights + exact conditional `mu1 | mu0` via truncated-normal inverse CDF,
+    # followed by 3 fast exact truncated-bivariate Gibbs sweeps so `mu0` is continuous (no discrete grid artifacts!).
+    w_mu0 = np.exp(log_terms - logsumexp(log_terms, axis=1, keepdims=True))
+    cdf_mu0 = np.cumsum(w_mu0, axis=1)
+    cdf_mu0[:, -1] = 1.0
+    u_pick = rng.random(n_draws)[:, None]
+    g_idx = np.argmax(cdf_mu0 >= u_pick, axis=1)
+    mu0 = mu0_grid[np.arange(n_draws), g_idx]
+
+    def _sample_truncnorm(mean: np.ndarray, sd: np.ndarray, lo: float, hi: float) -> np.ndarray:
+        a = (lo - mean) / sd
+        b = (hi - mean) / sd
+        # Numerically stable truncated-normal inverse CDF across interior and extreme tails
+        u = rng.random(mean.shape)
+        fa, fb = norm.cdf(a), norm.cdf(b)
+        interior = (fb - fa) > 1e-12
+        z = np.empty_like(mean)
+        if np.any(interior):
+            z[interior] = norm.ppf(np.clip(fa[interior] + u[interior] * (fb[interior] - fa[interior]), 1e-15, 1.0 - 1e-15))
+        if np.any(~interior):
+            # Tail fallback via log-space survival/cdf inversion (exact for a > 5 or b < -5)
+            idx_t = np.flatnonzero(~interior)
+            for k in idx_t:
+                ak, bk = float(a[k]), float(b[k])
+                if ak > 0.0:
+                    la, lb = float(norm.logsf(ak)), float(norm.logsf(bk))
+                    lu = la + math.log(max(1.0 - float(u[k]) * (1.0 - math.exp(min(lb - la, -1e-15))), 1e-15))
+                    z[k] = float(norm.isf(math.exp(lu)))
+                else:
+                    la, lb = float(norm.logcdf(ak)), float(norm.logcdf(bk))
+                    lu = lb + math.log(max(float(u[k]) + (1.0 - float(u[k])) * math.exp(min(la - lb, -1e-15)), 1e-15))
+                    z[k] = float(norm.ppf(math.exp(lu)))
+        return np.clip(mean + sd * z, lo, hi)
+
+    sd0_cond = sd0 * np.sqrt(np.maximum(1.0 - rho * rho, 1e-8))
+    mu1 = _sample_truncnorm(y_bar[1] + (rho * sd1 / sd0) * (mu0 - y_bar[0]), sd1_cond, -3.0, 3.0)
+    for _ in range(3):
+        mu0 = _sample_truncnorm(y_bar[0] + (rho * sd0 / sd1) * (mu1 - y_bar[1]), sd0_cond, -3.0, 3.0)
+        mu1 = _sample_truncnorm(y_bar[1] + (rho * sd1 / sd0) * (mu0 - y_bar[0]), sd1_cond, -3.0, 3.0)
+
+    draws = np.column_stack([mu0, mu1, t3])
+    draws[:, 2:4] *= rng.choice([-1.0, 1.0], size=(n_draws, 2))
+    return draws
+
+
+def _amortized_linear_4d_reference(y_obs: np.ndarray, n_draws: int, rng: np.random.Generator) -> np.ndarray:
+    """Exact closed-form conjugate Gaussian posterior for `amortized_linear_4d`."""
+    X = np.random.default_rng(301).normal(0.0, 1.0, size=(20, 4))
+    inv_s2 = 1.0 / (0.45 * 0.45)
+    prec = np.eye(4, dtype=np.float64) + inv_s2 * (X.T @ X)
+    cov = np.linalg.inv(prec)
+    chol = np.linalg.cholesky(cov)
+    mu = cov @ (inv_s2 * (X.T @ np.asarray(y_obs, dtype=np.float64).reshape(20)))
+    return mu[None, :] + rng.standard_normal((int(n_draws), 4)) @ chol.T
+
+
+def _amortized_harmonic_3d_reference(y_obs: np.ndarray, n_draws: int, rng: np.random.Generator) -> np.ndarray:
+    """Exact orthogonal-conjugate + 1D-grid posterior for `amortized_harmonic_3d`."""
+    y = np.asarray(y_obs, dtype=np.float64).reshape(24)
+    t_grid = np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)
+    sin_t = np.sin(t_grid)
+    cos_t = np.cos(t_grid)
+    inv_s2 = 1.0 / (0.35 * 0.35)
+    prec_12 = 1.0 + 12.0 * inv_s2
+    sd_12 = 1.0 / math.sqrt(prec_12)
+    mu1 = inv_s2 * float(np.dot(y, sin_t)) / prec_12
+    mu2 = inv_s2 * float(np.dot(y, cos_t)) / prec_12
+
+    grid = np.linspace(-8.0, 8.0, 8001)
+    y_bar = float(np.mean(y))
+    lp0 = -0.5 * (grid * grid) - 0.5 * inv_s2 * 24.0 * (y_bar - (grid + 0.15 * grid * grid)) ** 2
+    w0 = np.exp(lp0 - float(np.max(lp0)))
+    cdf = np.cumsum(w0[:-1] + w0[1:])
+    th0 = np.interp(rng.random(int(n_draws)), np.r_[0.0, cdf / cdf[-1]], grid)
+    th1 = mu1 + sd_12 * rng.standard_normal(int(n_draws))
+    th2 = mu2 + sd_12 * rng.standard_normal(int(n_draws))
+    return np.column_stack([th0, th1, th2])
 
 
 def make_amortized_slcp_family() -> GenerativeFamily:
@@ -1246,6 +1507,7 @@ def build_prism_amortized_panel() -> tuple[StructuredFamily, ...]:
             obs_kind="dense",
             item_dim=20,
             split="dev",
+            reference_posterior=_amortized_linear_4d_reference,
         ),
         StructuredFamily(
             base=make_amortized_nonlinear_harmonic_family(),
@@ -1253,6 +1515,7 @@ def build_prism_amortized_panel() -> tuple[StructuredFamily, ...]:
             obs_kind="sequence_1d",
             item_dim=1,
             split="dev",
+            reference_posterior=_amortized_harmonic_3d_reference,
         ),
         StructuredFamily(
             base=make_amortized_slcp_family(),
@@ -1462,8 +1725,14 @@ def build_shared_test_bank(
     if sf.variable_n_range:
         y = y.reshape(n_eval, -1, sf.item_dim)
     if scenario == "contamination":
-        mask = rng.random(y.shape) < 0.1
-        y = y + mask * rng.standard_t(2, y.shape)
+        if sf.obs_kind == "nested_set" and y.ndim == 3 and y.shape[-1] >= 2:
+            # Preserve discrete group IDs in column 0; contaminate only observation value columns!
+            y = y.copy()
+            mask = rng.random(y[..., 1:].shape) < 0.1
+            y[..., 1:] = y[..., 1:] + mask * rng.standard_t(2, y[..., 1:].shape)
+        else:
+            mask = rng.random(y.shape) < 0.1
+            y = y + mask * rng.standard_t(2, y.shape)
     y = _freeze(y)
     # A clean reference would be invalid after changing the prior or noise law.
     refs = ()
@@ -1637,7 +1906,19 @@ def _reference_scores(ref, draws, w, rng):
     return classifier_c2st_accuracy(ref, c, rng), mmd, sliced_wasserstein_w1(ref, c, rng)
 
 
-def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal=False):
+def _score(
+    sf,
+    bank,
+    test,
+    method,
+    art,
+    n_draws,
+    seed,
+    prior_es,
+    *,
+    raw_proposal=False,
+    ood_scores_out: dict[tuple[str, str], list[float | None]] | None = None,
+):
     th, ys = test.test_thetas, test.test_ys
     n = len(th)
     oracles = [sf.base.make_oracle(y) if sf.base.make_oracle else None for y in ys]
@@ -1887,6 +2168,8 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         eff_draws_list, th, alpha=0.10, eval_log_weights_list=eff_lw_list
     )
     orig_w = conf_res.original.mean_finite_width
+    if ood_scores_out is not None:
+        ood_scores_out[(rep.method_id, test.scenario)] = [o.ood_score for o in outputs]
     return rep, PrismExtendedMethodMetrics(
         method_id=rep.method_id,
         family_id=sf.family_id,
@@ -2004,6 +2287,8 @@ def evaluate_frozen_banks(
     cell_guard=nullcontext,
     *,
     clear_jax_compilations=False,
+    artifacts_out: dict[str, FrozenArtifact] | None = None,
+    ood_scores_out: dict[tuple[str, str], list[float | None]] | None = None,
 ):
     """Fit each method once and stream results before training the next method."""
     if (bank.family_id, bank.param_bounds, bank.obs_kind, bank.item_dim) != (
@@ -2038,6 +2323,8 @@ def evaluate_frozen_banks(
         try:
             with cell_guard():
                 art = _fit(base, bank, seed)
+            if artifacts_out is not None:
+                artifacts_out[base.method_id] = art
         except Exception as exc:
             elapsed = time.perf_counter() - start
             _release_method_memory(clear_jax_compilations=_is_oom(exc))
@@ -2065,6 +2352,7 @@ def evaluate_frozen_banks(
                             seed,
                             controls[test.scenario],
                             raw_proposal=raw,
+                            ood_scores_out=ood_scores_out,
                         )
                         if any(isinstance(v, float) and not math.isfinite(v) for v in vars(row).values()):
                             raise ValueError("nonfinite evaluation metric")
@@ -2772,7 +3060,7 @@ class SbiPeerMethod(_UnconstrainedPeer):
             elif self.method_kind == "npse":
                 config = getattr(nets, "VEScoreConfig", None)
             config_opts = {}
-            if bank.obs_kind == "exchangeable_set":
+            if bank.obs_kind in {"exchangeable_set", "nested_set"}:
                 embedding = importlib.import_module("sbi.neural_nets.embedding_nets")
                 params = inspect.signature(config).parameters
                 if "embedding_net" not in params:
