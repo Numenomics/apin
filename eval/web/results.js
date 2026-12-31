@@ -895,10 +895,34 @@ const EvalResults = (() => {
     return ranked.sort((a, b) => order(a.median) - order(b.median));
   }
 
+  /* The statuses of an apin.run.v1 document in seed order, by "case index-method index". A cell_id
+   * is b<block>-m<method>, and blocks run over the cases of one seed before the next seed. As in the
+   * per_case arrays, seeds that do not apply or were quarantined are left out. */
+  function statusesBySeed({ cells, cells_columns: columns, case_ids: cases, methods }) {
+    const out = new Map();
+    const [id, status, quarantined] = ["cell_id", "status", "quarantined"].map((name) => columns?.indexOf(name) ?? -1);
+    if (!Array.isArray(cells) || !cases?.length || !methods?.length || id < 0 || status < 0) return out;
+    const seeds = cells.flatMap((cell) => {
+      const [, block, method] = /^b(\d+)-m(\d+)$/.exec(cell[id]) ?? [];
+      return block === undefined || cell[quarantined] || ["unavailable", "unsupported"].includes(cell[status]) ? []
+        : [{ key: `${block % cases.length}-${+method}`, seed: Math.floor(block / cases.length), status: String(cell[status]) }];
+    });
+    for (const x of seeds.sort((a, b) => a.seed - b.seed)) out.set(x.key, [...(out.get(x.key) ?? []), x.status]);
+    return out;
+  }
+  /* The statuses of one case and method. The counts in per_case have no order, so they serve only
+   * where the document has no cells (a large one drops them) or its cells disagree with the counts. */
+  function statusList(counts, ordered) {
+    if (typeof counts !== "object" || !counts || Array.isArray(counts)) return counts;
+    const listed = Object.entries(counts).flatMap(([st, n]) => Array(Math.max(0, Math.floor(n))).fill(st));
+    return ordered && [...ordered].sort().join() === [...listed].sort().join() ? ordered : listed;
+  }
+
   // apin.run.v1 reports unrounded case medians. The shorter cells table
   // rounds individual times, so deriving rates from those rows loses precision.
   function adaptBakeoff(doc) {
     if (doc.quarantined_shards?.length) throw new Error("This run contains quarantined shards.");
+    const seedStatuses = statusesBySeed(doc);
     const targets = (doc.case_ids ?? Object.keys(doc.per_case)).map((target) => {
       const group = doc.per_case[target];
       const methods = Object.fromEntries(
@@ -918,9 +942,7 @@ const EvalResults = (() => {
           const apin = {
             ...(contract && { access_contract: contract }),
             ...(docDraws !== 1000 && { n_draws: docDraws }),
-            // Local run.json stores status counts rather than per-seed arrays.
-            status: typeof a.status === "object" && a.status && !Array.isArray(a.status)
-              ? Object.entries(a.status).flatMap(([st, n]) => Array(Math.max(0, Math.floor(n))).fill(st)) : a.status,
+            status: statusList(a.status, seedStatuses.get(`${doc.case_ids?.indexOf(target)}-${doc.methods?.indexOf(id)}`)),
             timeout_count: a.timeout_count,
             max_rhat: maxRhat,
             divs,

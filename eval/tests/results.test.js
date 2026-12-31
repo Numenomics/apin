@@ -2473,3 +2473,26 @@ test("an unavailable option can be focused, names its reason and does nothing", 
   assert.equal(click("true"), "bias_ess_per_s");
   assert.equal(click(null), "bias_ess");
 });
+
+test("an uploaded run takes the status of each seed from its cells, not from the counts", () => {
+  const cell = { status: { ok: 2, timeout: 1 }, seed_max_rhat: [1.001, null, 1.002], seed_divs: [0, null, 0], seed_diag_clean: [true, null, true],
+    [`seed_${WARM}`]: [1, null, 3], [`seed_${COLD}`]: [2, null, 4], seed_max_rss_mb: [64, 65, 66] };
+  const clean = { status: { ok: 3 }, seed_max_rhat: [1, 1, 1], [`seed_${WARM}`]: [5, 6, 7] };
+  const doc = upload010({ nutpie: clean, numpyro: cell });
+  Object.assign(doc, { case_ids: ["exact_funnel_10d", "exact_bimodal_2d"], methods: ["nutpie", "numpyro"],
+    cells_columns: ["cell_id", "status", "rung", "n_rel", "wall_s", "evals", "quarantined"] });
+  doc.per_case.exact_funnel_10d = { nutpie: clean, numpyro: clean };
+  // Blocks count (seed, case). Only seed 1 of the second case and method timed out, and the rows are shuffled.
+  doc.cells = [4, 0, 3, 5, 1, 2].flatMap((block) => [1, 0].map((m) =>
+    [`b${String(block).padStart(4, "0")}-m${m}`, block === 3 && m === 1 ? "timeout" : "ok", "Standard", 250, 2, 100, 0]));
+  const runs = (d, method = "numpyro") => runsOf(benchmarkRows(d).find((r) => r.target === "exact_bimodal_2d").methods[method]);
+  assert.deepEqual(runs(doc).map((x) => [x.status, x[WARM], x[COLD], x[RSS]]), [["ok", 1, 2, 64], ["timeout", null, null, 65], ["ok", 3, 4, 66]]);
+  assert.deepEqual(runs(doc).map((x) => runCostGap(x, WARM)), [null, "This run did not finish", null]);
+  assert.deepEqual(runs(doc, "nutpie").map((x) => x[WARM]), [5, 6, 7]);
+  const seeds = viewer(doc)("synthetic", { open: "exact_bimodal_2d", run: "numpyro" }).split("<h3>Every run</h3>")[1].split("</table>")[0].split("<tbody>")[1].split("</tr>");
+  assert.match(seeds[2], /<td>3\.00\u00a0s<\/td><td>4\.00\u00a0s<\/td>/);
+  assert.match(seeds[1], /aria-label="This run did not finish"[\s\S]*<span class="alert">timeout</);
+  // Without usable cells the counts still say how many runs finished.
+  for (const cells of [undefined, [], doc.cells.slice(0, 3), [["odd", "ok"]]])
+    assert.deepEqual(runs({ ...doc, cells }).map((x) => x.status).sort(), ["ok", "ok", "timeout"]);
+});
