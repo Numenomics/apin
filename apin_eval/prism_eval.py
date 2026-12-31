@@ -23,6 +23,7 @@ from typing import Any, ClassVar, Literal
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 import numpy as np
+from scipy.spatial.distance import cdist
 from scipy.special import expit, logsumexp
 from scipy.stats import kstest, norm
 
@@ -61,6 +62,13 @@ from .sbi_contracts import (
     pin_sbi_threads,
     resolve_hardware_profile,
     track_jax_compile_seconds,
+)
+from .sbi_diagnostics import (
+    compute_conformal_triple,
+    compute_modrak_sbc,
+    compute_tarp,
+    mlp_c2st_accuracy,
+    mode_mass_recovery,
 )
 
 SupportKind = Literal["unbounded", "bounded", "lower", "upper"]
@@ -106,6 +114,7 @@ class StructuredFamily:
     reference_posterior: Callable[[np.ndarray, int, np.random.Generator], np.ndarray] | None = None
     shifted_prior_sample: Callable[[int, np.random.Generator], np.ndarray] | None = None
     shifted_prior_log_density: Callable[[np.ndarray], float] | None = None
+    mode_labeller: Callable[[np.ndarray], np.ndarray] | None = None
 
     def __post_init__(self) -> None:
         if len(self.param_bounds) != self.base.theta_dim:
@@ -814,6 +823,20 @@ def _unbounded_task(
     )
 
 
+def _two_moons_mode_labeller(draws: np.ndarray) -> np.ndarray:
+    """Exact 2-mode symmetry partition for Two Moons (`sign(theta_0 + theta_1)`)."""
+    arr = np.atleast_2d(np.asarray(draws, dtype=np.float64))
+    return ((arr[:, 0] + arr[:, 1]) >= 0.0).astype(np.int64)
+
+
+def _slcp_mode_labeller(draws: np.ndarray) -> np.ndarray:
+    """Exact 4-mode symmetry quadrants for SLCP (`(sign(theta_2), sign(theta_3))`)."""
+    arr = np.atleast_2d(np.asarray(draws, dtype=np.float64))
+    b2 = (arr[:, 2] >= 0.0).astype(np.int64)
+    b3 = (arr[:, 3] >= 0.0).astype(np.int64)
+    return 2 * b2 + b3
+
+
 def make_slcp_distractors_structured():
     """Lueckmann et al. (2021) SLCP variant with t(2) nuisance coordinates."""
     slcp = make_slcp_family()
@@ -837,6 +860,7 @@ def make_slcp_distractors_structured():
         ),
         (ParamBound("bounded", -3.0, 3.0),) * 5,
         reference_posterior=reference,
+        mode_labeller=_slcp_mode_labeller,
     )
 
 
@@ -1179,6 +1203,7 @@ def build_prism_sbi_panel(
                 (ParamBound("bounded", -1.0, 1.0),) * 2,
                 item_dim=2,
                 reference_posterior=_two_moons_reference_posterior,
+                mode_labeller=_two_moons_mode_labeller,
             ),
             StructuredFamily(
                 make_slcp_family(),
@@ -1186,6 +1211,7 @@ def build_prism_sbi_panel(
                 "exchangeable_set",
                 2,
                 reference_posterior=_slcp_reference_posterior,
+                mode_labeller=_slcp_mode_labeller,
             ),
             make_slcp_distractors_structured(),
             make_gaussian_linear_structured(),
@@ -1235,6 +1261,7 @@ def build_prism_amortized_panel() -> tuple[StructuredFamily, ...]:
             item_dim=2,
             split="dev",
             reference_posterior=_slcp_reference_posterior,
+            mode_labeller=_slcp_mode_labeller,
         ),
     )
 
@@ -1373,6 +1400,19 @@ class PrismExtendedMethodMetrics:
     method_peak_rss_mb: float | None = None
     artifact_bytes: int | None = None
     budget_ledger: dict[str, Any] | None = None
+    tarp_ia_error: float | None = None
+    tarp_atc: float | None = None
+    tarp_ks_p: float | None = None
+    tarp_y_dep_ks_p: float | None = None
+    sbc_max_ks_stat: float | None = None
+    sbc_bh_min_p: float | None = None
+    sbc_worst_quantity: str | None = None
+    ref_mlp_c2st_mean: float | None = None
+    ref_mode_mass_tv_mean: float | None = None
+    ref_missing_modes_total: int | None = None
+    joint_cred90_cov: float | None = None
+    joint_cred90_width: float | None = None
+    joint_cred90_frac_inf: float | None = None
 
 
 def sliced_wasserstein_w1(
@@ -1674,6 +1714,11 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
     if not np.all(np.isfinite(logs)):
         raise ValueError("nonfinite held-out log density")
     es, cov, ranks, refs = [], [], [], []
+    eff_draws_list: list[np.ndarray] = []
+    eff_lw_list: list[np.ndarray | None] = []
+    ref_mlp_c2sts: list[float] = []
+    ref_mode_tvs: list[float] = []
+    ref_missing_total = 0
     outside = total = refused = 0
     rng = np.random.default_rng(seed + 90_000)
     for i, (t, out, oracle) in enumerate(zip(th, outputs, oracles)):
@@ -1683,6 +1728,8 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         d = np.asarray(out.draws)
         if d.ndim != 2 or d.shape[1] != sf.theta_dim or not len(d) or not np.isfinite(d).all():
             raise ValueError(f"invalid posterior draws at observation {i}")
+        eff_draws_list.append(d)
+        eff_lw_list.append(out.log_weights)
         outside += int((~sf.in_support_mask(d)).sum())
         total += len(d)
         w = normalize_weights(len(d), out.log_weights)
@@ -1699,9 +1746,32 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         q = oracle.log_joint(all_rows) if oracle else (all_rows**2).sum(1)
         ranks.append(((q < q[0]).sum() + rng.random() * (q == q[0]).sum()) / (m + 1))
         if i < len(test.ref_posteriors):
-            refs.append(
-                _reference_scores(test.ref_posteriors[i], d, w, np.random.default_rng(seed + 123456 + i))
-            )
+            ref_i = test.ref_posteriors[i]
+            ref_rng = np.random.default_rng(seed + 123456 + i)
+            refs.append(_reference_scores(ref_i, d, w, ref_rng))
+            if sf.mode_labeller is not None:
+                mm = mode_mass_recovery(
+                    ref_i, d, cand_log_weights=out.log_weights, mode_labeller=sf.mode_labeller
+                )
+                ref_mode_tvs.append(mm.mode_mass_tv)
+                ref_missing_total += mm.missing_modes
+            if min(len(ref_i), len(d)) >= 64:
+                if out.log_weights is None and len(d) >= len(ref_i):
+                    cand_idx = ref_rng.choice(len(d), size=len(ref_i), replace=False)
+                    cand_u = d[cand_idx]
+                    cand_g = None
+                else:
+                    cdf_r = np.cumsum(w)
+                    cdf_r[-1] = 1.0
+                    cand_idx = np.minimum(
+                        np.searchsorted(cdf_r, (np.arange(len(ref_i)) + ref_rng.random()) / len(ref_i)),
+                        len(d) - 1,
+                    )
+                    cand_u = d[cand_idx]
+                    cand_g = cand_idx
+                mlp_res = mlp_c2st_accuracy(ref_i, cand_u, ref_rng, cand_groups=cand_g, epochs=40)
+                if math.isfinite(mlp_res.accuracy):
+                    ref_mlp_c2sts.append(mlp_res.accuracy)
     es, cov = np.array(es), np.array(cov)
     if not np.isfinite(es).all():
         raise ValueError("nonfinite energy score")
@@ -1773,6 +1843,50 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         ledger = SimulationBudgetLedger(train=int(art.train_simulations)).to_dict()
     if art.train_simulations > 0:
         SimulationBudgetLedger.from_dict(ledger).validate_fixed_bank(bank.n_sim)
+
+    diag_rng = np.random.default_rng(seed + 246810)
+    # Use independent training-bank bounds & prior scales (never test_thetas!) for TARP & SBC
+    bank_bounds = (bank.thetas.min(axis=0), bank.thetas.max(axis=0))
+    bank_prior_sd = np.where(bank.thetas.std(axis=0) > 1e-8, bank.thetas.std(axis=0), 1.0)
+    tarp_res = (
+        compute_tarp(
+            eff_draws_list, th, diag_rng, log_weights_list=eff_lw_list, ref_bounds=bank_bounds, bootstrap_refs=2
+        )
+        if n >= 2
+        else None
+    )
+    # Data-dependent TARP reference points from independent bank (catches prior-only on ref-free tasks!)
+    tarp_y_res = None
+    if n >= 2 and bank.n_sim >= 8:
+        y_fixed_eval = _set_features(ys) if bank.variable_n else ys.reshape(n, -1)
+        y_sc = np.where(bank.ys_fixed.std(axis=0) > 1e-8, bank.ys_fixed.std(axis=0), 1.0)
+        d_bank = cdist(y_fixed_eval / y_sc[None, :], bank.ys_fixed / y_sc[None, :])
+        nn_b = d_bank.argmin(axis=1)
+        y_refs = bank.thetas[nn_b] + 0.25 * bank_prior_sd[None, :] * diag_rng.standard_normal((n, sf.theta_dim))
+        tarp_y_res = compute_tarp(
+            eff_draws_list,
+            th,
+            diag_rng,
+            log_weights_list=eff_lw_list,
+            ref_bounds=bank_bounds,
+            ref_points=y_refs,
+        )
+    modrak_res = (
+        compute_modrak_sbc(
+            eff_draws_list,
+            th,
+            diag_rng,
+            log_weights_list=eff_lw_list,
+            oracles=oracles,
+            prior_scale=bank_prior_sd,
+        )
+        if n >= 2
+        else None
+    )
+    conf_res = compute_conformal_triple(
+        eff_draws_list, th, alpha=0.10, eval_log_weights_list=eff_lw_list
+    )
+    orig_w = conf_res.original.mean_finite_width
     return rep, PrismExtendedMethodMetrics(
         method_id=rep.method_id,
         family_id=sf.family_id,
@@ -1809,6 +1923,19 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         method_peak_rss_mb=method_rss_mb,
         artifact_bytes=art_bytes,
         budget_ledger=ledger,
+        tarp_ia_error=tarp_res.ia_error if tarp_res is not None else None,
+        tarp_atc=tarp_res.atc if tarp_res is not None else None,
+        tarp_ks_p=tarp_res.ks_p if tarp_res is not None else None,
+        tarp_y_dep_ks_p=tarp_y_res.ks_p if tarp_y_res is not None else None,
+        sbc_max_ks_stat=modrak_res.max_ks_stat if modrak_res is not None else None,
+        sbc_bh_min_p=modrak_res.bh_min_p if modrak_res is not None else None,
+        sbc_worst_quantity=modrak_res.worst_quantity if modrak_res is not None else None,
+        ref_mlp_c2st_mean=_mean(ref_mlp_c2sts) if ref_mlp_c2sts else None,
+        ref_mode_mass_tv_mean=_mean(ref_mode_tvs) if ref_mode_tvs else None,
+        ref_missing_modes_total=ref_missing_total if ref_mode_tvs else None,
+        joint_cred90_cov=conf_res.original.coverage,
+        joint_cred90_width=orig_w if math.isfinite(orig_w) else None,
+        joint_cred90_frac_inf=conf_res.original.frac_infinite,
     )
 
 
