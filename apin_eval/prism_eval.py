@@ -62,6 +62,13 @@ from .sbi_contracts import (
     resolve_hardware_profile,
     track_jax_compile_seconds,
 )
+from .sbi_diagnostics import (
+    compute_conformal_triple,
+    compute_modrak_sbc,
+    compute_tarp,
+    mlp_c2st_accuracy,
+    mode_mass_recovery,
+)
 
 SupportKind = Literal["unbounded", "bounded", "lower", "upper"]
 ObsKind = Literal["dense", "exchangeable_set", "sequence_1d"]
@@ -1373,6 +1380,18 @@ class PrismExtendedMethodMetrics:
     method_peak_rss_mb: float | None = None
     artifact_bytes: int | None = None
     budget_ledger: dict[str, Any] | None = None
+    tarp_ia_error: float | None = None
+    tarp_atc: float | None = None
+    tarp_ks_p: float | None = None
+    sbc_max_ks_stat: float | None = None
+    sbc_bh_min_p: float | None = None
+    sbc_worst_quantity: str | None = None
+    ref_mlp_c2st_mean: float | None = None
+    ref_mode_mass_tv_mean: float | None = None
+    ref_missing_modes_total: int | None = None
+    conformal_orig_cov90: float | None = None
+    conformal_orig_width: float | None = None
+    conformal_orig_frac_inf: float | None = None
 
 
 def sliced_wasserstein_w1(
@@ -1674,6 +1693,11 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
     if not np.all(np.isfinite(logs)):
         raise ValueError("nonfinite held-out log density")
     es, cov, ranks, refs = [], [], [], []
+    eff_draws_list: list[np.ndarray] = []
+    eff_lw_list: list[np.ndarray | None] = []
+    ref_mlp_c2sts: list[float] = []
+    ref_mode_tvs: list[float] = []
+    ref_missing_total = 0
     outside = total = refused = 0
     rng = np.random.default_rng(seed + 90_000)
     for i, (t, out, oracle) in enumerate(zip(th, outputs, oracles)):
@@ -1683,6 +1707,8 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         d = np.asarray(out.draws)
         if d.ndim != 2 or d.shape[1] != sf.theta_dim or not len(d) or not np.isfinite(d).all():
             raise ValueError(f"invalid posterior draws at observation {i}")
+        eff_draws_list.append(d)
+        eff_lw_list.append(out.log_weights)
         outside += int((~sf.in_support_mask(d)).sum())
         total += len(d)
         w = normalize_weights(len(d), out.log_weights)
@@ -1699,9 +1725,19 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         q = oracle.log_joint(all_rows) if oracle else (all_rows**2).sum(1)
         ranks.append(((q < q[0]).sum() + rng.random() * (q == q[0]).sum()) / (m + 1))
         if i < len(test.ref_posteriors):
-            refs.append(
-                _reference_scores(test.ref_posteriors[i], d, w, np.random.default_rng(seed + 123456 + i))
-            )
+            ref_i = test.ref_posteriors[i]
+            ref_rng = np.random.default_rng(seed + 123456 + i)
+            refs.append(_reference_scores(ref_i, d, w, ref_rng))
+            mm = mode_mass_recovery(ref_i, d, cand_log_weights=out.log_weights)
+            ref_mode_tvs.append(mm.mode_mass_tv)
+            ref_missing_total += mm.missing_modes
+            if min(len(ref_i), len(d)) >= 64:
+                cdf_r = np.cumsum(w)
+                cdf_r[-1] = 1.0
+                cand_u = d[np.searchsorted(cdf_r, (np.arange(len(ref_i)) + ref_rng.random()) / len(ref_i))]
+                mlp_res = mlp_c2st_accuracy(ref_i, cand_u, ref_rng, epochs=40)
+                if math.isfinite(mlp_res.accuracy):
+                    ref_mlp_c2sts.append(mlp_res.accuracy)
     es, cov = np.array(es), np.array(cov)
     if not np.isfinite(es).all():
         raise ValueError("nonfinite energy score")
@@ -1773,6 +1809,28 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         ledger = SimulationBudgetLedger(train=int(art.train_simulations)).to_dict()
     if art.train_simulations > 0:
         SimulationBudgetLedger.from_dict(ledger).validate_fixed_bank(bank.n_sim)
+
+    diag_rng = np.random.default_rng(seed + 246810)
+    tarp_res = (
+        compute_tarp(eff_draws_list, th, diag_rng, log_weights_list=eff_lw_list, bootstrap_refs=2)
+        if n >= 2
+        else None
+    )
+    modrak_res = (
+        compute_modrak_sbc(
+            eff_draws_list,
+            th,
+            diag_rng,
+            log_weights_list=eff_lw_list,
+            oracles=oracles,
+        )
+        if n >= 2
+        else None
+    )
+    conf_res = compute_conformal_triple(
+        eff_draws_list, th, alpha=0.10, eval_log_weights_list=eff_lw_list
+    )
+    orig_w = conf_res.original.mean_finite_width
     return rep, PrismExtendedMethodMetrics(
         method_id=rep.method_id,
         family_id=sf.family_id,
@@ -1809,6 +1867,18 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         method_peak_rss_mb=method_rss_mb,
         artifact_bytes=art_bytes,
         budget_ledger=ledger,
+        tarp_ia_error=tarp_res.ia_error if tarp_res is not None else None,
+        tarp_atc=tarp_res.atc if tarp_res is not None else None,
+        tarp_ks_p=tarp_res.ks_p if tarp_res is not None else None,
+        sbc_max_ks_stat=modrak_res.max_ks_stat if modrak_res is not None else None,
+        sbc_bh_min_p=modrak_res.bh_min_p if modrak_res is not None else None,
+        sbc_worst_quantity=modrak_res.worst_quantity if modrak_res is not None else None,
+        ref_mlp_c2st_mean=_mean(ref_mlp_c2sts) if ref_mlp_c2sts else None,
+        ref_mode_mass_tv_mean=_mean(ref_mode_tvs) if ref_mode_tvs else None,
+        ref_missing_modes_total=ref_missing_total if ref_mode_tvs else None,
+        conformal_orig_cov90=conf_res.original.coverage,
+        conformal_orig_width=orig_w if math.isfinite(orig_w) else None,
+        conformal_orig_frac_inf=conf_res.original.frac_infinite,
     )
 
 
