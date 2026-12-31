@@ -30,6 +30,7 @@ import ctypes
 import json
 import math
 import os
+import re
 import weakref
 from typing import Any
 
@@ -226,8 +227,8 @@ class _PrismFFI:
     ) -> tuple[np.ndarray, float, float]:
         if not self.has_prior_shift:
             raise RuntimeError("loaded libnumenomics_ffi does not export numenomics_prism_prior_shift_resample")
-        cand = np.ascontiguousarray(candidates, dtype=np.float64)
-        lr = np.ascontiguousarray(log_ratios, dtype=np.float64)
+        cand = np.require(candidates, dtype=np.float64, requirements=("C_CONTIGUOUS", "ALIGNED"))
+        lr = np.require(log_ratios, dtype=np.float64, requirements=("C_CONTIGUOUS", "ALIGNED"))
         if cand.ndim != 2 or cand.shape[0] < 2 or cand.shape[1] < 1:
             raise ValueError(f"candidates must have shape (n_candidates>=2, d_theta>=1), got {cand.shape}")
         if lr.ndim != 1 or lr.shape[0] != cand.shape[0]:
@@ -369,16 +370,25 @@ class _RustPrismHandle:
 
             rc = _fit_sets(schema_code)
             if (rc != 0 or not model.value) and schema_code == 3:
+                if model.value:
+                    ffi.lib.numenomics_prism_free(model)
+                    model = ctypes.c_void_p()
+                if summ.value:
+                    ffi.take_string(summ)
+                    summ = ctypes.c_void_p()
                 msg = _native.consume_error(ffi.lib, err)
                 err = ctypes.c_void_p()
-                if "invalid schema_kind 3" in msg:
+                if rc != 0 and re.search(r"\binvalid schema_kind 3\b", msg):
                     # Graceful fallback for older libnumenomics_ffi binaries without NestedSet (schema_kind=3).
-                    model, summ = ctypes.c_void_p(), ctypes.c_void_p()
                     rc = _fit_sets(1)
                 else:
                     raise RuntimeError(f"{fn_name} failed (rc={rc}): {msg}")
 
         if rc != 0 or not model.value:
+            if model.value:
+                ffi.lib.numenomics_prism_free(model)
+            if summ.value:
+                ffi.take_string(summ)
             raise ffi.error(err, fn_name, rc)
         self._ptr = model
         self._finalizer = weakref.finalize(self, ffi.lib.numenomics_prism_free, ctypes.c_void_p(model.value))

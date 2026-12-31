@@ -498,13 +498,14 @@ def test_prism_ffi_nested_set_schema_kind_3_and_graceful_fallback(monkeypatch):
     from apin_eval.contenders.prism_contender import ParamBound, _PrismFFI, _RustPrismHandle
 
     seen_codes: list[int] = []
+    freed_models: list[int] = []
     mode = {"behavior": "accept_3"}
 
     class _FakeLib:
         numenomics_prism_fit_dense = staticmethod(lambda *a: 0)
         numenomics_prism_sample_dense = staticmethod(lambda *a: 0)
         numenomics_prism_log_prob_dense = staticmethod(lambda *a: 0)
-        numenomics_prism_free = staticmethod(lambda ptr: None)
+        numenomics_prism_free = staticmethod(lambda ptr: freed_models.append(int(ptr.value or 0)))
         numenomics_prism_sample_sets = staticmethod(lambda *a: 0)
         numenomics_prism_log_prob_sets = staticmethod(lambda *a: 0)
 
@@ -530,6 +531,12 @@ def test_prism_ffi_nested_set_schema_kind_3_and_graceful_fallback(monkeypatch):
             seen_codes.append(code)
             if code == 3 and mode["behavior"] == "reject_3_legacy":
                 return -9
+            if code == 3 and mode["behavior"] == "reject_3_near_miss_30":
+                out_model._obj.value = 0x5678  # verify partial output is freed before raising
+                return -9
+            if code == 3 and mode["behavior"] == "reject_3_rc0_null":
+                out_model._obj.value = 0
+                return 0
             if code == 3 and mode["behavior"] == "reject_3_runtime":
                 return -6
             out_model._obj.value = 0x1234
@@ -550,13 +557,17 @@ def test_prism_ffi_nested_set_schema_kind_3_and_graceful_fallback(monkeypatch):
         wrapper = type("_Fn", (), {"__call__": staticmethod(fn)})()
         setattr(fake_lib, name, wrapper)
 
-    monkeypatch.setattr(
-        pc._native,
-        "consume_error",
-        lambda lib, err: "invalid schema_kind 3 in numenomics_prism_fit_sets"
-        if mode["behavior"] == "reject_3_legacy"
-        else "numerical failure inside nested fit",
-    )
+    def _fake_consume_error(lib, err):
+        b = mode["behavior"]
+        if b == "reject_3_legacy":
+            return "invalid schema_kind 3 in numenomics_prism_fit_sets"
+        if b == "reject_3_near_miss_30":
+            return "invalid schema_kind 30 in numenomics_prism_fit_sets"
+        if b == "reject_3_rc0_null":
+            return "null handle returned"
+        return "numerical failure inside nested fit"
+
+    monkeypatch.setattr(pc._native, "consume_error", _fake_consume_error)
     monkeypatch.setattr(pc._native, "take_string", lambda lib, ptr: '{"ok": true}')
 
     ffi = _PrismFFI(fake_lib)
@@ -575,7 +586,23 @@ def test_prism_ffi_nested_set_schema_kind_3_and_graceful_fallback(monkeypatch):
     _RustPrismHandle(ffi, obs_kind="nested_set", item_dim=2, ys_list=ys, thetas=th, bounds=bounds, config_json=None, seed=1)
     assert seen_codes == [3, 1]
 
-    # 3. Real runtime failure on schema_kind=3 MUST fail closed (no silent fallback!).
+    # 3. Near-miss "invalid schema_kind 30" MUST NOT fallback and MUST free partial model output.
+    seen_codes.clear()
+    freed_models.clear()
+    mode["behavior"] = "reject_3_near_miss_30"
+    with pytest.raises(RuntimeError, match="invalid schema_kind 30"):
+        _RustPrismHandle(ffi, obs_kind="nested_set", item_dim=2, ys_list=ys, thetas=th, bounds=bounds, config_json=None, seed=1)
+    assert seen_codes == [3]
+    assert 0x5678 in freed_models
+
+    # 4. rc == 0 with null model MUST NOT fallback.
+    seen_codes.clear()
+    mode["behavior"] = "reject_3_rc0_null"
+    with pytest.raises(RuntimeError, match="null handle returned"):
+        _RustPrismHandle(ffi, obs_kind="nested_set", item_dim=2, ys_list=ys, thetas=th, bounds=bounds, config_json=None, seed=1)
+    assert seen_codes == [3]
+
+    # 5. Real runtime failure on schema_kind=3 MUST fail closed (no silent fallback!).
     seen_codes.clear()
     mode["behavior"] = "reject_3_runtime"
     with pytest.raises(RuntimeError, match="numerical failure inside nested fit"):
@@ -591,6 +618,8 @@ def test_prism_ffi_prior_shift_resample_validation_and_dispatch():
 
     def _prior_shift(cand, lr, n_cand, d_th, n_out, seed, out_draws, out_ess, out_k, out_err):
         calls.append((int(n_cand), int(d_th), int(n_out), int(seed.value)))
+        assert ctypes.addressof(cand.contents) % 8 == 0
+        assert ctypes.addressof(lr.contents) % 8 == 0
         for i in range(int(n_out) * int(d_th)):
             out_draws[i] = float(i)
         out_ess[0] = 42.5
@@ -612,9 +641,14 @@ def test_prism_ffi_prior_shift_resample_validation_and_dispatch():
 
     ffi = _PrismFFI(fake_lib)
     assert ffi.has_prior_shift is True
-    draws, ess, k_hat = ffi.prior_shift_resample(
-        np.zeros((16, 3), dtype=np.float64), np.zeros(16, dtype=np.float64), n_out=8, seed=77
-    )
+    # Construct deliberately unaligned float64 buffers to verify ALIGNED requirement copies safely.
+    raw_c = np.zeros(16 * 3 * 8 + 1, dtype=np.uint8)
+    unaligned_cand = np.ndarray((16, 3), dtype=np.float64, buffer=raw_c[1:])
+    raw_lr = np.zeros(16 * 8 + 1, dtype=np.uint8)
+    unaligned_lr = np.ndarray((16,), dtype=np.float64, buffer=raw_lr[1:])
+    assert not unaligned_cand.flags.aligned and not unaligned_lr.flags.aligned
+
+    draws, ess, k_hat = ffi.prior_shift_resample(unaligned_cand, unaligned_lr, n_out=8, seed=77)
     assert calls == [(16, 3, 8, 77)]
     assert draws.shape == (8, 3) and ess == 42.5 and k_hat == 0.25
     with pytest.raises(ValueError, match="mismatches"):
