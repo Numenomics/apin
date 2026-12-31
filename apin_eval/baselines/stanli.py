@@ -24,7 +24,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from ..contracts import RunSubmission
-from ..rusage import current_process_max_rss_mb, run_with_rusage, valid_rss_mb
+from ..rusage import run_with_rusage, valid_rss_mb
 from . import BaselineProtocolMetadata, TimingPolicy, cpu_pin_env
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -283,7 +283,7 @@ def _run_stanli_cold_subprocess(
             "    'total_evals': phase['total_evals'],\n"
             "    'divergences': phase['divergences'],\n"
             "    'max_treedepth_hits': phase['max_treedepth_hits'],\n"
-            "    'max_rss_mb': __import__('apin_eval.rusage', fromlist=['current_process_max_rss_mb']).current_process_max_rss_mb(),\n"
+            "    'max_rss_mb': __import__('apin_eval.rusage', fromlist=['current_process_max_rss_mb']).current_process_max_rss_mb(include_children=True),\n"
             "    'stanli_version': str(getattr(stanli, '__version__', 'unknown')),\n"
             "}))\n"
         )
@@ -551,7 +551,9 @@ def run_stanli_baseline(
         extract_plus_sample_s = time.perf_counter() - t_s0
 
         wall_s = total_s if charge_compile_in_wall else extract_plus_sample_s
-        inproc_rss_mb = current_process_max_rss_mb()
+        # Non-isolated in-process runs share the host process lifetime high-water mark;
+        # leave max_rss_mb unmeasured (None) instead of attributing prior host/child RSS.
+        inproc_rss_mb: float | None = None
         sub = RunSubmission(
             case_id=case_id,
             method_id=method_id,

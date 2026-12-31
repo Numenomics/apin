@@ -50,8 +50,13 @@ def valid_rss_mb(value: Any) -> float | None:
     return round(val, 3)
 
 
-def current_process_max_rss_mb(*, include_children: bool = True) -> float | None:
-    """Return peak RSS in MiB for the current process (and optionally reaped children)."""
+def current_process_max_rss_mb(*, include_children: bool = False) -> float | None:
+    """Return peak RSS in MiB for the current process (optionally including reaped children).
+
+    Defaults to `include_children=False` so callers in shared host processes never attribute
+    prior unrelated child processes' peak RSS to a single run; isolated one-shot worker children
+    may pass `include_children=True`.
+    """
     if resource is None:
         return None
     try:
@@ -149,7 +154,12 @@ def wait_popen_with_rusage(
             except Exception:
                 pass
 
-    wait_result: dict[str, Any] = {"done": False, "returncode": None, "max_rss_mb": None}
+    wait_result: dict[str, Any] = {
+        "done": False,
+        "returncode": None,
+        "max_rss_mb": None,
+        "error": None,
+    }
 
     def _reap() -> None:
         while True:
@@ -163,9 +173,15 @@ def wait_popen_with_rusage(
                 return
             except InterruptedError:
                 continue
-            except ChildProcessError:
-                rc = 0 if proc.returncode is None else int(proc.returncode)
-                wait_result["returncode"] = rc
+            except ChildProcessError as exc:
+                if proc.returncode is not None:
+                    wait_result["returncode"] = int(proc.returncode)
+                else:
+                    wait_result["error"] = exc
+                wait_result["done"] = True
+                return
+            except BaseException as exc:
+                wait_result["error"] = exc
                 wait_result["done"] = True
                 return
 
@@ -176,26 +192,51 @@ def wait_popen_with_rusage(
     t_err.start()
     t_wait.start()
 
-    t_wait.join(timeout=eff_timeout)
-    if t_wait.is_alive():
-        _kill_proc(proc, process_group=process_group)
-        t_wait.join(timeout=5.0)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        exc = subprocess.TimeoutExpired(
-            proc.args,
-            eff_timeout if eff_timeout is not None else 0.0,
-            output="".join(out_buf),
-            stderr="".join(err_buf),
-        )
-        exc.max_rss_mb = wait_result["max_rss_mb"]  # type: ignore[attr-defined]
-        raise exc
+    try:
+        t_wait.join(timeout=eff_timeout)
+        if t_wait.is_alive():
+            _kill_proc(proc, process_group=process_group)
+            t_wait.join(timeout=5.0)
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            exc = subprocess.TimeoutExpired(
+                proc.args,
+                eff_timeout if eff_timeout is not None else 0.0,
+                output="".join(out_buf),
+                stderr="".join(err_buf),
+            )
+            exc.max_rss_mb = wait_result["max_rss_mb"]  # type: ignore[attr-defined]
+            raise exc
 
-    # Reaped: finish draining pipe buffers cleanly (bounded grace in case a grandchild held an fd).
-    t_out.join(timeout=5.0)
-    t_err.join(timeout=5.0)
-    rc = 0 if wait_result["returncode"] is None else int(wait_result["returncode"])
-    return "".join(out_buf), "".join(err_buf), rc, wait_result["max_rss_mb"]
+        if wait_result["error"] is not None:
+            _kill_proc(proc, process_group=process_group)
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            raise wait_result["error"]
+
+        # Reaped: finish draining pipe buffers cleanly (bounded grace in case a grandchild held an fd).
+        t_out.join(timeout=5.0)
+        t_err.join(timeout=5.0)
+        if wait_result["returncode"] is None:
+            raise RuntimeError(f"subprocess {proc.pid} finished without a valid return code")
+        return "".join(out_buf), "".join(err_buf), int(wait_result["returncode"]), wait_result["max_rss_mb"]
+    finally:
+        if proc.returncode is None:
+            _kill_proc(proc, process_group=process_group)
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
 
 def run_with_rusage(

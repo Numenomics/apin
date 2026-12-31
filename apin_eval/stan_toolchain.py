@@ -17,6 +17,7 @@ import hashlib
 import os
 import platform
 import shutil
+import stat
 from pathlib import Path
 
 CXX_OPTIM_LEVEL: str = "3"
@@ -104,13 +105,41 @@ def audit_stan_build_flags(tree: Path) -> dict[str, object]:
     }
 
 
+def _ensure_tree_writable(root: Path) -> None:
+    """Ensure copied directories/files under `root` have owner write permission (never following symlinks)."""
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        try:
+            st = os.lstat(dp)
+            if not stat.S_ISLNK(st.st_mode):
+                os.chmod(dp, st.st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        except OSError:
+            pass
+        for name in filenames:
+            fp = dp / name
+            try:
+                st = os.lstat(fp)
+                if not stat.S_ISLNK(st.st_mode):
+                    os.chmod(fp, st.st_mode | stat.S_IWUSR)
+            except OSError:
+                pass
+
+
 def tuned_tree(stock: Path) -> Path:
-    """Tuned copy of the CmdStan or BridgeStan install `stock`, created once per user and host."""
+    """Tuned writable copy of the CmdStan or BridgeStan install `stock`, created once per user and host.
+
+    Never mutates `stock` or follows a symlinked `make/local` back to an external target; returns
+    `stock` unchanged only when it is already a writable tuned tree inside our own cache directory.
+    """
     stock = Path(stock).resolve()
-    if is_tuned_tree(stock):
-        return stock
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "apin" / "stan-toolchains"
+    cache = (
+        Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        / "apin"
+        / "stan-toolchains"
+    ).resolve()
     cache.mkdir(parents=True, exist_ok=True)
+    if stock.parent == cache and is_tuned_tree(stock) and os.access(stock, os.W_OK):
+        return stock
     tree = cache / f"{stock.name}-{build_id(stock)}"
     with (tree.parent / f"{tree.name}.lock").open("w", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -118,10 +147,19 @@ def tuned_tree(stock: Path) -> Path:
             partial = tree.with_name(f"{tree.name}.partial")
             shutil.rmtree(partial, ignore_errors=True)
             shutil.copytree(stock, partial, symlinks=True, ignore=_SKIP)
+            _ensure_tree_writable(partial)
             local = partial / "make" / "local"
             local.parent.mkdir(exist_ok=True)
             previous = local.read_text(encoding="utf-8") if local.is_file() else ""
-            local.write_text(f"{previous.rstrip()}\n{MAKE_LOCAL}".lstrip(), encoding="utf-8")
+            already_tuned = is_tuned_tree(partial)
+            # Break any symlink or read-only file before writing so external symlink targets
+            # are never modified.
+            if local.is_symlink() or local.exists():
+                local.unlink()
+            if already_tuned:
+                local.write_text(previous, encoding="utf-8")
+            else:
+                local.write_text(f"{previous.rstrip()}\n{MAKE_LOCAL}".lstrip(), encoding="utf-8")
             partial.rename(tree)
     return tree
 

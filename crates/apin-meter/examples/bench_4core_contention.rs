@@ -18,23 +18,24 @@ struct LegacyUnpadded {
     grad_equiv: AtomicU64,
 }
 
-#[repr(C, align(64))]
+#[repr(C, align(128))]
 struct PaddedShard {
+    busy: AtomicU64,
     grad_calls: AtomicU64,
-    _pad: [u64; 7],
+    _pad: [u64; 14],
 }
 
 #[repr(C, align(64))]
-struct PaddedBudget {
-    max_evals: AtomicU64,
+struct PaddedFlag {
+    val: AtomicU64,
     _pad: [u64; 7],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<PaddedShard>() == 64);
-    assert!(std::mem::align_of::<PaddedShard>() == 64);
-    assert!(std::mem::size_of::<PaddedBudget>() == 64);
-    assert!(std::mem::align_of::<PaddedBudget>() == 64);
+    assert!(std::mem::size_of::<PaddedShard>() == 128);
+    assert!(std::mem::align_of::<PaddedShard>() == 128);
+    assert!(std::mem::size_of::<PaddedFlag>() == 64);
+    assert!(std::mem::align_of::<PaddedFlag>() == 64);
 };
 
 fn bench_legacy_unpadded_seqcst(threads: usize, iters_per_thread: u64) -> (f64, u64) {
@@ -70,15 +71,20 @@ fn bench_legacy_unpadded_seqcst(threads: usize, iters_per_thread: u64) -> (f64, 
 }
 
 fn bench_padded_sharded(threads: usize, iters_per_thread: u64) -> (f64, u64) {
-    let budget = Arc::new(PaddedBudget {
-        max_evals: AtomicU64::new(0),
+    let budget = Arc::new(PaddedFlag {
+        val: AtomicU64::new(0),
+        _pad: [0; 7],
+    });
+    let paused = Arc::new(PaddedFlag {
+        val: AtomicU64::new(0),
         _pad: [0; 7],
     });
     let shards: Arc<Vec<PaddedShard>> = Arc::new(
         (0..threads)
             .map(|_| PaddedShard {
+                busy: AtomicU64::new(0),
                 grad_calls: AtomicU64::new(0),
-                _pad: [0; 7],
+                _pad: [0; 14],
             })
             .collect(),
     );
@@ -88,14 +94,18 @@ fn bench_padded_sharded(threads: usize, iters_per_thread: u64) -> (f64, u64) {
     for tid in 0..threads {
         let b = Arc::clone(&barrier);
         let bud = Arc::clone(&budget);
+        let p = Arc::clone(&paused);
         let sh = Arc::clone(&shards);
         handles.push(thread::spawn(move || {
             b.wait();
             let slot = &sh[tid];
             for _ in 0..iters_per_thread {
-                if bud.max_evals.load(Ordering::Acquire) == 0 {
+                // Exact production ShardGuard Dekker-ordered hot path:
+                slot.busy.fetch_add(1, Ordering::SeqCst);
+                if p.val.load(Ordering::SeqCst) == 0 && bud.val.load(Ordering::Acquire) == 0 {
                     slot.grad_calls.fetch_add(1, Ordering::Relaxed);
                 }
+                slot.busy.fetch_sub(1, Ordering::Release);
             }
         }));
     }

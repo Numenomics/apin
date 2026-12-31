@@ -239,19 +239,23 @@ class ABBAQuartetResult:
 
 @dataclass(frozen=True)
 class ABBAParityReport:
-    """Pre-benchmark numerical parity gate between A and B."""
+    """Pre-benchmark numerical parity gate between A and B (including `eval_batch` vs `eval_grad`)."""
 
     n_probes: int
     max_abs_lp_diff: float
     max_abs_grad_diff: float
     passed: bool
     tolerance: float
+    batch_parity_passed: bool = True
+    max_abs_batch_diff: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "n_probes": self.n_probes,
             "max_abs_lp_diff": self.max_abs_lp_diff,
             "max_abs_grad_diff": self.max_abs_grad_diff,
+            "batch_parity_passed": self.batch_parity_passed,
+            "max_abs_batch_diff": self.max_abs_batch_diff,
             "passed": self.passed,
             "tolerance": self.tolerance,
         }
@@ -375,16 +379,26 @@ def check_grad_parity(
     tolerance: float = 1e-6,
     scale: float = 0.5,
 ) -> ABBAParityReport:
-    """Verify `eval_a` and `eval_b` compute matching `(lp, grad)` on deterministic probe points."""
+    """Verify `eval_a` and `eval_b` match on `(lp, grad)` shapes/values AND `eval_batch` checksums."""
     if eval_a.dim != eval_b.dim:
         raise ValueError(f"dimension mismatch: {eval_a.name}.dim={eval_a.dim} != {eval_b.name}.dim={eval_b.dim}")
+    dim = eval_a.dim
     rng = np.random.default_rng(int(seed))
-    probes = np.ascontiguousarray(rng.normal(0.0, float(scale), size=(max(1, int(n_probes)), eval_a.dim)), dtype=np.float64)
+    probes = np.ascontiguousarray(rng.normal(0.0, float(scale), size=(max(1, int(n_probes)), dim)), dtype=np.float64)
     max_lp = 0.0
     max_g = 0.0
+    ref_chk_a = 0.0
+    ref_chk_b = 0.0
     for i in range(probes.shape[0]):
-        lp_a, g_a = eval_a.eval_grad(probes[i])
-        lp_b, g_b = eval_b.eval_grad(probes[i])
+        lp_a, g_a_raw = eval_a.eval_grad(probes[i])
+        lp_b, g_b_raw = eval_b.eval_grad(probes[i])
+        g_a = np.asarray(g_a_raw, dtype=np.float64)
+        g_b = np.asarray(g_b_raw, dtype=np.float64)
+        if g_a.shape != (dim,) or g_b.shape != (dim,):
+            raise ValueError(
+                f"gradient shape mismatch on probe {i}: expected ({dim},), "
+                f"got {eval_a.name}={g_a.shape}, {eval_b.name}={g_b.shape}"
+            )
         if not (math.isfinite(lp_a) and math.isfinite(lp_b) and np.all(np.isfinite(g_a)) and np.all(np.isfinite(g_b))):
             return ABBAParityReport(
                 n_probes=probes.shape[0],
@@ -392,16 +406,34 @@ def check_grad_parity(
                 max_abs_grad_diff=math.inf,
                 passed=False,
                 tolerance=float(tolerance),
+                batch_parity_passed=False,
+                max_abs_batch_diff=math.inf,
             )
         max_lp = max(max_lp, abs(lp_a - lp_b))
         max_g = max(max_g, float(np.max(np.abs(g_a - g_b))))
-    passed = bool(max_lp <= float(tolerance) and max_g <= float(tolerance))
+        ref_chk_a += float(lp_a) + float(g_a[0])
+        ref_chk_b += float(lp_b) + float(g_b[0])
+
+    # Outside the timed interval, verify `eval_batch` computes the same checksum as `eval_grad`.
+    batch_chk_a = float(eval_a.eval_batch(probes))
+    batch_chk_b = float(eval_b.eval_batch(probes))
+    if not (math.isfinite(batch_chk_a) and math.isfinite(batch_chk_b)):
+        batch_diff = math.inf
+        batch_ok = False
+    else:
+        batch_tol = max(float(tolerance), float(tolerance) * probes.shape[0] * 4.0)
+        batch_diff = max(abs(batch_chk_a - ref_chk_a), abs(batch_chk_b - ref_chk_b))
+        batch_ok = bool(batch_diff <= batch_tol)
+
+    passed = bool(max_lp <= float(tolerance) and max_g <= float(tolerance) and batch_ok)
     return ABBAParityReport(
         n_probes=probes.shape[0],
         max_abs_lp_diff=float(max_lp),
         max_abs_grad_diff=float(max_g),
         passed=passed,
         tolerance=float(tolerance),
+        batch_parity_passed=batch_ok,
+        max_abs_batch_diff=float(batch_diff),
     )
 
 
@@ -475,8 +507,12 @@ def run_abba_grad_benchmark(
             for slot in order:
                 ev = eval_a if slot == "A" else eval_b
                 t0 = int(clock_ns())
-                chk = ev.eval_batch(thetas)
+                chk = float(ev.eval_batch(thetas))
                 dt = max(1, int(clock_ns()) - t0)
+                if not math.isfinite(chk):
+                    raise ValueError(
+                        f"ABBA non-finite batch checksum in block {blk} slot {slot} ({ev.name}): {chk!r}"
+                    )
                 ns_per_eval = float(dt) / float(n_iters)
                 if slot == "A":
                     a_times.append(ns_per_eval)

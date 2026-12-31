@@ -467,8 +467,9 @@ def run_cmdstan_baseline(
                 **phase_costs,
             )
             return sub, metrics
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         total_s = time.perf_counter() - t_parent_0
+        timeout_rss = valid_rss_mb(getattr(exc, "max_rss_mb", None))
         return (
             RunSubmission(
                 case_id=case_id,
@@ -477,6 +478,7 @@ def run_cmdstan_baseline(
                 wall_seconds=float(total_s),
                 status="timeout",
                 error=f"CmdStan timed out after {timeout_seconds}s",
+                max_rss_mb=timeout_rss,
             ),
             CmdStanRunMetrics(
                 case_id=case_id,
@@ -487,6 +489,7 @@ def run_cmdstan_baseline(
                 n_draws=0,
                 divergences=None,
                 protocol=protocol,
+                max_rss_mb=timeout_rss,
             ),
         )
     except Exception as exc:

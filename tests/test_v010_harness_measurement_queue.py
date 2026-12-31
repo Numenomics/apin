@@ -329,7 +329,7 @@ def test_turing_baseline_mocked_subprocess_protocol_timing_and_orchestrator(
                     "divergences": 1,
                     "max_treedepth_hits": 2,
                     "max_treedepth_pct": 1.0,
-                    "julia_threads": 2,
+                    "julia_threads": 4,
                 }
             ),
             encoding="utf-8",
@@ -347,7 +347,7 @@ def test_turing_baseline_mocked_subprocess_protocol_timing_and_orchestrator(
         warmup=100,
         samples=50,
         seed=7,
-        cpu_cores_pinned=2,
+        cpu_cores_pinned=4,
         prereqs=fake_prereqs,
     )
     assert sub.status == "ok"
@@ -362,11 +362,11 @@ def test_turing_baseline_mocked_subprocess_protocol_timing_and_orchestrator(
     assert met.divergences == 1
     assert met.max_treedepth_hits == 2
     assert met.max_rss_mb == pytest.approx(312.5)
-    assert "--threads=2" in seen_cmds[0]
+    assert "--threads=4" in seen_cmds[0]
     assert "--startup-file=no" in seen_cmds[0]
     for blas_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         assert seen_envs[0][blas_var] == "1"
-    assert seen_envs[0]["JULIA_NUM_THREADS"] == "2"
+    assert seen_envs[0]["JULIA_NUM_THREADS"] == "4"
 
     # When Julia is unavailable, orchestrator turns TuringUnavailableError into clean status="unavailable".
     monkeypatch.setattr(turing_adapter, "discover_julia_binary", lambda julia_bin=None: None)
@@ -605,3 +605,456 @@ def test_abba_parity_gate_and_cli_smoke(tmp_path: Path) -> None:
     assert doc["summary"]["median_a_ns_per_eval"] > 0.0
     assert doc["summary"]["median_b_ns_per_eval"] > 0.0
     assert doc["max_rss_mb"] is not None and doc["max_rss_mb"] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for R1 P1/P2 audit findings (#3-#6, #8-#12)
+# ---------------------------------------------------------------------------
+
+
+def test_turing_budget_refuses_unmetered_fallback_missing_ledger_and_exhaustion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #3: mandatory budget enforcement, authoritative ledger, and pre-compile prereq check."""
+    stan = tmp_path / "m.stan"
+    data = tmp_path / "d.json"
+    real_so = tmp_path / "m_model.so"
+    meter_so = tmp_path / "libapin_meter.so"
+    stan.write_text("parameters { real x; } model { x ~ std_normal(); }", encoding="utf-8")
+    data.write_text('{"D": 1}', encoding="utf-8")
+    real_so.write_bytes(b"so")
+    meter_so.write_bytes(b"meter")
+
+    fake_prereqs = turing_adapter.TuringPrerequisites(
+        available=True,
+        julia_bin="/usr/bin/julia",
+        julia_version="1.11.2",
+        julia_project=None,
+        packages={"AdvancedHMC": "0.6.3", "LogDensityProblems": "2.1.1"},
+    )
+
+    # 3a. max_evals > 0 with missing meter_so MUST raise MeterUnavailableError (no silent unmetered fallback).
+    with pytest.raises(_meter.MeterUnavailableError, match="requires libapin_meter.so"):
+        turing_adapter.run_turing_baseline(
+            case_id="c",
+            stan_file=stan,
+            data_file=data,
+            real_so=real_so,
+            meter_so=tmp_path / "does_not_exist.so",
+            max_evals=500,
+            prereqs=fake_prereqs,
+        )
+
+    # 3b. Metered run missing counts ledger MUST fail closed (never substitute leapfrog steps).
+    def fake_run_no_ledger(cmd, *, env, capture_output, text, timeout, check):
+        idx = next(i for i, a in enumerate(cmd) if a.endswith("run_turing_nuts.jl"))
+        np.zeros((2, 10, 1), dtype="<f8").tofile(Path(cmd[idx + 3]))
+        Path(cmd[idx + 4]).write_text(
+            json.dumps(
+                {
+                    "dim": 1,
+                    "n_chains": 2,
+                    "n_samples": 10,
+                    "compile_seconds": 0.1,
+                    "sample_seconds": 0.1,
+                    "total_evals": 100,
+                    "divergences": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return rusage_mod.CompletedProcessWithRusage(cmd, 0, "", "", max_rss_mb=50.0)
+
+    monkeypatch.setattr(turing_adapter.subprocess, "run", fake_run_no_ledger)
+    sub_nl, _, draws_nl = turing_adapter.run_turing_baseline(
+        case_id="c",
+        stan_file=stan,
+        data_file=data,
+        real_so=real_so,
+        meter_so=meter_so,
+        max_evals=500,
+        chains=2,
+        warmup=10,
+        samples=10,
+        prereqs=fake_prereqs,
+    )
+    assert sub_nl.status == "crash"
+    assert draws_nl is None
+    assert "missing authoritative apin-meter counts ledger" in (sub_nl.error or "")
+
+    # 3c. Metered run with budget_rejects > 0 MUST report status="invalid" (never "ok").
+    def fake_run_budget_exhausted(cmd, *, env, capture_output, text, timeout, check):
+        idx = next(i for i, a in enumerate(cmd) if a.endswith("run_turing_nuts.jl"))
+        np.zeros((2, 10, 1), dtype="<f8").tofile(Path(cmd[idx + 3]))
+        Path(cmd[idx + 4]).write_text(
+            json.dumps(
+                {
+                    "dim": 1,
+                    "n_chains": 2,
+                    "n_samples": 10,
+                    "compile_seconds": 0.1,
+                    "sample_seconds": 0.1,
+                    "total_evals": 500,
+                    "divergences": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        Path(env["APIN_METER_COUNTS_FILE"]).write_text(
+            json.dumps(
+                {
+                    "log_density_calls": 0,
+                    "log_density_grad_calls": 500,
+                    "grad_equiv_evals": 500,
+                    "total_evals": 500,
+                    "budget_rejects": 17,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return rusage_mod.CompletedProcessWithRusage(cmd, 0, "", "", max_rss_mb=55.0)
+
+    monkeypatch.setattr(turing_adapter.subprocess, "run", fake_run_budget_exhausted)
+    sub_ex, met_ex, _ = turing_adapter.run_turing_baseline(
+        case_id="c",
+        stan_file=stan,
+        data_file=data,
+        real_so=real_so,
+        meter_so=meter_so,
+        max_evals=500,
+        chains=2,
+        warmup=10,
+        samples=10,
+        prereqs=fake_prereqs,
+    )
+    assert sub_ex.status == "invalid"
+    assert "budget_exceeded" in (sub_ex.error or "")
+    assert sub_ex.oracle_counts["budget_rejects"] == 17
+    assert met_ex.evals_source == "apin_meter"
+
+    # 3d. Orchestrator fails fast BEFORE expensive BridgeStan compilation when Julia is missing.
+    compile_called = False
+
+    def fail_if_compiled(_sf: Path):
+        nonlocal compile_called
+        compile_called = True
+        raise AssertionError("_precompiled_real_so must not run when Julia is unavailable")
+
+    monkeypatch.setattr(turing_adapter, "discover_julia_binary", lambda julia_bin=None: None)
+    monkeypatch.setattr(co, "_precompiled_real_so", fail_if_compiled)
+    plan = co.make_plan(("exact_bimodal_2d",), ["turing_nuts"], n_seeds=1, n_draws=40)
+    out = co.run_method_cell(co.Cell(**plan["cells"][0]), plan, tmp_path, (0, None))
+    assert out["status"] == "unavailable"
+    assert compile_called is False
+
+
+def test_turing_chain_seeds_disjoint_and_deterministic() -> None:
+    """P1 #4: adjacent run seeds share 0% chain seeds and are 100% deterministic."""
+    all_seeds: set[int] = set()
+    for run_seed in range(1, 21):
+        s1 = turing_adapter.derive_turing_chain_seeds(run_seed, 4)
+        s2 = turing_adapter.derive_turing_chain_seeds(run_seed, 4)
+        assert s1 == s2
+        assert len(set(s1)) == 4
+        assert all(1 <= v < (1 << 63) for v in s1)
+        assert not (all_seeds & set(s1)), f"overlap detected for run_seed={run_seed}"
+        all_seeds.update(s1)
+    assert len(all_seeds) == 80
+
+
+def test_turing_cold_timing_captures_startup_delay_and_multi_wave_omits_phase_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #5 & P2 #10: cold timing captures startup/import delay; multi-wave omits phase split."""
+    import time
+
+    stan = tmp_path / "m.stan"
+    data = tmp_path / "d.json"
+    real_so = tmp_path / "m_model.so"
+    stan.write_text("parameters { real x; } model { x ~ std_normal(); }", encoding="utf-8")
+    data.write_text('{"D": 1}', encoding="utf-8")
+    real_so.write_bytes(b"so")
+
+    fake_prereqs = turing_adapter.TuringPrerequisites(
+        available=True,
+        julia_bin="/usr/bin/julia",
+        julia_version="1.11.2",
+        julia_project=None,
+        packages={"AdvancedHMC": "0.6.3", "LogDensityProblems": "2.1.1"},
+    )
+
+    def fake_run_delayed(cmd, *, env, capture_output, text, timeout, check):
+        idx = next(i for i, a in enumerate(cmd) if a.endswith("run_turing_nuts.jl"))
+        n_chains = int(cmd[idx + 5])
+        n_samples = int(cmd[idx + 7])
+        chain_seeds_arg = [int(x) for x in cmd[idx + 14].split(",")]
+        assert len(chain_seeds_arg) == n_chains
+        assert tuple(chain_seeds_arg) == turing_adapter.derive_turing_chain_seeds(int(cmd[idx + 8]), n_chains)
+        # Simulate Julia startup + `using AdvancedHMC` delay BEFORE `main()`.
+        time.sleep(0.15)
+        np.zeros((n_chains, n_samples, 1), dtype="<f8").tofile(Path(cmd[idx + 3]))
+        Path(cmd[idx + 4]).write_text(
+            json.dumps(
+                {
+                    "dim": 1,
+                    "n_chains": n_chains,
+                    "n_samples": n_samples,
+                    "compile_seconds": 0.01,
+                    "sample_seconds": 0.02,
+                    "extract_seconds": 0.005,
+                    "warmup_seconds": 0.008,
+                    "sampling_seconds": 0.012,
+                    "total_evals": 100,
+                    "divergences": 0,
+                    "julia_threads": 2,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return rusage_mod.CompletedProcessWithRusage(cmd, 0, "", "", max_rss_mb=120.0)
+
+    monkeypatch.setattr(turing_adapter.subprocess, "run", fake_run_delayed)
+    sub, met, _ = turing_adapter.run_turing_baseline(
+        case_id="c",
+        stan_file=stan,
+        data_file=data,
+        real_so=real_so,
+        meter_so=tmp_path / "no_meter.so",
+        chains=4,
+        warmup=10,
+        samples=10,
+        seed=3,
+        timing_policy="cold",
+        cpu_cores_pinned=2,  # 4 chains on 2 threads => multi-wave!
+        prereqs=fake_prereqs,
+    )
+    assert sub.status == "ok"
+    # Cold compile_seconds & total_seconds must include the 0.15s startup delay.
+    assert met.compile_seconds >= 0.11
+    assert met.total_seconds >= 0.15
+    assert sub.wall_seconds == pytest.approx(met.total_seconds)
+    # Multi-wave (1 < 2 < 4) must omit undercounted warmup/sampling phase split.
+    assert met.warmup_seconds is None
+    assert met.sampling_seconds is None
+
+
+def test_bias_ess_time_to_400_gates_every_seed_not_median_rhat_and_weighted_pareto_k(tmp_path: Path) -> None:
+    """P1 #6: one divergent R-hat (1.40), one None R-hat, or failed Pareto-k MUST return None."""
+    from apin_eval.frontier_stan import _canonical_target
+
+    case = "exact_bimodal_2d"
+    plan = co.make_plan((case,), ["one_bad_rhat", "one_none_rhat", "bad_pareto", "all_good"], n_seeds=3, n_draws=200, n_null=20)
+    shard = {
+        **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
+        "shard": 0,
+        "cells": [c.to_json() for c in co.shard_cells(plan, 0)],
+    }
+
+    def runner(cell: co.Cell, plan_doc: dict, bundle: Path, pair: tuple[int, int | None]) -> dict[str, Any]:
+        data = json.loads((bundle / "data.json").read_text(encoding="utf-8"))
+        a, b = np.asarray(data["A"]), np.asarray(data["b"])
+        rng = np.random.default_rng(500 + cell.seed)
+        u = _canonical_target(cell.case_id).sample_exact(rng, 200)
+        z = np.linalg.solve(a, (u - b).T).T.reshape(2, 100, 2)
+        if cell.method == "one_bad_rhat":
+            if cell.seed == 2:
+                # Seed 2 has shifted chains -> R-hat >> 1.40 while seeds 0 and 1 have R-hat ~ 1.01 (median <= 1.05!)
+                z = z.copy()
+                z[0, :, 0] += 5.0
+                z[1, :, 0] -= 5.0
+            return {"status": "ok", "draws": z, "wall_seconds": 1.0, "evals": 1000, "divergences": 0}
+        if cell.method == "one_none_rhat":
+            if cell.seed == 2:
+                # Distinct constant chains -> R-hat = inf -> serialized as None!
+                z = np.zeros_like(z)
+                z[0, :, :] = 1.0
+                z[1, :, :] = -1.0
+            return {"status": "ok", "draws": z, "wall_seconds": 1.0, "evals": 1000, "divergences": 0}
+        if cell.method == "bad_pareto":
+            # Weighted importance samples: seed 2 has collapsed weights (Pareto k-hat = inf -> converged=False).
+            lw = np.zeros(200, dtype=np.float64)
+            lw[0] = 0.01  # trigger importance_diagnostics path on seeds 0 & 1 (k_hat ~ 0 -> converged=True)
+            if cell.seed == 2:
+                lw = np.full(200, -1000.0, dtype=np.float64)
+                lw[0] = 0.0
+            return {"status": "ok", "draws": z.reshape(200, 2), "log_weights": lw, "wall_seconds": 1.0, "evals": 1000}
+        return {"status": "ok", "draws": z, "wall_seconds": 1.0, "evals": 1000, "divergences": 0}
+
+    res = co.run_worker(shard, tmp_path / "w", method_runner=runner, probe=lambda: 1.0, pairs=[(0, None)])
+    doc = co.collect(plan, [res], max_bytes=None)
+
+    # Confirm median R-hat is indeed <= 1.05 on one_bad_rhat, yet time_to_400_bias_ess_s is still gated to None!
+    bad_rhat_cell = doc["per_case"][case]["one_bad_rhat"]
+    assert bad_rhat_cell["median_max_rhat"] <= 1.05
+    assert max(r for r in bad_rhat_cell["seed_max_rhat"] if r is not None) > 1.40
+    assert bad_rhat_cell["time_to_400_bias_ess_s"] is None
+
+    none_rhat_cell = doc["per_case"][case]["one_none_rhat"]
+    assert None in none_rhat_cell["seed_max_rhat"]
+    assert none_rhat_cell["time_to_400_bias_ess_s"] is None
+
+    bad_pareto_cell = doc["per_case"][case]["bad_pareto"]
+    assert bad_pareto_cell["time_to_400_bias_ess_s"] is None
+
+    good_cell = doc["per_case"][case]["all_good"]
+    assert good_cell["time_to_400_bias_ess_s"] is not None and good_cell["time_to_400_bias_ess_s"] > 0.0
+
+
+def test_rusage_wait4_oserror_propagates_and_never_manufactures_exit_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2 #8: wait4 OSError on a failing child must raise, never return exit code 0."""
+    import errno
+
+    def failing_wait4(_pid: int, _opts: int):
+        raise OSError(errno.EPERM, "injected wait4 failure")
+
+    monkeypatch.setattr(rusage_mod.os, "wait4", failing_wait4)
+    with pytest.raises(OSError, match="injected wait4 failure"):
+        rusage_mod.run_with_rusage([sys.executable, "-c", "raise SystemExit(1)"], timeout=10.0)
+
+
+def test_stanli_inproc_rss_is_none_and_cmdstan_pathfinder_preserve_timeout_rss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 #9: non-isolated in-process stanli omits RSS; CmdStan & Pathfinder keep timeout RSS."""
+    from apin_eval.baselines import stanli as stanli_mod
+
+    stan = tmp_path / "m.stan"
+    stan.write_text("parameters { real x; } model { x ~ std_normal(); }", encoding="utf-8")
+
+    # 9a. In-process stanli run must NOT report lifetime host/children peak RSS.
+    stats = np.zeros((2, 14, 7))
+    stats[:, :, 4] = 3
+    fake_fit = SimpleNamespace(
+        names=["x"],
+        draws=lambda: np.zeros((2, 14, 1)),
+        sampler_stats=stats,
+        warmup_seconds=np.array([0.05, 0.05]),
+        sampling_seconds=np.array([0.05, 0.05]),
+        max_treedepth_hits=np.array([0, 0]),
+    )
+    fake_stanli = SimpleNamespace(
+        __version__="0.45.0",
+        Model=lambda **kw: SimpleNamespace(sample=lambda **skw: fake_fit),
+    )
+    sub_s, met_s = stanli_mod.run_stanli_baseline(
+        case_id="c",
+        stan_file=stan,
+        chains=2,
+        warmup=4,
+        samples=10,
+        timing_policy="warm",
+        stanli_module=fake_stanli,
+    )
+    assert sub_s.status == "ok"
+    assert sub_s.max_rss_mb is None
+    assert met_s.max_rss_mb is None
+
+    # 9b. CmdStan & Pathfinder preserve max_rss_mb attached to TimeoutExpired.
+    exe = tmp_path / "m"
+    exe.write_text("", encoding="utf-8")
+
+    def timeout_with_rss(cmd, *, env=None, timeout=None):
+        exc = subprocess.TimeoutExpired(cmd=cmd, timeout=timeout or 1.0)
+        exc.max_rss_mb = 217.5  # type: ignore[attr-defined]
+        raise exc
+
+    monkeypatch.setattr(cmdstan, "run_process_group", timeout_with_rss)
+    sub_cs, met_cs = cmdstan.run_cmdstan_baseline(
+        case_id="c", stan_file=stan, prebuilt_binary=exe, timing_policy="warm"
+    )
+    assert sub_cs.status == "timeout"
+    assert sub_cs.max_rss_mb == pytest.approx(217.5)
+    assert met_cs.max_rss_mb == pytest.approx(217.5)
+
+    monkeypatch.setattr(cmdstan_pathfinder_adapter, "run_process_group", timeout_with_rss)
+    sub_pf, met_pf = cmdstan_pathfinder_adapter.run_cmdstan_pathfinder(
+        case_id="c", stan_file=stan, prebuilt_binary=exe, timing_policy="warm"
+    )
+    assert sub_pf.status == "timeout"
+    assert sub_pf.max_rss_mb == pytest.approx(217.5)
+    assert met_pf.max_rss_mb == pytest.approx(217.5)
+
+
+def test_stan_toolchain_read_only_and_symlinked_make_local_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 #11: read-only tuned stock still copies to writable cache; symlinked make/local never mutated."""
+    import os
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    # 11a. External symlink target for make/local must NEVER be mutated.
+    ext_cfg = tmp_path / "external_shared_local.mk"
+    ext_cfg.write_text("CXX=clang++\n", encoding="utf-8")
+    stock_sym = tmp_path / "cmdstan-sym"
+    (stock_sym / "make").mkdir(parents=True)
+    (stock_sym / "makefile").write_text("all:\n", encoding="utf-8")
+    (stock_sym / "make" / "local").symlink_to(ext_cfg)
+
+    tuned_sym = stan_toolchain.tuned_tree(stock_sym)
+    assert tuned_sym != stock_sym
+    assert not (tuned_sym / "make" / "local").is_symlink()
+    assert stan_toolchain.audit_stan_build_flags(tuned_sym)["ok"] is True
+    assert ext_cfg.read_text(encoding="utf-8") == "CXX=clang++\n"
+
+    # 11b. Read-only stock install that already contains MAKE_LOCAL must STILL copy to writable cache.
+    stock_ro = tmp_path / "cmdstan-readonly"
+    (stock_ro / "make").mkdir(parents=True)
+    (stock_ro / "makefile").write_text("all:\n", encoding="utf-8")
+    (stock_ro / "make" / "local").write_text(stan_toolchain.MAKE_LOCAL, encoding="utf-8")
+    os.chmod(stock_ro / "make" / "local", 0o444)
+    os.chmod(stock_ro / "make", 0o555)
+    os.chmod(stock_ro, 0o555)
+    try:
+        tuned_ro = stan_toolchain.tuned_tree(stock_ro)
+        assert tuned_ro != stock_ro
+        assert os.access(tuned_ro, os.W_OK)
+        assert os.access(tuned_ro / "make" / "local", os.W_OK)
+        assert stan_toolchain.audit_stan_build_flags(tuned_ro)["ok"] is True
+        # Cached writable copy is idempotent on repeat calls.
+        assert stan_toolchain.tuned_tree(tuned_ro) == tuned_ro
+    finally:
+        os.chmod(stock_ro, 0o755)
+        os.chmod(stock_ro / "make", 0o755)
+        os.chmod(stock_ro / "make" / "local", 0o644)
+
+
+def test_abba_batch_parity_shape_and_nonfinite_checksum_validation() -> None:
+    """P2 #12: validate gradient shapes, eval_batch vs eval_grad parity, and finite checksums."""
+    # 12a. Wrong gradient shape rejected cleanly.
+    good = abba_bench.CallableGradEvaluator("good", lambda x: (-0.5 * float(x @ x), -x), dim=3)
+    bad_shape = abba_bench.CallableGradEvaluator("bad_shape", lambda x: (-0.5 * float(x @ x), np.zeros(4)), dim=3)
+    with pytest.raises(ValueError, match="gradient shape mismatch"):
+        abba_bench.check_grad_parity(good, bad_shape)
+
+    # 12b. eval_batch mismatching eval_grad fails parity gate outside timed loop.
+    class LyingBatchEval:
+        name = "lying_batch"
+        dim = 3
+
+        def eval_grad(self, theta: np.ndarray) -> tuple[float, np.ndarray]:
+            return -0.5 * float(theta @ theta), -theta
+
+        def eval_batch(self, thetas: np.ndarray) -> float:
+            return 0.0  # skips computation!
+
+        def close(self) -> None:
+            return None
+
+    rep = abba_bench.check_grad_parity(good, LyingBatchEval())
+    assert rep.batch_parity_passed is False
+    assert rep.passed is False
+    with pytest.raises(ValueError, match="ABBA parity check failed"):
+        abba_bench.run_abba_grad_benchmark(good, LyingBatchEval(), n_blocks=2, iters_per_slot=5, warmup_iters=0)
+
+    # 12c. Non-finite checksum during timed slot raises ValueError even with require_parity=False.
+    class NanBatchEval(LyingBatchEval):
+        name = "nan_batch"
+
+        def eval_batch(self, thetas: np.ndarray) -> float:
+            return math.nan
+
+    with pytest.raises(ValueError, match="non-finite batch checksum"):
+        abba_bench.run_abba_grad_benchmark(
+            good, NanBatchEval(), n_blocks=1, iters_per_slot=4, warmup_iters=0, require_parity=False
+        )

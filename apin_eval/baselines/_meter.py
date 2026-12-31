@@ -26,12 +26,15 @@ The proxy finds the real model library in one of three ways:
 3. an envelope passed as the model data string:
    `{"__apin_real_so": "<path>", "__apin_real_data": <data JSON string or object>}`.
 
-Counters live in the shared object's statics. `dlopen` of the same file returns the same handle,
-so `ApinMeter(path).counts()` reads the counts of the sampler that loaded `path` in this process.
-A sampler in a child process (`numenomics-worker`) has its own copy of the statics: configure it
-with `APIN_METER_REAL_SO` / `APIN_METER_MAX_EVALS` and pass a per-run `APIN_METER_COUNTS_FILE`
-in the child's environment so `libapin_meter.so` atomically flushes ground-truth counters on
-model destruction and process exit (see `numenomics_adapter`).
+Counters live in per-thread 128-byte cache-line-isolated shards inside the shared object
+(C-ABI v2, `apin_meter_abi_version() == 2`). `dlopen` of the same file returns the same handle,
+so `ApinMeter(path).counts()` / `ledger()` reads the synchronized ground-truth counts of the
+sampler that loaded `path` in this process (never read raw `BS_METER_*` statics directly without
+calling `apin_meter_sync_counts()` or a getter). A sampler in a child process (`numenomics-worker`)
+has its own copy of the statics: configure it with `APIN_METER_REAL_SO` / `APIN_METER_MAX_EVALS`
+and pass a per-run `APIN_METER_COUNTS_FILE` in the child's environment so `libapin_meter.so`
+atomically flushes ground-truth counters on model destruction and process exit (see
+`numenomics_adapter`).
 """
 
 from __future__ import annotations

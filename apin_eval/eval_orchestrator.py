@@ -1559,7 +1559,7 @@ def _run_peer_cell_cli(req_file: Path, out_dir: Path) -> int:
         else:
             raw = {"status": "crash", "error": f"{type(exc).__name__}: {exc}"[:500]}
 
-    proc_rss = current_process_max_rss_mb()
+    proc_rss = current_process_max_rss_mb(include_children=True)
     prev_rss = valid_rss_mb(raw.get("max_rss_mb"))
     if proc_rss is not None:
         raw["max_rss_mb"] = max(proc_rss, prev_rss) if prev_rss is not None else proc_rss
@@ -2363,7 +2363,16 @@ def _run_peer(
             clock=clock,
         )
     if m == "turing_nuts":
-        from .baselines.turing_adapter import run_turing_metered_stan
+        from .baselines.turing_adapter import (
+            TuringUnavailableError,
+            check_turing_prerequisites,
+            run_turing_metered_stan,
+        )
+
+        # Fail fast BEFORE expensive BridgeStan compilation when Julia/AdvancedHMC is unavailable.
+        pr = check_turing_prerequisites()
+        if not pr.available or not pr.julia_bin:
+            raise TuringUnavailableError(pr.reason or "Turing.jl / AdvancedHMC prerequisites not met")
 
         real_so, so_compile_s = _precompiled_real_so(stan_file)
         eff_so_compile_s = so_compile_s if charge_cached_compile else 0.0
@@ -3657,6 +3666,8 @@ def collect(
             if any(v is not None for v in vals):
                 per_cell[cid][m][f"seed_{field}"] = vals
                 per_cell[cid][m][f"median_{field}"] = float(np.median([v for v in vals if v is not None]))
+        if any("converged" in r for r in avail_sorted):
+            per_cell[cid][m]["seed_converged"] = [r.get("converged") for r in avail_sorted]
         rss_vals = [float(r["max_rss_mb"]) if r.get("max_rss_mb") is not None else None for r in avail_sorted]
         if any(v is not None for v in rss_vals):
             fin_rss = [v for v in rss_vals if v is not None]
@@ -3739,22 +3750,65 @@ def collect(
             per_cell[cid][m]["median_compile_s"] = float(np.median(compile_s))
     if block_split_ref:
         _score_blocks(plan, refs, groups, per_cell)
-    from .diagnostics import compute_time_to_400_bias_ess
+    from .diagnostics import RHAT_CONVERGENCE_THRESHOLD, compute_time_to_400_bias_ess
     from .friends_targets import functional_bnn_score_summary, is_friends_bnn
     from .open_ended import suite_cell_open_score
 
+    def _bias_ess_seed_convergence_gate(cell_rows: Sequence[Mapping[str, Any]], expected_n: int) -> tuple[bool, float | None]:
+        """Require EVERY seed to be `ok` and converged (no divergent/non-finite R-hat or failed Pareto-k)."""
+        if not cell_rows or len(cell_rows) < expected_n:
+            return False, None
+        has_any_conv = any(r.get("converged") is not None for r in cell_rows)
+        has_any_rhat = any("max_rhat" in r for r in cell_rows)
+        has_any_pareto = any("pareto_k" in r for r in cell_rows)
+        worst_rhat: float | None = None
+        for r in cell_rows:
+            if r.get("status") != "ok":
+                return False, None
+            conv = r.get("converged")
+            if conv is False:
+                return False, None
+            if has_any_conv and conv is not True:
+                return False, None
+            if has_any_rhat:
+                rh = r.get("max_rhat")
+                if (
+                    rh is None
+                    or isinstance(rh, bool)
+                    or not isinstance(rh, (int, float))
+                    or not math.isfinite(float(rh))
+                    or float(rh) > RHAT_CONVERGENCE_THRESHOLD
+                ):
+                    return False, None
+                worst_rhat = float(rh) if worst_rhat is None else max(worst_rhat, float(rh))
+            if has_any_pareto:
+                pk = r.get("pareto_k")
+                if (
+                    pk is None
+                    or isinstance(pk, bool)
+                    or not isinstance(pk, (int, float))
+                    or not math.isfinite(float(pk))
+                    or float(pk) > 0.5
+                ):
+                    return False, None
+        return True, worst_rhat
+
     rankings = {}
     for cid, ms in per_cell.items():
-        for cell in ms.values():
+        for m_name, cell in ms.items():
             if sum(cell["status"].get(s, 0) for s in _NON_APPLICABLE_STATUSES) != cell["n"]:
                 b_obj = cell.get("bias_ess")
                 b_val = b_obj.get("bias_ess") if isinstance(b_obj, Mapping) else None
-                all_seeds_ok = cell.get("status") == {"ok": cell["n"]}
+                cell_avail = [r for r in groups[(cid, m_name)] if r["status"] not in _NON_APPLICABLE_STATUSES]
+                expected_n = max(int(cell["n"]), int(plan.get("n_seeds") or 0))
+                all_seeds_ok = cell.get("status") == {"ok": cell["n"]} and len(cell_avail) >= expected_n
+                seeds_converged, worst_rhat = _bias_ess_seed_convergence_gate(cell_avail, expected_n)
                 cell["time_to_400_bias_ess_s"] = compute_time_to_400_bias_ess(
                     bias_ess=b_val,
                     wall_seconds=cell.get("median_wall_s"),
                     sampling_seconds=cell.get("median_sampling_s", cell.get("median_sample_s")),
-                    max_rhat=cell.get("median_max_rhat"),
+                    converged=seeds_converged,
+                    max_rhat=worst_rhat,
                     status="ok" if all_seeds_ok else "failed",
                 )
                 if is_friends_bnn(cid):

@@ -150,11 +150,22 @@ def run_cmdstan_pathfinder(
         sub = RunSubmission(case_id, method_id, int(run_id), float(wall), "ok", draws=draws, lp=lp, max_rss_mb=run_rss_mb)
         eff_paths = 4 if num_paths is None else int(num_paths)
         return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, eff_paths, int(draws.shape[0]), protocol, max_rss_mb=run_rss_mb)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         total = time.perf_counter() - t0
+        timeout_rss = valid_rss_mb(getattr(exc, "max_rss_mb", None))
         eff_paths = 4 if num_paths is None else int(num_paths)
-        sub = RunSubmission(case_id, method_id, int(run_id), float(total), "timeout", error=f"pathfinder timed out after {timeout_seconds}s")
-        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, eff_paths, 0, protocol)
+        sub = RunSubmission(
+            case_id,
+            method_id,
+            int(run_id),
+            float(total),
+            "timeout",
+            error=f"pathfinder timed out after {timeout_seconds}s",
+            max_rss_mb=timeout_rss,
+        )
+        return sub, PathfinderRunMetrics(
+            case_id, compile_s, run_s, total, eff_paths, 0, protocol, max_rss_mb=timeout_rss
+        )
     except Exception as exc:
         total = time.perf_counter() - t0
         eff_paths = 4 if num_paths is None else int(num_paths)

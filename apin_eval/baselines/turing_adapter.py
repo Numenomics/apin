@@ -31,13 +31,40 @@ import numpy as np
 from ..contracts import RunSubmission
 from ..rusage import run_with_rusage, valid_rss_mb
 from . import BaselineProtocolMetadata, TimingPolicy, cpu_pin_env
-from ._meter import compile_real_model, default_meter_path, envelope_json, read_data
+from ._meter import MeterUnavailableError, compile_real_model, default_meter_path, envelope_json, read_data
 from .numenomics_adapter import _read_meter_counts_ledger
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 TURING_REQUIRED_PACKAGES: tuple[str, ...] = ("AdvancedHMC", "LogDensityProblems")
 TURING_OPTIONAL_PACKAGES: tuple[str, ...] = ("Turing",)
+
+_MASK64 = (1 << 64) - 1
+_MASK63 = (1 << 63) - 1
+
+
+def _splitmix64(x: int) -> int:
+    z = (x + 0x9E3779B97F4A7C15) & _MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return (z ^ (z >> 31)) & _MASK64
+
+
+def derive_turing_chain_seeds(run_seed: int, n_chains: int) -> tuple[int, ...]:
+    """Derive independent, deterministic positive 63-bit per-chain seeds via SplitMix64.
+
+    Avoids adjacent-run seed collisions (e.g. `seed + c - 1` where run_seed=1 and run_seed=2
+    would share 75% of chain seeds) while remaining 100% deterministic for `(run_seed, c)`.
+    """
+    n = max(1, int(n_chains))
+    base = int(run_seed) & _MASK64
+    seeds: list[int] = []
+    for c in range(n):
+        mixed = _splitmix64((base ^ ((c + 1) * 0xD6E8FEB86659FD93)) & _MASK64)
+        mixed = _splitmix64((mixed ^ (base * 0xA0761D6478BD642F + c)) & _MASK64)
+        val = (mixed & _MASK63) or 1
+        seeds.append(int(val))
+    return tuple(seeds)
 
 
 class TuringUnavailableError(RuntimeError):
@@ -477,14 +504,18 @@ function main()
     max_depth = parse(Int, ARGS[11])
     init_radius = parse(Float64, ARGS[12])
     reset_meter = ARGS[13] == "1"
+    chain_seeds = [parse(Int, s) for s in split(ARGS[14], ",") if !isempty(strip(s))]
+    if length(chain_seeds) != n_chains
+        error("chain_seeds length $(length(chain_seeds)) != n_chains $n_chains")
+    end
 
     data_str = isfile(data_file) ? read(data_file, String) : ""
-    model = bs_construct(lib_path, data_str, UInt32(seed))
+    model = bs_construct(lib_path, data_str, UInt32(seed & 0xffffffff))
     prob = BridgeStanProblem(model)
     d = model.dim
 
     # Tiny untimed JIT precompile pass (excluded from warmup/sampling wall time)
-    _ = _run_single_chain(prob, seed + 999_999, 2, 2, metric_name, target_accept, min(max_depth, 3), init_radius)
+    _ = _run_single_chain(prob, chain_seeds[1] ⊻ 0x517cc1b727220a95, 2, 2, metric_name, target_accept, min(max_depth, 3), init_radius)
 
     # Reset apin-meter counters after JIT precompile so precompile evals are not charged to sampling
     if reset_meter
@@ -500,20 +531,21 @@ function main()
     if Threads.nthreads() > 1 && n_chains > 1
         Threads.@threads for c in 1:n_chains
             results[c] = _run_single_chain(
-                prob, seed + c - 1, n_warmup, n_samples,
+                prob, chain_seeds[c], n_warmup, n_samples,
                 metric_name, target_accept, max_depth, init_radius
             )
         end
     else
         for c in 1:n_chains
             results[c] = _run_single_chain(
-                prob, seed + c - 1, n_warmup, n_samples,
+                prob, chain_seeds[c], n_warmup, n_samples,
                 metric_name, target_accept, max_depth, init_radius
             )
         end
     end
     sample_s = (time_ns() - t_sample_0) * 1e-9
 
+    t_extract_0 = time_ns()
     # Write flat C-order float64 (n_chains, n_samples, dim)
     open(out_draws, "w") do io
         for c in 1:n_chains
@@ -527,10 +559,22 @@ function main()
     end
 
     bs_destroy!(model)
+    extract_s = (time_ns() - t_extract_0) * 1e-9
 
-    parallel = Threads.nthreads() > 1 && n_chains > 1
-    warmup_s = parallel ? maximum(r.warmup_s for r in results) : sum(r.warmup_s for r in results)
-    sampling_s = parallel ? maximum(r.sampling_s for r in results) : sum(r.sampling_s for r in results)
+    # Phase timing aggregation:
+    # - serial (nthreads == 1): exact sum across chains
+    # - single parallel wave (nthreads >= n_chains): max across concurrent chains
+    # - multi-wave (1 < nthreads < n_chains): omit split (null) rather than undercounting
+    if Threads.nthreads() <= 1 || n_chains == 1
+        warmup_s = sum(r.warmup_s for r in results)
+        sampling_s = sum(r.sampling_s for r in results)
+    elseif Threads.nthreads() >= n_chains
+        warmup_s = maximum(r.warmup_s for r in results)
+        sampling_s = maximum(r.sampling_s for r in results)
+    else
+        warmup_s = nothing
+        sampling_s = nothing
+    end
     warmup_evals = sum(r.warmup_evals for r in results)
     sampling_evals = sum(r.sampling_evals for r in results)
     divs = sum(r.divs for r in results)
@@ -544,6 +588,7 @@ function main()
         "n_samples" => n_samples,
         "compile_seconds" => compile_s,
         "sample_seconds" => sample_s,
+        "extract_seconds" => extract_s,
         "warmup_seconds" => warmup_s,
         "sampling_seconds" => sampling_s,
         "warmup_evals" => warmup_evals,
@@ -650,6 +695,12 @@ def run_turing_baseline(
         if cand.is_file():
             resolved_meter = cand.resolve()
 
+    if int(max_evals) > 0 and resolved_meter is None:
+        raise MeterUnavailableError(
+            f"Turing.jl evaluation budget max_evals={int(max_evals)} requires libapin_meter.so "
+            "(build with `cargo build --release -p apin-meter`); refusing unmetered fallback"
+        )
+
     env = os.environ.copy()
     env.update(cpu_pin_env(cpu_cores_pinned, stan_threads=(int(cpu_cores_pinned) > 1)))
     # Keep nested BLAS/OpenMP single-threaded to avoid N x N oversubscription across Julia threads.
@@ -687,6 +738,9 @@ def run_turing_baseline(
         data_payload_file = tmp_dir / "payload.json"
         data_payload_file.write_text(data_payload, encoding="utf-8")
 
+        chain_seeds = derive_turing_chain_seeds(int(seed), int(chains))
+        chain_seeds_csv = ",".join(str(s) for s in chain_seeds)
+
         cmd = [str(pr.julia_bin), "--startup-file=no", f"--threads={julia_threads}"]
         if pr.julia_project:
             cmd.append(f"--project={pr.julia_project}")
@@ -706,6 +760,7 @@ def run_turing_baseline(
                 str(int(max_treedepth)),
                 f"{float(init_radius):g}",
                 reset_flag,
+                chain_seeds_csv,
             ]
         )
 
@@ -797,23 +852,69 @@ def run_turing_baseline(
 
         jit_compile_s = float(meta.get("compile_seconds") or 0.0)
         sample_s = float(meta.get("sample_seconds") or 0.0)
+        extract_s = max(0.0, float(meta.get("extract_seconds") or 0.0))
         if sample_s <= 0.0:
-            sample_s = max(0.0, proc_wall_s - jit_compile_s)
-        total_compile_s = float(so_compile_s + jit_compile_s)
-        total_s = float(total_compile_s + sample_s)
+            sample_s = max(0.0, proc_wall_s - jit_compile_s - extract_s)
+        # Reconcile cold overhead against parent-measured subprocess wall time so Julia process
+        # startup + `using AdvancedHMC, LogDensityProblems` imports before `main()` are never
+        # omitted from `compile_seconds` or `total_seconds`.
+        startup_plus_jit_s = max(jit_compile_s, max(0.0, proc_wall_s - sample_s - extract_s))
+        total_compile_s = float(so_compile_s + startup_plus_jit_s)
+        total_s = float(max(total_compile_s + sample_s + extract_s, so_compile_s + proc_wall_s))
         wall_s = total_s if timing_policy == "cold" else sample_s
 
         meter_ledger = _read_meter_counts_ledger(counts_file) if resolved_meter is not None else None
-        if meter_ledger is not None:
+        budget_exceeded = False
+        if resolved_meter is not None:
+            if meter_ledger is None:
+                return (
+                    RunSubmission(
+                        case_id=case_id,
+                        method_id=method_id,
+                        run_id=int(run_id),
+                        wall_seconds=float(wall_s),
+                        status="crash",
+                        error="Turing.jl metered run missing authoritative apin-meter counts ledger",
+                        max_rss_mb=run_rss_mb,
+                    ),
+                    TuringRunMetrics(
+                        case_id=case_id,
+                        compile_seconds=total_compile_s,
+                        sample_seconds=float(sample_s),
+                        total_seconds=float(total_s),
+                        n_chains=int(chains),
+                        n_draws=0,
+                        divergences=None,
+                        protocol=protocol,
+                        max_rss_mb=run_rss_mb,
+                        evals_source="apin_meter",
+                    ),
+                    None,
+                )
             grad_evals = int(meter_ledger.get("grad_equiv_evals", meter_ledger.get("log_density_grad_calls", 0)))
             density_evals = int(meter_ledger.get("log_density_calls", 0))
             total_evals = int(meter_ledger.get("total_evals", grad_evals + density_evals))
+            budget_exceeded = int(meter_ledger.get("budget_rejects", 0)) > 0
             evals_source = "apin_meter"
         else:
             total_evals = int(meta.get("total_evals") or 0)
             grad_evals = total_evals
             density_evals = 0
             evals_source = "sampler_steps"
+
+        # Multi-wave guard (1 < julia_threads < chains): omit undercounted max-chain phase split.
+        observed_threads = int(meta.get("julia_threads") or julia_threads)
+        multi_wave = 1 < observed_threads < int(chains)
+        warmup_phase_s = (
+            None
+            if multi_wave or meta.get("warmup_seconds") is None
+            else float(meta["warmup_seconds"])
+        )
+        sampling_phase_s = (
+            None
+            if multi_wave or meta.get("sampling_seconds") is None
+            else float(meta["sampling_seconds"])
+        )
 
         divs = int(meta["divergences"]) if meta.get("divergences") is not None else None
         td_hits = int(meta["max_treedepth_hits"]) if meta.get("max_treedepth_hits") is not None else None
@@ -827,17 +928,20 @@ def run_turing_baseline(
             oracle_counts["log_density_gradient"] = grad_evals
         if density_evals > 0:
             oracle_counts["log_density"] = density_evals
+        if meter_ledger is not None and "budget_rejects" in meter_ledger:
+            oracle_counts["budget_rejects"] = int(meter_ledger["budget_rejects"])
 
         sub = RunSubmission(
             case_id=case_id,
             method_id=method_id,
             run_id=int(run_id),
             wall_seconds=float(wall_s),
-            status="ok",
+            status="invalid" if budget_exceeded else "ok",
             draws=draws_2d,
             log_weights=None,
             lp=None,
             oracle_counts=oracle_counts,
+            error="budget_exceeded: meter refused evaluations past max_evals" if budget_exceeded else None,
             chains=draws_3d,
             max_rss_mb=run_rss_mb,
         )
@@ -853,8 +957,8 @@ def run_turing_baseline(
             total_evals=total_evals,
             grad_evals=grad_evals,
             density_evals=density_evals,
-            warmup_seconds=float(meta["warmup_seconds"]) if meta.get("warmup_seconds") is not None else None,
-            sampling_seconds=float(meta["sampling_seconds"]) if meta.get("sampling_seconds") is not None else None,
+            warmup_seconds=warmup_phase_s,
+            sampling_seconds=sampling_phase_s,
             warmup_evals=int(meta["warmup_evals"]) if meta.get("warmup_evals") is not None else None,
             sampling_evals=int(meta["sampling_evals"]) if meta.get("sampling_evals") is not None else None,
             max_treedepth_hits=td_hits,
@@ -951,6 +1055,7 @@ __all__ = [
     "TuringRunMetrics",
     "TuringUnavailableError",
     "check_turing_prerequisites",
+    "derive_turing_chain_seeds",
     "discover_julia_binary",
     "is_turing_available",
     "resolve_julia_project",
