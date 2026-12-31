@@ -21,6 +21,8 @@ from typing import Sequence
 import numpy as np
 
 from ..contracts import RunSubmission
+from ..rusage import valid_rss_mb
+from ..stan_toolchain import CXX_OPTIM_FLAGS, CXX_OPTIM_LEVEL, STANC_ARGS, tuned_tree
 from . import BaselineProtocolMetadata, TimingPolicy, cpu_pin_env
 from .cmdstan import CmdStanUnavailableError, cmdstan_version_and_sha, discover_cmdstan_path, run_process_group
 
@@ -37,6 +39,7 @@ class PathfinderRunMetrics:
     num_paths: int
     n_draws: int
     protocol: BaselineProtocolMetadata
+    max_rss_mb: float | None = None
 
 
 def parse_pathfinder_csv(text: str, param_names: Sequence[str] | None = None) -> tuple[np.ndarray, list[str], np.ndarray | None]:
@@ -73,6 +76,7 @@ def run_cmdstan_pathfinder(
     cmdstan_path: str | Path | None = None,
     prebuilt_binary: str | Path | None = None,
     timeout_seconds: float = 300.0,
+    use_tuned_tree: bool = True,
 ) -> tuple[RunSubmission, PathfinderRunMetrics]:
     """Run CmdStan multi-path Pathfinder as a whitebox peer."""
     ver, sha = cmdstan_version_and_sha(cmdstan_path)
@@ -85,7 +89,11 @@ def run_cmdstan_pathfinder(
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile="cpu-1" if cpu_cores_pinned == 1 else "cpu-N",
         parent_clock_used=True,
-        extra=(("num_paths", "default" if num_paths is None else str(int(num_paths))),),
+        extra=(
+            ("num_paths", "default" if num_paths is None else str(int(num_paths))),
+            ("stanc_flags", " ".join(STANC_ARGS) if use_tuned_tree else "stock"),
+            ("cxx_optim", f"-O{CXX_OPTIM_LEVEL} {CXX_OPTIM_FLAGS}" if use_tuned_tree else "stock"),
+        ),
     )
     root = discover_cmdstan_path(cmdstan_path)
     if root is None and prebuilt_binary is None:
@@ -102,12 +110,13 @@ def run_cmdstan_pathfinder(
                 exe = Path(prebuilt_binary).resolve()
             else:
                 assert root is not None
+                build_root = tuned_tree(root) if use_tuned_tree else root
                 src = Path(stan_file).resolve()
                 local = tdir / src.name
                 local.write_bytes(src.read_bytes())
                 exe = local.with_suffix("")
                 tc = time.perf_counter()
-                cmd = ["make", "-C", str(root), str(exe)]
+                cmd = ["make", "-C", str(build_root), str(exe)]
                 if cpu_cores_pinned > 1:
                     cmd.append("STAN_THREADS=true")
                 build = run_process_group(cmd, env=env, timeout=timeout_seconds)
@@ -132,19 +141,31 @@ def run_cmdstan_pathfinder(
             tr = time.perf_counter()
             res = run_process_group(run_cmd, env=env, timeout=timeout_seconds)
             run_s = time.perf_counter() - tr
+            run_rss_mb = valid_rss_mb(getattr(res, "max_rss_mb", None))
             if res.returncode != 0:
                 raise RuntimeError(f"CmdStan pathfinder failed: {res.stderr[-800:]}")
             draws, _, lp = parse_pathfinder_csv(out.read_text(encoding="utf-8"), param_names)
         total = time.perf_counter() - t0
         wall = total if timing_policy == "cold" else run_s
-        sub = RunSubmission(case_id, method_id, int(run_id), float(wall), "ok", draws=draws, lp=lp)
+        sub = RunSubmission(case_id, method_id, int(run_id), float(wall), "ok", draws=draws, lp=lp, max_rss_mb=run_rss_mb)
         eff_paths = 4 if num_paths is None else int(num_paths)
-        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, eff_paths, int(draws.shape[0]), protocol)
-    except subprocess.TimeoutExpired:
+        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, eff_paths, int(draws.shape[0]), protocol, max_rss_mb=run_rss_mb)
+    except subprocess.TimeoutExpired as exc:
         total = time.perf_counter() - t0
+        timeout_rss = valid_rss_mb(getattr(exc, "max_rss_mb", None))
         eff_paths = 4 if num_paths is None else int(num_paths)
-        sub = RunSubmission(case_id, method_id, int(run_id), float(total), "timeout", error=f"pathfinder timed out after {timeout_seconds}s")
-        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, eff_paths, 0, protocol)
+        sub = RunSubmission(
+            case_id,
+            method_id,
+            int(run_id),
+            float(total),
+            "timeout",
+            error=f"pathfinder timed out after {timeout_seconds}s",
+            max_rss_mb=timeout_rss,
+        )
+        return sub, PathfinderRunMetrics(
+            case_id, compile_s, run_s, total, eff_paths, 0, protocol, max_rss_mb=timeout_rss
+        )
     except Exception as exc:
         total = time.perf_counter() - t0
         eff_paths = 4 if num_paths is None else int(num_paths)

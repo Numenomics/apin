@@ -24,7 +24,10 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from ..contracts import RunSubmission
+from ..rusage import run_with_rusage, valid_rss_mb
 from . import BaselineProtocolMetadata, TimingPolicy, cpu_pin_env
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 class StanliUnavailableError(RuntimeError):
@@ -154,6 +157,7 @@ class StanliRunMetrics:
     warmup_evals: int | None = None
     sampling_evals: int | None = None
     max_treedepth_pct: float | None = None
+    max_rss_mb: float | None = None
 
 
 def extract_aligned_draws(
@@ -279,6 +283,7 @@ def _run_stanli_cold_subprocess(
             "    'total_evals': phase['total_evals'],\n"
             "    'divergences': phase['divergences'],\n"
             "    'max_treedepth_hits': phase['max_treedepth_hits'],\n"
+            "    'max_rss_mb': __import__('apin_eval.rusage', fromlist=['current_process_max_rss_mb']).current_process_max_rss_mb(include_children=True),\n"
             "    'stanli_version': str(getattr(stanli, '__version__', 'unknown')),\n"
             "}))\n"
         )
@@ -286,14 +291,18 @@ def _run_stanli_cold_subprocess(
         # Parent wall-clock timer starts BEFORE subprocess launch & BEFORE `import stanli`.
         t_parent_0 = time.perf_counter()
         try:
-            res = subprocess.run(
-                [sys.executable, "-c", child_code, str(cfg_path)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-            )
+            child_cmd = [sys.executable, "-c", child_code, str(cfg_path)]
+            if subprocess.run is _ORIG_SUBPROCESS_RUN:
+                res = run_with_rusage(child_cmd, env=env, timeout=timeout_seconds, start_new_session=True)
+            else:
+                res = subprocess.run(
+                    child_cmd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
             parent_wall = time.perf_counter() - t_parent_0
             if res.returncode != 0 or not out_meta.is_file() or not out_npz.is_file():
                 proto = BaselineProtocolMetadata(
@@ -352,6 +361,10 @@ def _run_stanli_cold_subprocess(
                 if (td_hits is not None and int(draws.shape[0]) > 0)
                 else None
             )
+            child_rss = valid_rss_mb(meta.get("max_rss_mb"))
+            wait_rss = valid_rss_mb(getattr(res, "max_rss_mb", None))
+            rss_vals = [v for v in (child_rss, wait_rss) if v is not None]
+            run_rss_mb = max(rss_vals) if rss_vals else None
             return (
                 RunSubmission(
                     case_id=case_id,
@@ -363,6 +376,7 @@ def _run_stanli_cold_subprocess(
                     log_weights=None,
                     lp=lp,
                     oracle_counts={"log_density_gradient": total_evals} if total_evals > 0 else None,
+                    max_rss_mb=run_rss_mb,
                 ),
                 StanliRunMetrics(
                     case_id=case_id,
@@ -385,6 +399,7 @@ def _run_stanli_cold_subprocess(
                     warmup_evals=(int(meta["warmup_evals"]) if meta.get("warmup_evals") is not None else None),
                     sampling_evals=(int(meta["sampling_evals"]) if meta.get("sampling_evals") is not None else None),
                     max_treedepth_pct=td_pct,
+                    max_rss_mb=run_rss_mb,
                 ),
             )
         except subprocess.TimeoutExpired:
@@ -536,6 +551,9 @@ def run_stanli_baseline(
         extract_plus_sample_s = time.perf_counter() - t_s0
 
         wall_s = total_s if charge_compile_in_wall else extract_plus_sample_s
+        # Non-isolated in-process runs share the host process lifetime high-water mark;
+        # leave max_rss_mb unmeasured (None) instead of attributing prior host/child RSS.
+        inproc_rss_mb: float | None = None
         sub = RunSubmission(
             case_id=case_id,
             method_id=method_id,
@@ -546,6 +564,7 @@ def run_stanli_baseline(
             log_weights=None,
             lp=lp,
             oracle_counts={"log_density_gradient": phase["total_evals"]} if phase["total_evals"] > 0 else None,
+            max_rss_mb=inproc_rss_mb,
         )
         td_hits = phase["max_treedepth_hits"]
         td_pct = (
@@ -570,6 +589,7 @@ def run_stanli_baseline(
             warmup_evals=phase["warmup_evals"],
             sampling_evals=phase["sampling_evals"],
             max_treedepth_pct=td_pct,
+            max_rss_mb=inproc_rss_mb,
         )
         return sub, metrics
     except Exception as exc:

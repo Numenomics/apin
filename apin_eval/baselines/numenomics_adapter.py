@@ -36,7 +36,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from ..rusage import run_with_rusage, valid_rss_mb
 from ._meter import compile_real_model, default_meter_path
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 DIAGNOSTIC_SUMMARY_FIELDS: tuple[str, ...] = (
     "cascade_version",
@@ -496,8 +499,18 @@ def run_numenomics_metered_stan(
             run_kwargs["preexec_fn"] = preexec_fn
         t0 = time.perf_counter()
         try:
-            proc = subprocess.run(launch_cmd, **run_kwargs)
+            if subprocess.run is _ORIG_SUBPROCESS_RUN:
+                proc = run_with_rusage(
+                    launch_cmd,
+                    env=env,
+                    timeout=eff_timeout,
+                    start_new_session=True,
+                    preexec_fn=preexec_fn,
+                )
+            else:
+                proc = subprocess.run(launch_cmd, **run_kwargs)
         except subprocess.TimeoutExpired as exc:
+            timeout_rss = valid_rss_mb(getattr(exc, "max_rss_mb", None))
             meter_ledger = _read_meter_counts_ledger(counts_file)
             evals, _, _, _, extra_top, compact = _resolve_eval_accounting(None, meter_ledger, access_contract)
             return _row(
@@ -507,9 +520,11 @@ def run_numenomics_metered_stan(
                 evals=evals,
                 diagnostics=compact,
                 error=f"worker exceeded the hard timeout: {exc}"[:500],
+                **({"max_rss_mb": timeout_rss} if timeout_rss is not None else {}),
                 **extra_top,
             )
         wall = time.perf_counter() - t0
+        run_rss_mb = valid_rss_mb(getattr(proc, "max_rss_mb", None))
 
         meter_ledger = _read_meter_counts_ledger(counts_file)
         sidecar = Path(f"{out_bin}.json")
@@ -557,6 +572,7 @@ def run_numenomics_metered_stan(
             total_seconds=float(compile_s + wall),
             **{k: diag[k] for k in ("warmup_seconds", "sampling_seconds", "warmup_evals", "sampling_evals")
                if diag and diag.get(k) is not None},
+            **({"max_rss_mb": run_rss_mb} if run_rss_mb is not None else {}),
             draws=res.draws,
             log_weights=res.log_weights,
             evals=evals,
@@ -699,8 +715,18 @@ def run_numenomics_native(
             run_kwargs["preexec_fn"] = preexec_fn
         t0 = time.perf_counter()
         try:
-            proc = subprocess.run(launch_cmd, **run_kwargs)
+            if subprocess.run is _ORIG_SUBPROCESS_RUN:
+                proc = run_with_rusage(
+                    launch_cmd,
+                    env=env,
+                    timeout=eff_timeout,
+                    start_new_session=True,
+                    preexec_fn=preexec_fn,
+                )
+            else:
+                proc = subprocess.run(launch_cmd, **run_kwargs)
         except subprocess.TimeoutExpired as exc:
+            timeout_rss = valid_rss_mb(getattr(exc, "max_rss_mb", None))
             timeout_wall = max(0.0, time.perf_counter() - t0)
             return _row(
                 "timeout",
@@ -712,9 +738,11 @@ def run_numenomics_native(
                 evals=0,
                 evals_source="native_engine_counter",
                 access_contract=access_contract,
+                **({"max_rss_mb": timeout_rss} if timeout_rss is not None else {}),
                 error=f"native worker exceeded hard timeout: {exc}"[:500],
             )
         raw_wall = max(0.0, time.perf_counter() - t0)
+        run_rss_mb = valid_rss_mb(getattr(proc, "max_rss_mb", None))
 
         def _split_native_wall(compile_raw: Any) -> tuple[float, float, float]:
             try:
@@ -836,6 +864,7 @@ def run_numenomics_native(
                 for k in ("warmup_seconds", "sampling_seconds", "warmup_evals", "sampling_evals")
                 if diag and diag.get(k) is not None
             },
+            **({"max_rss_mb": run_rss_mb} if run_rss_mb is not None else {}),
             draws=res.draws,
             log_weights=res.log_weights,
             trace_names=param_names,

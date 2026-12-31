@@ -22,7 +22,6 @@ import math
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import time
@@ -33,6 +32,8 @@ from typing import Any, Sequence
 import numpy as np
 
 from ..contracts import RunSubmission
+from ..rusage import CompletedProcessWithRusage, run_with_rusage, valid_rss_mb
+from ..stan_toolchain import CXX_OPTIM_FLAGS, CXX_OPTIM_LEVEL, STANC_ARGS, tuned_tree
 from . import BaselineProtocolMetadata, TimingPolicy, cpu_pin_env, read_git_sha
 
 
@@ -57,35 +58,9 @@ def run_process_group(
     *,
     env: dict[str, str] | None = None,
     timeout: float | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run `cmd` in its own OS process group and `SIGKILL` the entire group on timeout."""
-    proc = subprocess.Popen(
-        list(cmd),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    eff_timeout = timeout if (timeout is not None and timeout > 0.0 and math.isfinite(timeout)) else None
-    try:
-        stdout, stderr = proc.communicate(timeout=eff_timeout)
-    except subprocess.TimeoutExpired:
-        if hasattr(os, "killpg"):
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                proc.kill()
-        else:
-            proc.kill()
-        try:
-            proc.communicate(timeout=5.0)
-        except Exception:
-            proc.wait()
-        raise
-    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+) -> CompletedProcessWithRusage:
+    """Run `cmd` in its own OS process group, `SIGKILL` on timeout, and capture child `max_rss_mb`."""
+    return run_with_rusage(cmd, env=env, timeout=timeout, start_new_session=True)
 
 
 def discover_cmdstan_path(cmdstan_path: str | Path | None = None) -> Path | None:
@@ -172,6 +147,7 @@ class CmdStanRunMetrics:
     sampling_evals: int | None = None
     max_treedepth_hits: int | None = None
     max_treedepth_pct: float | None = None
+    max_rss_mb: float | None = None
 
 
 def _parse_cmdstan_csv(
@@ -313,6 +289,7 @@ def run_cmdstan_baseline(
     prebuilt_binary: str | Path | None = None,
     timeout_seconds: float = 300.0,
     cpu_affinity: Sequence[int] | None = None,
+    use_tuned_tree: bool = True,
 ) -> tuple[RunSubmission, CmdStanRunMetrics]:
     """Run CmdStan HMC-NUTS as a whitebox CPU baseline (`cpu-1` or `cpu-N` with `STAN_THREADS=true`).
 
@@ -342,6 +319,8 @@ def run_cmdstan_baseline(
             ("max_treedepth", "default(10)" if max_treedepth is None else str(int(max_treedepth))),
             ("init_radius", "default(2)" if init_radius is None else f"{float(init_radius):g}"),
             ("save_warmup", "1" if save_warmup else "0"),
+            ("stanc_flags", " ".join(STANC_ARGS) if use_tuned_tree else "stock"),
+            ("cxx_optim", f"-O{CXX_OPTIM_LEVEL} {CXX_OPTIM_FLAGS}" if use_tuned_tree else "stock"),
         ),
     )
 
@@ -368,12 +347,13 @@ def run_cmdstan_baseline(
                 exe_path = Path(prebuilt_binary).resolve()
             else:
                 assert root is not None
+                build_root = tuned_tree(root) if use_tuned_tree else root
                 stan_src = Path(stan_file).resolve()
                 local_stan = tmp_dir / stan_src.name
                 local_stan.write_bytes(stan_src.read_bytes())
                 exe_path = local_stan.with_suffix("")
                 t_c0 = time.perf_counter()
-                make_cmd = ["make", "-C", str(root), str(exe_path)]
+                make_cmd = ["make", "-C", str(build_root), str(exe_path)]
                 if stan_threads:
                     make_cmd.append("STAN_THREADS=true")
                 res_build = run_process_group(
@@ -426,6 +406,7 @@ def run_cmdstan_baseline(
                 timeout=timeout_seconds,
             )
             sample_s = time.perf_counter() - t_s0
+            run_rss_mb = valid_rss_mb(getattr(res_run, "max_rss_mb", None))
             if res_run.returncode != 0:
                 raise RuntimeError(f"CmdStan sample failed: {res_run.stderr[-800:]}")
 
@@ -468,6 +449,7 @@ def run_cmdstan_baseline(
                 log_weights=None,
                 lp=lp,
                 oracle_counts={"log_density_gradient": total_evals} if total_evals is not None else None,
+                max_rss_mb=run_rss_mb,
             )
             metrics = CmdStanRunMetrics(
                 case_id=case_id,
@@ -481,11 +463,13 @@ def run_cmdstan_baseline(
                 total_evals=total_evals,
                 sampling_leapfrog_evals=sampling_lf_evals,
                 evals_scope=evals_scope,
+                max_rss_mb=run_rss_mb,
                 **phase_costs,
             )
             return sub, metrics
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         total_s = time.perf_counter() - t_parent_0
+        timeout_rss = valid_rss_mb(getattr(exc, "max_rss_mb", None))
         return (
             RunSubmission(
                 case_id=case_id,
@@ -494,6 +478,7 @@ def run_cmdstan_baseline(
                 wall_seconds=float(total_s),
                 status="timeout",
                 error=f"CmdStan timed out after {timeout_seconds}s",
+                max_rss_mb=timeout_rss,
             ),
             CmdStanRunMetrics(
                 case_id=case_id,
@@ -504,6 +489,7 @@ def run_cmdstan_baseline(
                 n_draws=0,
                 divergences=None,
                 protocol=protocol,
+                max_rss_mb=timeout_rss,
             ),
         )
     except Exception as exc:
