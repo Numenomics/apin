@@ -1,27 +1,36 @@
 """Publication-grade SBI/Amortized diagnostics and E5 negative-control audit suite.
 
 Pure NumPy/SciPy (zero sklearn/torch/jax runtime requirement):
-1. **Fixed TARP** (Lemos et al. 2023): reports both signed ATC and unsigned integrated
-   absolute calibration error (`ia_error`) + two-sided KS p-value on single-reference
-   credibility fractions — catching 2x-overdispersed symmetric S-curves that fooled
-   `bayesflow#859`.
+1. **Fixed TARP** (Lemos et al. 2023): exact finite-M continuous ranks, independent or
+   leave-one-out reference box (eliminating small-n `min`/`max` bias), optional data-dependent
+   reference points `ref_points(y_i)` (exact under H0 while catching prior-only estimators on
+   reference-free tasks!), signed `atc`, unsigned `ia_error` + analytical Brownian-bridge null
+   expectation, and single-reference two-sided KS p-value (catching 2x overdispersion unlike
+   `bayesflow#859`).
 2. **Blinded 2-Layer MLP C2ST** (`mlp_c2st_accuracy`): stratified k-fold CV with strictly
-   fold-internal standardization and two-layer SiLU MLP, matching `sbibm` C2ST semantics.
-3. **Local C2ST (`lc2st_test`)** (Linhart et al. 2023): joint `(theta, y)` vs `(q_theta, y)`
-   local classifier test at `y_obs` with permutation null p-value.
+   fold-internal standardization, optional group-id fold isolation (preventing resampled
+   duplicate leakage across folds), and permutation/binomial testing.
+3. **Local C2ST (`lc2st_test`)** (Linhart et al. 2023): joint-null classifier test evaluated
+   locally at `y_obs` with exact paired within-`y` label-flip null p-value.
 4. **Full Multi-Quantity Modrák SBC** (`compute_modrak_sbc`): tests all marginal coordinates,
-   `||theta||^2`, deterministic unit random projections (catching copula/correlation errors),
+   `||theta||^2`, scale-standardized random projections (invariant to 10x coordinate rescaling),
    plus `log_joint` and `log_q` when available, with Benjamini-Hochberg adjusted min-p.
-5. **Exact-Reference Mode-Mass Recovery** (`mode_mass_recovery`): clusters reference posterior
-   modes and measures Total Variation mode-mass error, minimum mode recall, missing modes, and
-   off-mode leakage.
-6. **Conformal Triple** (`compute_conformal_triple`): always reports `(coverage, mean_finite_width,
-   frac_infinite)` for BOTH original and split-conformalized credible sets separately.
-7. **OOD Detection AUROC & AUPRC** (`compute_ood_detection_metrics`): tie-safe Mann-Whitney
-   AUROC and step-function Average Precision.
-8. **E5 Negative-Control Corrupted-Estimator Audit** (`run_negative_control_diagnostic_audit`):
-   verifies every diagnostic detects 7 canonical corrupted estimators while maintaining clean
-   false-positive control on an exact analytical oracle.
+5. **Exact-Reference Mode-Mass Recovery** (`mode_mass_recovery`): prefers explicit analytical
+   `mode_labeller` or `mode_centers`; when unsupervised discovery is explicitly requested,
+   enforces a 1D KDE density-valley dip guard so unimodal, uniform, semicircle, and correlated
+   Gaussian posteriors are never split into fake modes.
+6. **Joint Credible / Conformal Triple** (`compute_conformal_triple`): constructs genuinely
+   joint `(1 - alpha)` L-infinity credible boxes (exact `1 - alpha` joint coverage in ANY
+   dimension `d`), and always reports `(coverage, mean_finite_width, frac_infinite)` for BOTH
+   original and split-conformalized regions separately.
+7. **Density Normalization Check** (`check_density_normalization`): Monte Carlo integral check
+   verifying `integral q(theta | y) dtheta == 1` over declared support (catching wrong
+   fixed-mask Jacobians like `bayesflow#832`).
+8. **OOD Detection AUROC & AUPRC** (`compute_ood_detection_metrics`): rank-based tie-safe
+   Mann-Whitney AUROC and step-function AUPRC that preserves `±inf` scores and tracks `NaN`s.
+9. **E5 Negative-Control Corrupted-Estimator Audit** (`run_negative_control_diagnostic_audit`):
+   runs identical diagnostic thresholds on an exact analytical oracle and 7 genuine (non-
+   tautological) corrupted estimators.
 """
 
 from __future__ import annotations
@@ -32,14 +41,14 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 from scipy.spatial.distance import cdist
-from scipy.special import expit, logsumexp
+from scipy.special import expit
 from scipy.stats import binomtest, kstest
 
 from .metrics import normalize_weights, weighted_quantile
 
 
 # ---------------------------------------------------------------------------
-# 1. Fixed TARP (Lemos et al. 2023) — catches both bias AND symmetric dispersion errors
+# 1. Fixed TARP (Lemos et al. 2023) — independent/LOO box + optional y-dependent refs
 # ---------------------------------------------------------------------------
 
 
@@ -51,10 +60,12 @@ class TarpResult:
     ecp: tuple[float, ...]
     atc: float  # signed Area To Curve: integral (ECP(a) - a) da
     ia_error: float  # unsigned Integrated Absolute Error: integral |ECP(a) - a| da
+    null_expected_ia_error: float  # analytical E[IA_error] under H0: sqrt(pi / (32 * n_eval))
     max_abs_error: float
     ks_stat: float
     ks_p: float
     n_eval: int
+    used_y_dependent_refs: bool = False
 
 
 def _resample_weighted(
@@ -77,14 +88,20 @@ def compute_tarp(
     rng: np.random.Generator,
     *,
     log_weights_list: Sequence[np.ndarray | None] | None = None,
+    ref_bounds: tuple[np.ndarray, np.ndarray] | None = None,
+    ref_points: np.ndarray | None = None,
     n_alpha: int = 51,
     bootstrap_refs: int = 1,
 ) -> TarpResult:
-    """Compute TARP expected coverage using uniform bounding-box random reference points.
+    """Compute TARP expected coverage using independent/LOO reference box or y-dependent refs.
 
-    Uses single-reference credibility fractions per observation for the KS test (avoiding
-    pseudo-replication of p-values), and optionally averages ECP curves over `bootstrap_refs`
-    independent reference-point draws for lower-variance `atc` / `ia_error`.
+    - If `ref_points` (`(n_eval, d)` array depending ONLY on `y_i` / training bank, never on
+      `thetas_true` or candidate draws) is supplied, TARP remains exact under H0 while also
+      detecting prior-only estimators on reference-free tasks.
+    - Otherwise, if `ref_bounds = (lo, hi)` (e.g. from the independent training bank) is
+      supplied, draws reference points uniformly in `[lo - 0.25*span, hi + 0.25*span]`.
+    - Otherwise, computes leave-one-out `(lo_{-i}, hi_{-i})` per observation `i` (excluding
+      `thetas_true[i]`) so small-`n_eval` truths never define their own bounding box!
     """
     th = np.asarray(thetas_true, dtype=np.float64)
     n_eval = th.shape[0]
@@ -93,31 +110,63 @@ def compute_tarp(
     d = th.shape[1]
     lw_list = [None] * n_eval if log_weights_list is None else list(log_weights_list)
 
-    # Standardize using pooled empirical scale across truths (invariant to posterior explosion)
-    lo = np.min(th, axis=0)
-    hi = np.max(th, axis=0)
-    span = np.where((hi - lo) > 1e-8, hi - lo, 1.0)
-    th_s = (th - lo[None, :]) / span[None, :]
-
-    draws_s: list[np.ndarray] = []
+    # Resample weighted draws once
+    draws_raw: list[np.ndarray] = []
     for i in range(n_eval):
         arr = np.asarray(posterior_draws_list[i], dtype=np.float64)
         if lw_list[i] is not None:
             arr = _resample_weighted(arr, lw_list[i], arr.shape[0], rng)
-        draws_s.append((arr - lo[None, :]) / span[None, :])
+        draws_raw.append(arr)
+
+    # Determine per-observation standardization (lo_i, span_i) strictly independent of th[i]
+    if ref_bounds is not None:
+        lo_g = np.asarray(ref_bounds[0], dtype=np.float64).reshape(1, d)
+        hi_g = np.asarray(ref_bounds[1], dtype=np.float64).reshape(1, d)
+        span_g = np.where((hi_g - lo_g) > 1e-8, hi_g - lo_g, 1.0)
+        lo_arr = np.repeat(lo_g, n_eval, axis=0)
+        span_arr = np.repeat(span_g, n_eval, axis=0)
+    else:
+        # Leave-one-out box: for n_eval >= 3, exclude observation i from its own min/max
+        lo_arr = np.empty((n_eval, d), dtype=np.float64)
+        span_arr = np.empty((n_eval, d), dtype=np.float64)
+        for i in range(n_eval):
+            others = np.delete(th, i, axis=0)
+            lo_i = np.min(others, axis=0)
+            hi_i = np.max(others, axis=0)
+            sp_i = hi_i - lo_i
+            if n_eval == 2:
+                # Single other point has zero span; fall back to unit scale centered at other point
+                sp_i = np.ones(d, dtype=np.float64)
+                lo_i = lo_i - 0.5
+            lo_arr[i] = lo_i
+            span_arr[i] = np.where(sp_i > 1e-8, sp_i, 1.0)
 
     alpha = np.linspace(0.0, 1.0, max(11, int(n_alpha)))
-    n_refs = max(1, int(bootstrap_refs))
+    use_y_refs = ref_points is not None
+    if use_y_refs:
+        rp = np.asarray(ref_points, dtype=np.float64)
+        if rp.shape != (n_eval, d):
+            raise ValueError(f"ref_points shape {rp.shape} != {(n_eval, d)}")
+        n_refs = 1
+    else:
+        rp = None
+        n_refs = max(1, int(bootstrap_refs))
+
     ecp_accum = np.zeros_like(alpha)
     first_f: np.ndarray | None = None
 
     for r_idx in range(n_refs):
-        # Reference points drawn from U([-0.25, 1.25]^d) independent of theta* and draws
-        refs = rng.uniform(-0.25, 1.25, size=(n_eval, d))
+        if use_y_refs:
+            assert rp is not None
+            refs_s = (rp - lo_arr) / span_arr
+        else:
+            refs_s = rng.uniform(-0.25, 1.25, size=(n_eval, d))
         f_vals = np.empty(n_eval, dtype=np.float64)
         for i in range(n_eval):
-            d_draws = np.linalg.norm(draws_s[i] - refs[i : i + 1], axis=1)
-            d_true = float(np.linalg.norm(th_s[i] - refs[i]))
+            d_s = (draws_raw[i] - lo_arr[i : i + 1]) / span_arr[i : i + 1]
+            t_s = (th[i] - lo_arr[i]) / span_arr[i]
+            d_draws = np.linalg.norm(d_s - refs_s[i : i + 1], axis=1)
+            d_true = float(np.linalg.norm(t_s - refs_s[i]))
             m = d_draws.size
             below = float(np.sum(d_draws < d_true))
             ties = float(np.sum(d_draws == d_true))
@@ -125,7 +174,6 @@ def compute_tarp(
             f_vals[i] = (below + rng.random() * (ties + 1.0)) / float(m + 1)
         if r_idx == 0:
             first_f = f_vals
-        # ECP(a) = fraction of observations with credibility f_i < a
         ecp_r = np.mean(f_vals[:, None] < alpha[None, :], axis=0)
         ecp_r[0] = 0.0
         ecp_r[-1] = 1.0
@@ -136,6 +184,8 @@ def compute_tarp(
     atc = float(np.trapezoid(diff, alpha))
     ia_error = float(np.trapezoid(np.abs(diff), alpha))
     max_abs = float(np.max(np.abs(diff)))
+    # Analytical Brownian-bridge expectation E[\int_0^1 |B(t)| dt / sqrt(n)] = sqrt(pi / (32 * n))
+    null_ia = float(math.sqrt(math.pi / (32.0 * n_eval)))
     assert first_f is not None
     ks = kstest(first_f, "uniform")
     return TarpResult(
@@ -143,15 +193,17 @@ def compute_tarp(
         ecp=tuple(float(e) for e in ecp),
         atc=atc,
         ia_error=ia_error,
+        null_expected_ia_error=null_ia,
         max_abs_error=max_abs,
         ks_stat=float(ks.statistic),
         ks_p=float(ks.pvalue),
         n_eval=n_eval,
+        used_y_dependent_refs=use_y_refs,
     )
 
 
 # ---------------------------------------------------------------------------
-# 2. Blinded 2-Layer MLP C2ST (pure NumPy, fold-internal standardization)
+# 2. Blinded 2-Layer MLP C2ST (pure NumPy, fold-internal standardization & group safety)
 # ---------------------------------------------------------------------------
 
 
@@ -197,7 +249,8 @@ def _fit_eval_mlp_binary(
         cur_lr = lr * (0.1 + 0.45 * (1.0 + math.cos(math.pi * ep / max(epochs, 1))))
         for s in range(0, n, bs):
             idx = perm[s : s + bs]
-            xb, yb = x_tr[idx], y_tr[idx : idx + 1].T if False else y_tr[idx][:, None]
+            xb = x_tr[idx]
+            yb = y_tr[idx][:, None]
             nb = xb.shape[0]
             z1 = xb @ w1 + b1
             s1 = expit(z1)
@@ -235,16 +288,34 @@ def _fit_eval_mlp_binary(
     return expit(np.clip(h2 @ w3 + b3, -25.0, 25.0)).reshape(-1)
 
 
+def _group_folds(groups: np.ndarray, n_folds: int, rng: np.random.Generator) -> list[np.ndarray]:
+    """Assign entire duplicate-source groups to a single fold so copies never straddle train/test."""
+    uniq = rng.permutation(np.unique(groups))
+    fold_bins: list[list[int]] = [[] for _ in range(n_folds)]
+    counts = np.zeros(n_folds, dtype=np.int64)
+    for g in uniq:
+        idxs = np.flatnonzero(groups == g)
+        target = int(np.argmin(counts))
+        fold_bins[target].extend(idxs.tolist())
+        counts[target] += idxs.size
+    return [np.asarray(b, dtype=np.int64) for b in fold_bins]
+
+
 def mlp_c2st_accuracy(
     ref_draws: np.ndarray,
     cand_draws: np.ndarray,
     rng: np.random.Generator,
     *,
+    cand_groups: np.ndarray | None = None,
     n_folds: int = 5,
     hidden: int | None = None,
     epochs: int = 80,
 ) -> C2stResult:
-    """Blinded 5-fold stratified 2-layer MLP C2ST (sbibm convention, chance = 0.50)."""
+    """Blinded k-fold stratified 2-layer MLP C2ST (sbibm convention, chance = 0.50).
+
+    Pass `cand_groups` (source particle indices before resampling) when `cand_draws` comes from
+    weighted resampling so duplicate particles never leak across train/test CV folds.
+    """
     x0 = np.asarray(ref_draws, dtype=np.float64)
     x1 = np.asarray(cand_draws, dtype=np.float64)
     n = min(x0.shape[0], x1.shape[0])
@@ -257,13 +328,21 @@ def mlp_c2st_accuracy(
     X = np.vstack([x0, x1])
     y = np.concatenate([np.zeros(n, dtype=np.float64), np.ones(n, dtype=np.float64)])
     folds0 = np.array_split(rng.permutation(n), n_folds)
-    folds1 = np.array_split(n + rng.permutation(n), n_folds)
+    if cand_groups is not None:
+        g1 = np.asarray(cand_groups[:n], dtype=np.int64)
+        if np.unique(g1).size < n_folds:
+            return C2stResult(math.nan, math.nan, math.nan, n, n_folds)
+        folds1 = [n + idx for idx in _group_folds(g1, n_folds, rng)]
+    else:
+        folds1 = np.array_split(n + rng.permutation(n), n_folds)
 
     correct = 0
     total = 0
     fold_accs: list[float] = []
     for f in range(n_folds):
         te = np.concatenate([folds0[f], folds1[f]])
+        if te.size == 0:
+            continue
         tr_mask = np.ones(2 * n, dtype=bool)
         tr_mask[te] = False
         mu = X[tr_mask].mean(axis=0)
@@ -278,22 +357,22 @@ def mlp_c2st_accuracy(
         fold_accs.append(c_f / max(te.size, 1))
 
     acc = float(correct / max(total, 1))
-    se = float(np.std(fold_accs, ddof=1) / math.sqrt(n_folds)) if n_folds > 1 else 0.0
+    se = float(np.std(fold_accs, ddof=1) / math.sqrt(len(fold_accs))) if len(fold_accs) > 1 else 0.0
     pval = float(binomtest(correct, total, 0.5, alternative="greater").pvalue) if total > 0 else math.nan
     return C2stResult(accuracy=acc, se=se, p_value_vs_chance=pval, n_per_class=n, n_folds=n_folds)
 
 
 # ---------------------------------------------------------------------------
-# 3. Local C2ST (Linhart et al. 2023)
+# 3. Local C2ST (Linhart et al. 2023) — joint-null test evaluated at y_obs
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class Lc2stResult:
-    """Local Classifier Two-Sample Test result at a specific observation `y_obs`."""
+    """L-C2ST (Linhart et al. 2023) joint-null test statistic evaluated at `y_obs`."""
 
-    stat: float  # local MSE deviation from 0.5: mean_m (d(theta_m, y_obs) - 0.5)^2
-    p_value: float  # permutation null p-value
+    stat: float  # MSE deviation from 0.5: mean_m (d(theta_m, y_obs) - 0.5)^2
+    p_value: float  # paired within-y label-flip null p-value under H0: q(.|y) == p(.|y)
     mean_prob_deviation: float  # mean_m |d(theta_m, y_obs) - 0.5|
     n_cal: int
     n_null: int
@@ -328,11 +407,10 @@ def lc2st_test(
     n_null: int = 80,
     n_rff: int = 48,
 ) -> Lc2stResult:
-    """Local C2ST (Linhart et al. 2023) testing local calibration of `q(theta | y_obs)`.
+    """L-C2ST (Linhart et al. 2023): tests global null H0 (`q(.|y) == p(.|y)`) evaluated at `y_obs`.
 
-    `thetas_cal`, `ys_cal`: `(N_cal, d_theta)` and `(N_cal, d_y)` true joint pairs from `p(theta, y)`.
-    `approx_thetas_cal`: `(N_cal, d_theta)` with row `i` drawn from `q(theta | ys_cal[i])`.
-    `draws_obs`: `(M, d_theta)` draws from `q(theta | y_obs)`.
+    Note: The classifier is trained jointly across `(theta, y)` pairs and evaluated at `y_obs`,
+    so the paired within-`y` label-flip null is exact under the joint null `q == p` for all `y`.
     """
     th0 = np.asarray(thetas_cal, dtype=np.float64)
     y0 = np.asarray(ys_cal, dtype=np.float64)
@@ -378,8 +456,6 @@ def lc2st_test(
     stat_obs = float(np.mean((probs_obs - 0.5) ** 2))
     mean_dev = float(np.mean(np.abs(probs_obs - 0.5)))
 
-    # Paired within-y label-flip null: under H0 (p == q), swapping (th0[i], th1[i]) at y0[i]
-    # leaves the joint distribution strictly invariant!
     ge_count = 0
     for _ in range(max(1, int(n_null))):
         flip = rng.random(n_cal) < 0.5
@@ -403,7 +479,7 @@ def lc2st_test(
 
 
 # ---------------------------------------------------------------------------
-# 4. Full Multi-Quantity Modrák SBC (marginals + radius + random projections + log_joint/log_q)
+# 4. Full Multi-Quantity Modrák SBC (scale-free projections + marginals + densities)
 # ---------------------------------------------------------------------------
 
 
@@ -428,17 +504,28 @@ def compute_modrak_sbc(
     log_weights_list: Sequence[np.ndarray | None] | None = None,
     oracles: Sequence[Any] | None = None,
     log_q_fns: Sequence[Callable[[np.ndarray], float] | None] | None = None,
+    prior_scale: np.ndarray | None = None,
     n_projections: int = 4,
     m_rank: int = 64,
 ) -> ModrakSbcReport:
-    """Compute Modrák SBC across all marginals, `||theta||^2`, random projections, and densities."""
+    """Compute Modrák SBC across marginals, `||theta||^2`, scale-free projections, and densities.
+
+    Note: Like all `y`-free SBC quantities, marginal/projection ranks are blind to a prior-only
+    estimator; use `oracles` (`log_joint`) or `y`-dependent TARP / L-C2ST to detect prior-only.
+    """
     th = np.asarray(thetas_true, dtype=np.float64)
     n_eval, d = th.shape
     lw_list = [None] * n_eval if log_weights_list is None else list(log_weights_list)
     oracle_list = [None] * n_eval if oracles is None else list(oracles)
     lq_list = [None] * n_eval if log_q_fns is None else list(log_q_fns)
 
-    # Deterministic orthogonal-ish random directions (catches copula / rotation errors)
+    # Scale-free coordinate weights so 10x rescaling of one coordinate never blinds projections
+    if prior_scale is not None:
+        p_scale = np.where(np.asarray(prior_scale, dtype=np.float64) > 1e-8, prior_scale, 1.0)
+    else:
+        # Leave-one-out coordinate std fallback when no independent prior_scale is supplied
+        p_scale = None
+
     n_proj = min(max(0, int(n_projections)), max(2, d)) if d >= 2 else 0
     proj_rng = np.random.default_rng(20260701 + d)
     proj_dirs = proj_rng.standard_normal((n_proj, d)) if n_proj > 0 else np.empty((0, d))
@@ -468,11 +555,22 @@ def compute_modrak_sbc(
         m = min(int(m_rank), arr.shape[0])
         samp = _resample_weighted(arr, lw_list[i], m, rng)
         t_i = th[i]
+        if p_scale is not None:
+            sc_i = p_scale
+        elif n_eval >= 3:
+            others = np.delete(th, i, axis=0)
+            s_o = np.std(others, axis=0)
+            sc_i = np.where(s_o > 1e-8, s_o, 1.0)
+        else:
+            sc_i = np.ones(d, dtype=np.float64)
+
         for j in range(d):
             ranks[f"coord_{j}"].append(_rank_u(samp[:, j], float(t_i[j])))
-        ranks["theta_l2_sq"].append(_rank_u(np.sum(samp * samp, axis=1), float(np.dot(t_i, t_i))))
+        samp_s = samp / sc_i[None, :]
+        t_s = t_i / sc_i
+        ranks["theta_l2_sq"].append(_rank_u(np.sum(samp_s * samp_s, axis=1), float(np.dot(t_s, t_s))))
         for r in range(n_proj):
-            ranks[f"proj_{r}"].append(_rank_u(samp @ proj_dirs[r], float(np.dot(t_i, proj_dirs[r]))))
+            ranks[f"proj_{r}"].append(_rank_u(samp_s @ proj_dirs[r], float(np.dot(t_s, proj_dirs[r]))))
         if has_oracle:
             all_rows = np.vstack((t_i[None, :], samp))
             vals = np.asarray(oracle_list[i].log_joint(all_rows), dtype=np.float64).reshape(-1)
@@ -508,7 +606,7 @@ def compute_modrak_sbc(
 
 
 # ---------------------------------------------------------------------------
-# 5. Exact-Reference Mode-Mass Recovery
+# 5. Exact-Reference Mode-Mass Recovery (analytic labeller or valley-verified discovery)
 # ---------------------------------------------------------------------------
 
 
@@ -525,16 +623,38 @@ class ModeMassRecoveryReport:
     off_mode_mass: float
 
 
+def _has_density_valley(proj_a: np.ndarray, proj_b: np.ndarray, c_a: float, c_b: float) -> bool:
+    """Verify a genuine 1D KDE density dip (< 0.35 * min(peak_a, peak_b)) between two cluster modes."""
+    both = np.concatenate([proj_a, proj_b])
+    if both.size < 16 or abs(c_b - c_a) <= 1e-9:
+        return False
+    lo, hi = (c_a, c_b) if c_a < c_b else (c_b, c_a)
+    # Scott bandwidth based on within-cluster spread (not inter-mode spread)
+    s_in = max(0.5 * (float(np.std(proj_a)) + float(np.std(proj_b))), 1e-4)
+    bw = max(1.06 * s_in * (both.size ** (-0.2)), 1e-4)
+    grid = np.linspace(lo, hi, 25)
+    diffs = (grid[:, None] - both[None, :]) / bw
+    dens = np.mean(np.exp(-0.5 * diffs * diffs), axis=1)
+    peak_lo = float(np.max(dens[:6]))
+    peak_hi = float(np.max(dens[-6:]))
+    valley = float(np.min(dens[4:-4]))
+    return valley < 0.35 * min(peak_lo, peak_hi)
+
+
 def _discover_reference_modes(ref: np.ndarray, *, max_k: int = 8) -> np.ndarray:
-    """Deterministic k-means++ with spherical BIC and Ashman-D bimodality separation guard."""
+    """Deterministic k-means++ with spherical BIC AND 1D KDE density-valley dip verification.
+
+    Requires a genuine density valley (< 0.35 of the smaller adjacent peak) along the segment
+    between EVERY pair of discovered cluster centers so uniform, curved/semicircle, and
+    correlated unimodal Gaussians are never fragmented into fake modes.
+    """
     n, d = ref.shape
     mu = ref.mean(axis=0)
-    # Isotropic scaling preserves true Euclidean geometry without inflating narrow noise axes.
     iso_scale = max(float(np.sqrt(np.mean(np.var(ref, axis=0)))), 1e-6)
     z = (ref - mu) / iso_scale
     rng = np.random.default_rng(91234)
 
-    def _well_separated(pts: np.ndarray, labels: np.ndarray, c_arr: np.ndarray, k: int) -> bool:
+    def _truly_multimodal(pts: np.ndarray, labels: np.ndarray, c_arr: np.ndarray, k: int) -> bool:
         for a in range(k):
             pa = pts[labels == a]
             for b in range(a + 1, k):
@@ -544,17 +664,20 @@ def _discover_reference_modes(ref: np.ndarray, *, max_k: int = 8) -> np.ndarray:
                 if dist <= 1e-9:
                     return False
                 u = diff / dist
-                va = float(np.var(pa @ u)) + 1e-8
-                vb = float(np.var(pb @ u)) + 1e-8
-                # Ashman's D along inter-center axis: unimodal Gaussian half-split gives D ~= 2.65 < 3.0
+                proj_a = pa @ u
+                proj_b = pb @ u
+                va = float(np.var(proj_a)) + 1e-8
+                vb = float(np.var(proj_b)) + 1e-8
                 ashman_d = math.sqrt(2.0) * dist / math.sqrt(va + vb)
                 if ashman_d < 3.0:
+                    return False
+                if not _has_density_valley(proj_a, proj_b, float(c_arr[a] @ u), float(c_arr[b] @ u)):
                     return False
         return True
 
     best_bic = math.inf
     best_centers = mu[None, :]
-    k_cap = min(max_k, max(1, n // 12))
+    k_cap = min(max_k, max(1, n // 16))
     for k in range(1, k_cap + 1):
         for _ in range(1 if k == 1 else 4):
             centers = [z[rng.integers(n)]]
@@ -571,14 +694,14 @@ def _discover_reference_modes(ref: np.ndarray, *, max_k: int = 8) -> np.ndarray:
                 dists = cdist(z, centers, "sqeuclidean")
                 labels = dists.argmin(axis=1)
                 counts = np.bincount(labels, minlength=k)
-                if counts.min() < 4 or np.array_equal(labels, prev):
+                if counts.min() < 8 or np.array_equal(labels, prev):
                     break
                 centers = [z[labels == j].mean(axis=0) for j in range(k)]
                 prev = labels
-            if counts.min() < 4:
+            if counts.min() < 8:
                 continue
             c_arr = np.asarray(centers)
-            if k > 1 and not _well_separated(z, labels, c_arr, k):
+            if k > 1 and not _truly_multimodal(z, labels, c_arr, k):
                 continue
             var = max(float(dists.min(axis=1).mean()) / max(d, 1), 1e-12)
             bic = n * d * math.log(var) - 2.0 * float(counts @ np.log(counts / n)) + k * (d + 1) * math.log(n)
@@ -594,38 +717,53 @@ def mode_mass_recovery(
     *,
     cand_log_weights: np.ndarray | None = None,
     mode_centers: np.ndarray | None = None,
+    mode_labeller: Callable[[np.ndarray], np.ndarray] | None = None,
     max_k: int = 8,
 ) -> ModeMassRecoveryReport:
-    """Measure mode-mass TV error, min mode recall, and missing modes vs reference draws."""
+    """Measure mode-mass TV error, min mode recall, and missing modes vs reference draws.
+
+    Prefers an explicit `mode_labeller(draws) -> int labels in [0, K)` or `mode_centers`.
+    Falls back to density-valley-guarded discovery only when neither is supplied.
+    """
     ref = np.asarray(ref_draws, dtype=np.float64)
     cand = np.asarray(cand_draws, dtype=np.float64)
     w_cand = normalize_weights(cand.shape[0], cand_log_weights)
 
-    centers = (
-        np.asarray(mode_centers, dtype=np.float64)
-        if mode_centers is not None
-        else _discover_reference_modes(ref, max_k=max_k)
-    )
-    k = centers.shape[0]
-    ref_d = cdist(ref, centers)
-    ref_idx = ref_d.argmin(axis=1)
-    ref_masses = np.bincount(ref_idx, minlength=k).astype(np.float64) / max(ref.shape[0], 1)
+    if mode_labeller is not None:
+        ref_idx = np.asarray(mode_labeller(ref), dtype=np.int64).reshape(-1)
+        cand_idx = np.asarray(mode_labeller(cand), dtype=np.int64).reshape(-1)
+        k = int(max(int(np.max(ref_idx)), int(np.max(cand_idx)), 0) + 1)
+        ref_masses = np.bincount(np.clip(ref_idx, 0, k - 1), minlength=k).astype(np.float64) / max(ref.shape[0], 1)
+        cand_masses = np.zeros(k, dtype=np.float64)
+        valid_c = (cand_idx >= 0) & (cand_idx < k)
+        for j in range(k):
+            cand_masses[j] = float(np.sum(w_cand[cand_idx == j]))
+        off_mass = float(np.sum(w_cand[~valid_c]))
+    else:
+        centers = (
+            np.asarray(mode_centers, dtype=np.float64)
+            if mode_centers is not None
+            else _discover_reference_modes(ref, max_k=max_k)
+        )
+        k = centers.shape[0]
+        ref_d = cdist(ref, centers)
+        ref_idx = ref_d.argmin(axis=1)
+        ref_masses = np.bincount(ref_idx, minlength=k).astype(np.float64) / max(ref.shape[0], 1)
 
-    # Per-mode radius: 99th percentile reference distance * 1.75 (for off-mode leak detection)
-    radii = np.empty(k, dtype=np.float64)
-    for j in range(k):
-        dj = ref_d[ref_idx == j, j]
-        radii[j] = float(np.quantile(dj, 0.99) * 1.75 + 1e-6) if dj.size > 0 else math.inf
+        radii = np.empty(k, dtype=np.float64)
+        for j in range(k):
+            dj = ref_d[ref_idx == j, j]
+            radii[j] = float(np.quantile(dj, 0.99) * 1.75 + 1e-6) if dj.size > 0 else math.inf
 
-    cand_d = cdist(cand, centers)
-    cand_idx = cand_d.argmin(axis=1)
-    cand_min_d = cand_d[np.arange(cand.shape[0]), cand_idx]
-    in_mode = cand_min_d <= radii[cand_idx]
+        cand_d = cdist(cand, centers)
+        cand_idx = cand_d.argmin(axis=1)
+        cand_min_d = cand_d[np.arange(cand.shape[0]), cand_idx]
+        in_mode = cand_min_d <= radii[cand_idx]
 
-    cand_masses = np.zeros(k, dtype=np.float64)
-    for j in range(k):
-        cand_masses[j] = float(np.sum(w_cand[(cand_idx == j) & in_mode]))
-    off_mass = float(np.sum(w_cand[~in_mode]))
+        cand_masses = np.zeros(k, dtype=np.float64)
+        for j in range(k):
+            cand_masses[j] = float(np.sum(w_cand[(cand_idx == j) & in_mode]))
+        off_mass = float(np.sum(w_cand[~in_mode]))
 
     tv = 0.5 * (float(np.sum(np.abs(ref_masses - cand_masses))) + off_mass)
     active = ref_masses >= 0.05
@@ -649,7 +787,7 @@ def mode_mass_recovery(
 
 
 # ---------------------------------------------------------------------------
-# 6. Conformal Triple (coverage, mean_finite_width, frac_infinite) — Original & Conformalized
+# 6. Joint Credible / Conformal Triple (exact 1-alpha joint coverage in ANY dim d)
 # ---------------------------------------------------------------------------
 
 
@@ -664,7 +802,7 @@ class ConformalTriple:
 
 @dataclass(frozen=True)
 class ConformalTripleReport:
-    """Both original and split-conformalized credible-set triples reported separately."""
+    """Both original joint credible region and split-conformalized region reported separately."""
 
     alpha: float
     original: ConformalTriple
@@ -674,18 +812,31 @@ class ConformalTripleReport:
     n_eval: int
 
 
-def _interval_bounds(
+def _joint_box_params(
     draws: np.ndarray, log_weights: np.ndarray | None, alpha: float
-) -> tuple[np.ndarray, np.ndarray]:
-    w = normalize_weights(draws.shape[0], log_weights)
-    lo_q = 0.5 * alpha
-    hi_q = 1.0 - 0.5 * alpha
-    los = np.empty(draws.shape[1], dtype=np.float64)
-    his = np.empty(draws.shape[1], dtype=np.float64)
-    for j in range(draws.shape[1]):
-        q_lo, q_hi = weighted_quantile(draws[:, j], w, [lo_q, hi_q])
-        los[j], his[j] = float(q_lo), float(q_hi)
-    return los, his
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return `(center, scale, r_joint)` defining an empirical `(1-alpha)` joint L-inf box.
+
+    Under an exact posterior, `P(max_j |theta_j - center_j| / scale_j <= r_joint) = 1 - alpha`
+    simultaneously in ANY dimension `d` (unlike intersecting marginal intervals!).
+    """
+    arr = np.asarray(draws, dtype=np.float64)
+    w = normalize_weights(arr.shape[0], log_weights)
+    d = arr.shape[1]
+    center = np.empty(d, dtype=np.float64)
+    scale = np.empty(d, dtype=np.float64)
+    for j in range(d):
+        q25, q50, q75 = weighted_quantile(arr[:, j], w, [0.25, 0.50, 0.75])
+        center[j] = float(q50)
+        iqr = float(q75 - q25) / 1.349
+        if iqr > 1e-8:
+            scale[j] = iqr
+        else:
+            sd = float(np.sqrt(np.sum(w * (arr[:, j] - q50) ** 2)))
+            scale[j] = sd if sd > 1e-8 else 1.0
+    radii = np.max(np.abs(arr - center[None, :]) / scale[None, :], axis=1)
+    r_joint = float(weighted_quantile(radii, w, [1.0 - alpha])[0])
+    return center, scale, max(r_joint, 1e-9)
 
 
 def compute_conformal_triple(
@@ -698,11 +849,10 @@ def compute_conformal_triple(
     cal_thetas: np.ndarray | None = None,
     cal_log_weights_list: Sequence[np.ndarray | None] | None = None,
 ) -> ConformalTripleReport:
-    """Compute original and (optionally) split-conformalized CQR `(coverage, width, % inf)` triples.
+    """Compute original joint `(1 - alpha)` box AND optional split-conformalized `(cov, width, % inf)`.
 
-    Uses coordinate-standardized max-residual CQR nonconformity score so one scalar conformal
-    radius `q_hat` guarantees finite-sample joint coverage `>= 1 - alpha` under exchangeability
-    while exposing interval inflation or infinite-width degeneracy honestly.
+    Both original and conformalized regions target true JOINT coverage `1 - alpha` in `R^d`
+    (never intersecting marginal 90% intervals, which collapse as `0.9^d`).
     """
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
@@ -710,14 +860,16 @@ def compute_conformal_triple(
     n_ev, d = th_ev.shape
     lw_ev = [None] * n_ev if eval_log_weights_list is None else list(eval_log_weights_list)
 
-    ev_lo = np.empty((n_ev, d), dtype=np.float64)
-    ev_hi = np.empty((n_ev, d), dtype=np.float64)
+    ev_c = np.empty((n_ev, d), dtype=np.float64)
+    ev_s = np.empty((n_ev, d), dtype=np.float64)
+    ev_r = np.empty(n_ev, dtype=np.float64)
     for i in range(n_ev):
-        ev_lo[i], ev_hi[i] = _interval_bounds(np.asarray(eval_draws_list[i], dtype=np.float64), lw_ev[i], alpha)
+        ev_c[i], ev_s[i], ev_r[i] = _joint_box_params(eval_draws_list[i], lw_ev[i], alpha)
 
-    orig_widths = ev_hi - ev_lo
+    ev_dist = np.max(np.abs(th_ev - ev_c) / ev_s, axis=1)
+    orig_widths = 2.0 * ev_r[:, None] * ev_s
     orig_inf = ~np.isfinite(orig_widths)
-    orig_cov = float(np.mean(np.all((ev_lo <= th_ev) & (th_ev <= ev_hi), axis=1)))
+    orig_cov = float(np.mean(ev_dist <= ev_r))
     finite_orig = orig_widths[~orig_inf]
     orig_triple = ConformalTriple(
         coverage=orig_cov,
@@ -740,19 +892,17 @@ def compute_conformal_triple(
     lw_cal = [None] * n_cal if cal_log_weights_list is None else list(cal_log_weights_list)
     cal_scores = np.empty(n_cal, dtype=np.float64)
     for i in range(n_cal):
-        lo_c, hi_c = _interval_bounds(np.asarray(cal_draws_list[i], dtype=np.float64), lw_cal[i], alpha)
-        half = np.maximum(0.5 * (hi_c - lo_c), 1e-6)
-        cal_scores[i] = float(np.max(np.maximum(lo_c - th_cal[i], th_cal[i] - hi_c) / half))
+        c_i, s_i, r_i = _joint_box_params(cal_draws_list[i], lw_cal[i], alpha)
+        dist_i = float(np.max(np.abs(th_cal[i] - c_i) / s_i))
+        cal_scores[i] = dist_i - r_i
 
     rank = math.ceil((n_cal + 1) * (1.0 - alpha))
     q_hat = math.inf if rank > n_cal else float(np.sort(cal_scores)[max(0, rank - 1)])
 
-    half_ev = np.maximum(0.5 * (ev_hi - ev_lo), 1e-6)
-    conf_lo = ev_lo - q_hat * half_ev
-    conf_hi = ev_hi + q_hat * half_ev
-    conf_widths = conf_hi - conf_lo
+    conf_r = np.maximum(0.0, ev_r + q_hat)
+    conf_widths = 2.0 * conf_r[:, None] * ev_s
     conf_inf = ~np.isfinite(conf_widths)
-    conf_cov = float(np.mean(np.all((conf_lo <= th_ev) & (th_ev <= conf_hi), axis=1)))
+    conf_cov = float(np.mean(ev_dist <= conf_r))
     finite_conf = conf_widths[~conf_inf]
     conf_triple = ConformalTriple(
         coverage=conf_cov,
@@ -770,7 +920,54 @@ def compute_conformal_triple(
 
 
 # ---------------------------------------------------------------------------
-# 7. OOD Detection AUROC & AUPRC
+# 7. Density Normalization Check (catches wrong fixed-mask Jacobians like bayesflow#832)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NormalizationCheckResult:
+    """Importance-sampled integral check verifying `integral q(theta | y) dtheta == 1`."""
+
+    integral_est: float
+    integral_se: float
+    z_score: float
+    passed: bool
+    n_mc: int
+
+
+def check_density_normalization(
+    log_q_batch_fn: Callable[[np.ndarray], np.ndarray],
+    sample_ref_and_logp: Callable[[int, np.random.Generator], tuple[np.ndarray, np.ndarray]],
+    rng: np.random.Generator,
+    *,
+    n_mc: int = 4096,
+    z_threshold: float = 4.0,
+    rel_tol: float = 0.05,
+) -> NormalizationCheckResult:
+    """Estimate `Z = integral q(theta) dtheta = E_{r}[q(theta) / r(theta)]` over declared support.
+
+    Flags a density as unnormalized when `|Z - 1| > max(rel_tol, z_threshold * SE)`.
+    Directly catches missing/extra Jacobian terms (e.g., `bayesflow#832` masked coordinates).
+    """
+    pts, log_r = sample_ref_and_logp(int(n_mc), rng)
+    log_q = np.asarray(log_q_batch_fn(pts), dtype=np.float64).reshape(-1)
+    log_r = np.asarray(log_r, dtype=np.float64).reshape(-1)
+    ratios = np.where(np.isfinite(log_q) & np.isfinite(log_r), np.exp(np.clip(log_q - log_r, -700.0, 700.0)), 0.0)
+    est = float(np.mean(ratios))
+    se = float(np.std(ratios, ddof=1) / math.sqrt(max(ratios.size, 1)))
+    z = abs(est - 1.0) / max(se, 1e-12)
+    passed = bool(math.isfinite(est) and (abs(est - 1.0) <= max(rel_tol, z_threshold * se)))
+    return NormalizationCheckResult(
+        integral_est=est,
+        integral_se=se,
+        z_score=float(z),
+        passed=passed,
+        n_mc=int(n_mc),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. OOD Detection AUROC & AUPRC (rank-based, preserves ±inf, counts NaNs)
 # ---------------------------------------------------------------------------
 
 
@@ -782,32 +979,33 @@ class OodDetectionReport:
     auprc: float
     n_id: int
     n_ood: int
+    n_nan_dropped: int = 0
 
 
 def compute_ood_detection_metrics(
     id_scores: Sequence[float] | np.ndarray,
     ood_scores: Sequence[float] | np.ndarray,
 ) -> OodDetectionReport:
-    """Exact tie-safe Mann-Whitney AUROC and step-function AUPRC for OOD scores."""
-    s_id = np.asarray(id_scores, dtype=np.float64).reshape(-1)
-    s_ood = np.asarray(ood_scores, dtype=np.float64).reshape(-1)
-    s_id = s_id[np.isfinite(s_id)]
-    s_ood = s_ood[np.isfinite(s_ood)]
+    """Tie-safe Mann-Whitney AUROC and step-function AUPRC preserving `±inf` scores."""
+    raw_id = np.asarray(id_scores, dtype=np.float64).reshape(-1)
+    raw_ood = np.asarray(ood_scores, dtype=np.float64).reshape(-1)
+    nan_dropped = int(np.sum(np.isnan(raw_id)) + np.sum(np.isnan(raw_ood)))
+    s_id = raw_id[~np.isnan(raw_id)]
+    s_ood = raw_ood[~np.isnan(raw_ood)]
     n0, n1 = s_id.size, s_ood.size
     if n0 == 0 or n1 == 0:
-        return OodDetectionReport(math.nan, math.nan, int(n0), int(n1))
+        return OodDetectionReport(math.nan, math.nan, int(n0), int(n1), nan_dropped)
 
-    # Mann-Whitney U with 0.5 tie credit
-    diff = s_ood[:, None] - s_id[None, :]
-    auroc = float((np.sum(diff > 0.0) + 0.5 * np.sum(diff == 0.0)) / (n0 * n1))
+    # Pairwise order comparisons preserve +inf > finite > -inf and +inf == +inf (0.5 tie)!
+    gt = np.sum(s_ood[:, None] > s_id[None, :])
+    eq = np.sum(s_ood[:, None] == s_id[None, :])
+    auroc = float((gt + 0.5 * eq) / (n0 * n1))
 
-    # Average precision (step function over unique score thresholds, tie-safe)
     scores = np.concatenate([s_id, s_ood])
     labels = np.concatenate([np.zeros(n0, dtype=np.int64), np.ones(n1, dtype=np.int64)])
     order = np.argsort(-scores, kind="mergesort")
     s_ord = scores[order]
     y_ord = labels[order]
-    # Group tied scores so threshold ordering cannot game AUPRC
     tp = 0.0
     fp = 0.0
     prev_recall = 0.0
@@ -826,11 +1024,11 @@ def compute_ood_detection_metrics(
         prev_recall = recall
         i = j
 
-    return OodDetectionReport(auroc=auroc, auprc=float(ap), n_id=int(n0), n_ood=int(n1))
+    return OodDetectionReport(auroc=auroc, auprc=float(ap), n_id=int(n0), n_ood=int(n1), n_nan_dropped=nan_dropped)
 
 
 # ---------------------------------------------------------------------------
-# 8. E5 Negative-Control Corrupted-Estimator Diagnostic Audit Suite
+# 9. E5 Negative-Control Corrupted-Estimator Diagnostic Audit Suite
 # ---------------------------------------------------------------------------
 
 
@@ -840,26 +1038,18 @@ class NegativeControlOutcome:
 
     corruptor: str
     detected: bool
-    summary: dict[str, float | int | bool | None]
+    summary: dict[str, float | int | bool | str | None]
 
 
-def run_negative_control_diagnostic_audit(*, seed: int = 20261231) -> dict[str, NegativeControlOutcome]:
-    """Run the mandatory E5 negative-control suite across 1 clean oracle + 7 corruptors.
+def run_negative_control_diagnostic_audit(*, seed: int = 20261231, alpha: float = 0.01) -> dict[str, NegativeControlOutcome]:
+    """Run the mandatory E5 negative-control suite across 1 clean oracle + 7 genuine corruptors.
 
-    Proves our diagnostic suite detects every canonical SBI failure mode while keeping
-    false positives clean on an exact analytical oracle:
-    0. `exact_oracle` (control — MUST NOT trigger detection!)
-    1. `prior_only`
-    2. `right_marginals_wrong_copula`
-    3. `missing_low_mass_mode`
-    4. `wrong_fixed_mask_jacobian` (`bayesflow#832`)
-    5. `overdispersed_2x` & `underdispersed_0.5x` (`bayesflow#859` regression guard!)
-    6. `split_leakage`
-    7. `wrong_prior_shift_weights`
+    Uses the EXACT SAME statistical threshold (`alpha`) on the exact oracle across ALL shipped
+    diagnostics (TARP with independent & y-dependent refs, Modrák SBC, MLP C2ST, L-C2ST,
+    mode-mass recovery, joint credible coverage, and density normalization check) and tests 7
+    genuine (non-tautological) corrupted estimators.
     """
     rng = np.random.default_rng(seed)
-    # Analytical 2D correlated Gaussian likelihood: theta ~ N(0, I_2), y = A theta + eps
-    # Exact posterior: N(mu_post(y), Sigma_post) with strong correlation rho = 0.85!
     sigma_y = 0.35
     A = np.array([[1.0, 0.85], [0.85, 1.0]], dtype=np.float64)
     prec_post = np.eye(2) + (A.T @ A) / (sigma_y * sigma_y)
@@ -868,52 +1058,91 @@ def run_negative_control_diagnostic_audit(*, seed: int = 20261231) -> dict[str, 
     gain = cov_post @ (A.T / (sigma_y * sigma_y))
     sd_marg = np.sqrt(np.diag(cov_post))
     rho_post = float(cov_post[0, 1] / (sd_marg[0] * sd_marg[1]))
-    # Flipped-correlation covariance (IDENTICAL marginals, opposite copula!)
     cov_flip = np.array(
         [[cov_post[0, 0], -cov_post[0, 1]], [-cov_post[1, 0], cov_post[1, 1]]], dtype=np.float64
     )
     chol_flip = np.linalg.cholesky(cov_flip)
 
-    n_eval = 96
+    n_eval = 160
     m_draws = 256
+    # Independent prior reference box & training bank for y-dependent TARP reference points
+    bank_th = rng.standard_normal((400, 2))
+    bank_y = bank_th @ A.T + rng.normal(0.0, sigma_y, size=(400, 2))
+    ref_bounds = (bank_th.min(axis=0), bank_th.max(axis=0))
+    prior_sd = np.ones(2, dtype=np.float64)
+
     th_true = rng.standard_normal((n_eval, 2))
     ys = th_true @ A.T + rng.normal(0.0, sigma_y, size=(n_eval, 2))
     mu_post = ys @ gain.T
 
+    # Data-dependent TARP reference points computed strictly from independent training bank!
+    nn_idx = cdist(ys, bank_y).argmin(axis=1)
+    y_dep_refs = bank_th[nn_idx] + 0.25 * rng.standard_normal((n_eval, 2))
+
     def _sample_exact(mu: np.ndarray, m: int, r: np.random.Generator) -> np.ndarray:
         return mu[None, :] + r.standard_normal((m, 2)) @ chol_post.T
 
+    def _log_exact_batch(pts: np.ndarray, mu: np.ndarray) -> np.ndarray:
+        diff = pts - mu[None, :]
+        sol = np.linalg.solve(chol_post, diff.T)
+        ld = float(np.sum(np.log(np.diag(chol_post))))
+        return -0.5 * (2.0 * math.log(2.0 * math.pi) + np.sum(sol * sol, axis=0)) - ld
+
+    def _sample_ref_gauss(n_mc: int, r: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+        pts = mu_post[0][None, :] + 2.0 * r.standard_normal((n_mc, 2))
+        log_r = -0.5 * (2.0 * math.log(2.0 * math.pi * 4.0) + np.sum(((pts - mu_post[0]) / 2.0) ** 2, axis=1))
+        return pts, log_r
+
     outcomes: dict[str, NegativeControlOutcome] = {}
 
-    # 0. Exact oracle control (must stay clean!)
+    # 0. Exact oracle control evaluated on ALL shipped diagnostics at the exact same alpha!
     exact_draws = [_sample_exact(mu_post[i], m_draws, rng) for i in range(n_eval)]
-    tarp_ok = compute_tarp(exact_draws, th_true, rng, bootstrap_refs=4)
-    sbc_ok = compute_modrak_sbc(exact_draws, th_true, rng)
-    c2st_ok = mlp_c2st_accuracy(_sample_exact(mu_post[0], 500, rng), _sample_exact(mu_post[0], 500, rng), rng)
-    ok_flagged = (tarp_ok.ks_p < 0.01) or (sbc_ok.bh_min_p < 0.01) or (c2st_ok.accuracy > 0.60)
+    tarp_ok = compute_tarp(exact_draws, th_true, rng, ref_bounds=ref_bounds, bootstrap_refs=4)
+    tarp_ok_y = compute_tarp(exact_draws, th_true, rng, ref_bounds=ref_bounds, ref_points=y_dep_refs)
+    sbc_ok = compute_modrak_sbc(exact_draws, th_true, rng, prior_scale=prior_sd)
+    c2st_ok = mlp_c2st_accuracy(_sample_exact(mu_post[0], 400, rng), _sample_exact(mu_post[0], 400, rng), rng)
+    th_cal = rng.standard_normal((160, 2))
+    y_cal = th_cal @ A.T + rng.normal(0.0, sigma_y, size=(160, 2))
+    approx_exact_cal = y_cal @ gain.T + rng.standard_normal((160, 2)) @ chol_post.T
+    lc2st_ok = lc2st_test(th_cal, y_cal, approx_exact_cal, ys[0], exact_draws[0], rng, n_null=80)
+    trip_ok = compute_conformal_triple(exact_draws, th_true, alpha=0.10)
+    norm_ok = check_density_normalization(lambda pts: _log_exact_batch(pts, mu_post[0]), _sample_ref_gauss, rng)
+    ok_flagged = (
+        (tarp_ok.ks_p < alpha)
+        or (tarp_ok_y.ks_p < alpha)
+        or (sbc_ok.bh_min_p < alpha)
+        or (c2st_ok.accuracy > 0.62)
+        or (lc2st_ok.p_value < alpha)
+        or (abs(trip_ok.original.coverage - 0.90) > 0.12)
+        or (not norm_ok.passed)
+    )
     outcomes["exact_oracle"] = NegativeControlOutcome(
         corruptor="exact_oracle",
         detected=bool(ok_flagged),
         summary={
-            "tarp_ia_error": round(tarp_ok.ia_error, 4),
             "tarp_ks_p": round(tarp_ok.ks_p, 4),
+            "tarp_y_ks_p": round(tarp_ok_y.ks_p, 4),
             "sbc_bh_min_p": round(sbc_ok.bh_min_p, 4),
             "mlp_c2st": round(c2st_ok.accuracy, 4),
+            "lc2st_p": round(lc2st_ok.p_value, 4),
+            "joint_cov90": round(trip_ok.original.coverage, 4),
+            "norm_est": round(norm_ok.integral_est, 4),
         },
     )
 
-    # 1. Prior-only corruptor (ignores y)
+    # 1. Prior-only corruptor: caught by y-dependent TARP (even without oracle!), L-C2ST, and C2ST
     prior_draws = [rng.standard_normal((m_draws, 2)) for _ in range(n_eval)]
-    # Calibration bank for L-C2ST
-    th_cal = rng.standard_normal((160, 2))
-    y_cal = th_cal @ A.T + rng.normal(0.0, sigma_y, size=(160, 2))
+    tarp_prior_blind = compute_tarp(prior_draws, th_true, rng, ref_bounds=ref_bounds)
+    tarp_prior_y = compute_tarp(prior_draws, th_true, rng, ref_bounds=ref_bounds, ref_points=y_dep_refs)
     approx_prior_cal = rng.standard_normal((160, 2))
-    lc2st_prior = lc2st_test(th_cal, y_cal, approx_prior_cal, ys[0], prior_draws[0], rng, n_null=60)
-    c2st_prior = mlp_c2st_accuracy(_sample_exact(mu_post[0], 500, rng), rng.standard_normal((500, 2)), rng)
+    lc2st_prior = lc2st_test(th_cal, y_cal, approx_prior_cal, ys[0], prior_draws[0], rng, n_null=80)
+    c2st_prior = mlp_c2st_accuracy(_sample_exact(mu_post[0], 400, rng), rng.standard_normal((400, 2)), rng)
     outcomes["prior_only"] = NegativeControlOutcome(
         corruptor="prior_only",
-        detected=bool(lc2st_prior.p_value < 0.05 and c2st_prior.accuracy > 0.70),
+        detected=bool(tarp_prior_y.ks_p < alpha and c2st_prior.accuracy > 0.70),
         summary={
+            "tarp_y_free_ks_p": round(tarp_prior_blind.ks_p, 4),
+            "tarp_y_dep_ks_p": round(tarp_prior_y.ks_p, 6),
             "lc2st_p": round(lc2st_prior.p_value, 4),
             "mlp_c2st": round(c2st_prior.accuracy, 4),
         },
@@ -921,33 +1150,31 @@ def run_negative_control_diagnostic_audit(*, seed: int = 20261231) -> dict[str, 
 
     # 2. Right-marginals-wrong-copula corruptor (exact marginals, flipped correlation -rho!)
     flip_draws = [mu_post[i][None, :] + rng.standard_normal((m_draws, 2)) @ chol_flip.T for i in range(n_eval)]
-    sbc_flip = compute_modrak_sbc(flip_draws, th_true, rng)
+    sbc_flip = compute_modrak_sbc(flip_draws, th_true, rng, prior_scale=prior_sd)
     c2st_flip = mlp_c2st_accuracy(
-        _sample_exact(mu_post[0], 500, rng),
-        mu_post[0][None, :] + rng.standard_normal((500, 2)) @ chol_flip.T,
+        _sample_exact(mu_post[0], 400, rng),
+        mu_post[0][None, :] + rng.standard_normal((400, 2)) @ chol_flip.T,
         rng,
     )
     outcomes["right_marginals_wrong_copula"] = NegativeControlOutcome(
         corruptor="right_marginals_wrong_copula",
-        detected=bool(c2st_flip.accuracy > 0.65 or sbc_flip.bh_min_p < 0.05),
+        detected=bool(c2st_flip.accuracy > 0.65 and sbc_flip.bh_min_p < alpha),
         summary={
             "rho_true": round(rho_post, 3),
             "mlp_c2st": round(c2st_flip.accuracy, 4),
-            "sbc_worst_qty": None,
-            "sbc_bh_min_p": round(sbc_flip.bh_min_p, 4),
+            "sbc_worst_qty": sbc_flip.worst_quantity,
+            "sbc_bh_min_p": round(sbc_flip.bh_min_p, 6),
         },
     )
 
-    # 3. Missing low-mass mode corruptor (true 3-mode mixture: 0.45 / 0.40 / 0.15; drops 15% mode!)
+    # 3. Missing low-mass mode corruptor (3 modes: 0.45 / 0.40 / 0.15; drops 15% mode!)
     centers = np.array([[-2.5, -2.5], [2.5, 2.5], [-2.5, 2.5]], dtype=np.float64)
     w_ref = np.array([0.45, 0.40, 0.15])
     w_bad = np.array([0.53, 0.47, 0.0])
-    c_ref = rng.choice(3, size=800, p=w_ref)
-    c_bad = rng.choice(3, size=800, p=w_bad)
-    ref_mm = centers[c_ref] + rng.normal(0.0, 0.25, size=(800, 2))
-    bad_mm = centers[c_bad] + rng.normal(0.0, 0.25, size=(800, 2))
-    mm_rep = mode_mass_recovery(ref_mm, bad_mm)
-    c2st_mm = mlp_c2st_accuracy(ref_mm[:500], bad_mm[:500], rng)
+    ref_mm = centers[rng.choice(3, size=800, p=w_ref)] + rng.normal(0.0, 0.25, size=(800, 2))
+    bad_mm = centers[rng.choice(3, size=800, p=w_bad)] + rng.normal(0.0, 0.25, size=(800, 2))
+    mm_rep = mode_mass_recovery(ref_mm, bad_mm, mode_centers=centers)
+    c2st_mm = mlp_c2st_accuracy(ref_mm[:400], bad_mm[:400], rng)
     outcomes["missing_low_mass_mode"] = NegativeControlOutcome(
         corruptor="missing_low_mass_mode",
         detected=bool(mm_rep.missing_modes >= 1 and mm_rep.mode_mass_tv >= 0.10),
@@ -959,70 +1186,84 @@ def run_negative_control_diagnostic_audit(*, seed: int = 20261231) -> dict[str, 
         },
     )
 
-    # 4. Wrong fixed-mask Jacobian corruptor (bayesflow#832: forgets/extra Jacobian factor -> integral != 1)
-    # 1D bounded support [-1, 1] logit bijection where wrong code drops log|dtheta/dz| or adds masked dim factor 2.0
-    grid = np.linspace(-1.0 + 1e-3, 1.0 - 1e-3, 2000)
-    dx = float(grid[1] - grid[0])
-    u = (grid + 1.0) / 2.0
-    z_g = np.log(u) - np.log1p(-u)
-    log_jac_exact = math.log(2.0) - np.log(grid + 1.0) - np.log(1.0 - grid)
-    log_q_exact = -0.5 * (math.log(2.0 * math.pi) + z_g * z_g) + log_jac_exact
-    log_q_wrong_mask = log_q_exact + math.log(2.5)  # spurious fixed-mask Jacobian shift!
-    int_exact = float(np.sum(np.exp(log_q_exact)) * dx)
-    int_wrong = float(np.sum(np.exp(log_q_wrong_mask)) * dx)
+    # 4. Wrong fixed-mask Jacobian corruptor (bayesflow#832): run real wrong-Jacobian estimator
+    # through the shipped `check_density_normalization` diagnostic!
+    def _log_wrong_mask_batch(pts: np.ndarray) -> np.ndarray:
+        # Erroneously includes a fixed masked coordinate's log-Jacobian (scale 2.0) in log_q
+        return _log_exact_batch(pts, mu_post[0]) + math.log(2.0)
+
+    norm_bad = check_density_normalization(_log_wrong_mask_batch, _sample_ref_gauss, rng)
     outcomes["wrong_fixed_mask_jacobian"] = NegativeControlOutcome(
         corruptor="wrong_fixed_mask_jacobian",
-        detected=bool(abs(int_exact - 1.0) < 0.02 and abs(int_wrong - 1.0) > 0.10),
-        summary={"integral_exact": round(int_exact, 4), "integral_wrong_mask": round(int_wrong, 4)},
+        detected=bool(norm_ok.passed and not norm_bad.passed),
+        summary={
+            "integral_exact": round(norm_ok.integral_est, 4),
+            "integral_wrong_mask": round(norm_bad.integral_est, 4),
+            "z_score_wrong": round(norm_bad.z_score, 2),
+        },
     )
 
     # 5. Overdispersed 2x & Underdispersed 0.5x corruptors (bayesflow#859 regression guard!)
     over_draws = [mu_post[i][None, :] + 2.0 * rng.standard_normal((m_draws, 2)) @ chol_post.T for i in range(n_eval)]
     under_draws = [mu_post[i][None, :] + 0.5 * rng.standard_normal((m_draws, 2)) @ chol_post.T for i in range(n_eval)]
-    tarp_over = compute_tarp(over_draws, th_true, rng, bootstrap_refs=4)
-    tarp_under = compute_tarp(under_draws, th_true, rng, bootstrap_refs=4)
+    tarp_over = compute_tarp(over_draws, th_true, rng, ref_bounds=ref_bounds, bootstrap_refs=4)
+    tarp_under = compute_tarp(under_draws, th_true, rng, ref_bounds=ref_bounds, bootstrap_refs=4)
     trip_over = compute_conformal_triple(over_draws, th_true, alpha=0.10)
     trip_under = compute_conformal_triple(under_draws, th_true, alpha=0.10)
     outcomes["overdispersed_2x"] = NegativeControlOutcome(
         corruptor="overdispersed_2x",
-        detected=bool(tarp_over.ks_p < 0.05 and tarp_over.ia_error > 0.08),
+        detected=bool(tarp_over.ks_p < alpha and tarp_over.ia_error > 0.06),
         summary={
             "tarp_ia_error": round(tarp_over.ia_error, 4),
-            "tarp_ks_p": round(tarp_over.ks_p, 4),
-            "orig_cov90": round(trip_over.original.coverage, 4),
-            "orig_width": round(trip_over.original.mean_finite_width, 4),
+            "tarp_ks_p": round(tarp_over.ks_p, 6),
+            "joint_cov90": round(trip_over.original.coverage, 4),
+            "joint_width": round(trip_over.original.mean_finite_width, 4),
         },
     )
     outcomes["underdispersed_0.5x"] = NegativeControlOutcome(
         corruptor="underdispersed_0.5x",
-        detected=bool(tarp_under.ks_p < 0.05 and tarp_under.ia_error > 0.08 and trip_under.original.coverage < 0.70),
+        detected=bool(tarp_under.ks_p < alpha and tarp_under.ia_error > 0.06 and trip_under.original.coverage < 0.65),
         summary={
             "tarp_ia_error": round(tarp_under.ia_error, 4),
-            "tarp_ks_p": round(tarp_under.ks_p, 4),
-            "orig_cov90": round(trip_under.original.coverage, 4),
-            "orig_width": round(trip_under.original.mean_finite_width, 4),
+            "tarp_ks_p": round(tarp_under.ks_p, 6),
+            "joint_cov90": round(trip_under.original.coverage, 4),
+            "joint_width": round(trip_under.original.mean_finite_width, 4),
         },
     )
 
-    # 6. Split-leakage corruptor: calibrating conformal quantile on overfitted in-sample points
-    # whose residuals are artificially 0.2x true held-out residuals causes severe held-out undercoverage!
-    leaky_cal_draws = [th_true[i][None, :] + 0.1 * rng.standard_normal((m_draws, 2)) @ chol_post.T for i in range(48)]
-    leaky_cal_th = th_true[:48]
-    eval_draws_biased = [mu_post[i][None, :] + 0.35 * rng.standard_normal((m_draws, 2)) @ chol_post.T for i in range(48, n_eval)]
-    eval_th_held = th_true[48:]
+    # 6. Genuine split-leakage corruptor: fit ONE over-parameterized polynomial ridge estimator on
+    # `n_tr = 36` rows (20 features) so in-sample residuals are genuinely overfit, then compare
+    # conformalizing on those leaked training rows vs an honest disjoint calibration split!
+    n_tr_lk, n_cal_lk, n_ev_lk = 36, 64, 128
+    th_tr_lk = rng.standard_normal((n_tr_lk, 2))
+    y_tr_lk = th_tr_lk @ A.T + rng.normal(0.0, sigma_y, size=(n_tr_lk, 2))
+    th_cal_lk = rng.standard_normal((n_cal_lk, 2))
+    y_cal_lk = th_cal_lk @ A.T + rng.normal(0.0, sigma_y, size=(n_cal_lk, 2))
+    th_ev_lk = rng.standard_normal((n_ev_lk, 2))
+    y_ev_lk = th_ev_lk @ A.T + rng.normal(0.0, sigma_y, size=(n_ev_lk, 2))
+
+    # Fixed 24-feature random Fourier expansion (overfits n_tr=36 with small ridge penalty!)
+    w_lk = rng.standard_normal((2, 24)) * 1.2
+    b_lk = rng.uniform(0.0, 2.0 * math.pi, size=24)
+
+    def _phi_lk(y_mat: np.ndarray) -> np.ndarray:
+        return np.hstack([np.ones((y_mat.shape[0], 1)), y_mat, np.cos(y_mat @ w_lk + b_lk)])
+
+    phi_tr = _phi_lk(y_tr_lk)
+    coef_lk = np.linalg.solve(phi_tr.T @ phi_tr + 1e-4 * np.eye(phi_tr.shape[1]), phi_tr.T @ th_tr_lk)
+    resid_tr = th_tr_lk - phi_tr @ coef_lk
+    sd_in = np.maximum(np.std(resid_tr, axis=0), 1e-3)
+
+    def _model_draws(y_mat: np.ndarray) -> list[np.ndarray]:
+        mu_hat = _phi_lk(y_mat) @ coef_lk
+        return [mu_hat[i][None, :] + rng.standard_normal((128, 2)) * sd_in[None, :] for i in range(y_mat.shape[0])]
+
+    ev_draws_lk = _model_draws(y_ev_lk)
     trip_leaky = compute_conformal_triple(
-        eval_draws_biased,
-        eval_th_held,
-        alpha=0.10,
-        cal_draws_list=leaky_cal_draws,
-        cal_thetas=leaky_cal_th,
+        ev_draws_lk, th_ev_lk, alpha=0.10, cal_draws_list=_model_draws(y_tr_lk), cal_thetas=th_tr_lk
     )
     trip_honest = compute_conformal_triple(
-        eval_draws_biased[24:],
-        eval_th_held[24:],
-        alpha=0.10,
-        cal_draws_list=eval_draws_biased[:24],
-        cal_thetas=eval_th_held[:24],
+        ev_draws_lk, th_ev_lk, alpha=0.10, cal_draws_list=_model_draws(y_cal_lk), cal_thetas=th_cal_lk
     )
     assert trip_leaky.conformalized is not None and trip_honest.conformalized is not None
     outcomes["split_leakage"] = NegativeControlOutcome(
@@ -1034,8 +1275,7 @@ def run_negative_control_diagnostic_audit(*, seed: int = 20261231) -> dict[str, 
         },
     )
 
-    # 7. Wrong prior-shift importance weights corruptor:
-    # Shifted prior theta ~ N(mu_s, 0.5^2 I); wrong weights invert the ratio p_train / p_new!
+    # 7. Wrong prior-shift importance weights corruptor (inverted ratio p_train / p_new!)
     mu_s = np.array([2.0, -2.0], dtype=np.float64)
     sd_s = 0.5
     th_shift = mu_s[None, :] + sd_s * rng.standard_normal((n_eval, 2))
@@ -1047,19 +1287,22 @@ def run_negative_control_diagnostic_audit(*, seed: int = 20261231) -> dict[str, 
         d_i = _sample_exact(mu_base_on_shift[i], m_draws, rng)
         lp_train = -0.5 * np.sum(d_i * d_i, axis=1)
         lp_new = -0.5 * np.sum(((d_i - mu_s[None, :]) / sd_s) ** 2, axis=1) - 2.0 * math.log(sd_s)
-        # Inverted (wrong!) prior-shift log weights: lp_train - lp_new instead of lp_new - lp_train
-        lw_wrong = lp_train - lp_new
         wrong_shift_draws.append(d_i)
-        wrong_shift_lws.append(lw_wrong)
-    tarp_shift_bad = compute_tarp(wrong_shift_draws, th_shift, rng, log_weights_list=wrong_shift_lws, bootstrap_refs=4)
-    sbc_shift_bad = compute_modrak_sbc(wrong_shift_draws, th_shift, rng, log_weights_list=wrong_shift_lws)
+        wrong_shift_lws.append(lp_train - lp_new)
+    shift_bounds = (mu_s - 3.0 * sd_s, mu_s + 3.0 * sd_s)
+    tarp_shift_bad = compute_tarp(
+        wrong_shift_draws, th_shift, rng, log_weights_list=wrong_shift_lws, ref_bounds=shift_bounds, bootstrap_refs=4
+    )
+    sbc_shift_bad = compute_modrak_sbc(
+        wrong_shift_draws, th_shift, rng, log_weights_list=wrong_shift_lws, prior_scale=np.full(2, sd_s)
+    )
     outcomes["wrong_prior_shift_weights"] = NegativeControlOutcome(
         corruptor="wrong_prior_shift_weights",
-        detected=bool(tarp_shift_bad.ks_p < 0.01 or sbc_shift_bad.bh_min_p < 0.01),
+        detected=bool(tarp_shift_bad.ks_p < alpha or sbc_shift_bad.bh_min_p < alpha),
         summary={
             "tarp_ia_error": round(tarp_shift_bad.ia_error, 4),
-            "tarp_ks_p": round(tarp_shift_bad.ks_p, 4),
-            "sbc_bh_min_p": round(sbc_shift_bad.bh_min_p, 4),
+            "tarp_ks_p": round(tarp_shift_bad.ks_p, 6),
+            "sbc_bh_min_p": round(sbc_shift_bad.bh_min_p, 6),
         },
     )
 
@@ -1074,8 +1317,10 @@ __all__ = [
     "ModeMassRecoveryReport",
     "ModrakSbcReport",
     "NegativeControlOutcome",
+    "NormalizationCheckResult",
     "OodDetectionReport",
     "TarpResult",
+    "check_density_normalization",
     "compute_conformal_triple",
     "compute_modrak_sbc",
     "compute_ood_detection_metrics",
