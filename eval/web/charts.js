@@ -14,6 +14,12 @@ function EvalCharts({ esc, label, fmt }) {
     bias_ess_per_1k_evals: [-3, 3],
   };
   const logKeys = ["energy_score", "marginal_crps", "total_wall_k1000_s", "infer_ms", "ratio"];
+  // Durations (in seconds) and memory (in MB) read better at round units than at powers of ten.
+  const time = { range: [-2, 3], ticks: [0.0001, 0.001, 0.01, 0.1, 1, 10, 60, 600, 3600, 36000] };
+  const units = {
+    time_to_400_min_ess_warm_s: time, time_to_400_min_ess_cold_s: time, time_to_400_bias_ess_s: time,
+    max_rss_mb: { range: [1.5, 4.5], ticks: [1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144] },
+  };
   const signedLogKeys = ["heldout_log_q", "joint_nll", "marginal_nll"];
   const fixed = { ref_c2st: [0.5, 1], coverage_90: [0, 1] };
   const signedLog = (v) => Math.sign(v) * Math.log10(1 + Math.abs(v));
@@ -23,7 +29,14 @@ function EvalCharts({ esc, label, fmt }) {
   function scale(key, observed) {
     const values = observed.filter(Number.isFinite);
     let to, lo, hi, ticks;
-    if (logRange[key] || logKeys.includes(key)) {
+    if (units[key]) {
+      to = (v) => Math.log10(Math.max(v, 1e-12));
+      const seen = values.filter((v) => v > 0).map(to);
+      [lo, hi] = units[key].range;
+      lo = Math.min(lo, ...seen);
+      hi = Math.max(hi, ...seen);
+      ticks = units[key].ticks.filter((v) => to(v) >= lo && to(v) <= hi).map((v) => ({ v, text: fmt(v, key, true) }));
+    } else if (logRange[key] || logKeys.includes(key)) {
       to = (v) => Math.log10(Math.max(v, 1e-12));
       const seen = values.filter((v) => v > 0).map(to);
       [lo, hi] = logRange[key] ?? [Infinity, -Infinity];

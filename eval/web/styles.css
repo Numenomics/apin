@@ -199,11 +199,13 @@ main button {
   border-color: var(--num-plum);
 }
 .tabs button:disabled,
-.seg button:disabled {
+.seg [aria-disabled="true"],
+.seg [aria-disabled="true"]:hover {
   color: var(--num-muted);
   cursor: default;
 }
 .controls {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -237,6 +239,22 @@ main button {
 .seg [aria-pressed="true"]:hover {
   background: var(--num-plum);
   color: var(--num-on-accent);
+}
+
+/* Placed against the bar, so that the rounded clip of the switch does not cut it off. */
+.why {
+  display: none;
+  position: absolute;
+  z-index: 3;
+  top: calc(100% + 1px);
+  left: 0;
+  max-width: 100%;
+  padding: 5px 12px;
+  background: var(--num-ink);
+  color: var(--num-paper);
+}
+.seg [aria-disabled="true"]:is(:hover, :focus) + .why {
+  display: block;
 }
 
 .block {
@@ -452,6 +470,10 @@ button.row:hover {
   height: 14px;
   outline: 2px solid var(--num-paper);
 }
+.plot > .mark.off {
+  opacity: 0.4;
+  filter: grayscale(1);
+}
 .plot > .high {
   top: 33%;
 }
@@ -587,6 +609,55 @@ td .unit {
 }
 .clean-key .ratio {
   margin-right: 5px;
+}
+
+/* What a cost includes: one strip of phases for each time, aligned so that they compare by eye. */
+.cost-key {
+  margin-top: 14px;
+  font-size: 15px;
+  color: var(--num-body);
+}
+.cost-key p {
+  max-width: 88ch;
+}
+.cost-key dl {
+  margin: 8px 0 0;
+}
+.cost-key dl > div {
+  display: grid;
+  grid-template-columns: 5.2rem auto 1fr;
+  align-items: center;
+  gap: 2px 14px;
+  padding: 2px 0;
+}
+.cost-key dd {
+  margin: 0;
+}
+.cost-key .chosen {
+  color: var(--num-ink);
+}
+.cost-key .chosen dt {
+  font-weight: 700;
+}
+.phases {
+  display: flex;
+  gap: 2px;
+}
+.phases i {
+  width: 4.7rem;
+  border: 1px dashed var(--num-line);
+  font-style: normal;
+  font-size: 13px;
+  text-align: center;
+  color: var(--num-muted);
+}
+.phases .on {
+  border: 1px solid transparent;
+  background: var(--num-wash);
+  color: inherit;
+}
+.chosen .phases .on {
+  background: var(--num-plum-wash);
 }
 
 /* Diagnostics: the words, then one question per column */
@@ -1164,6 +1235,13 @@ details p {
   }
 }
 @container (width < 640px) {
+  .cost-key dl > div {
+    grid-template-columns: 4.6rem minmax(0, 1fr);
+    padding: 5px 0;
+  }
+  .cost-key dd:last-child {
+    grid-column: 1 / -1;
+  }
   .row,
   .own-1 > .row {
     grid-template-columns: 1fr var(--own) 14px;

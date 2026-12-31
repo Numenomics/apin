@@ -94,9 +94,12 @@ V08_BNN_SPLITS = frozenset(("v08_bnn",))
 
 # Per-run diagnostics that the viewer shows for each seed. A run document without one of them
 # exports nothing for it, and the viewer prints a dash. `ebfmi` and `referee` (the five
-# discrepancies and the sizes they passed at) are not in the v0.8.0 documents.
-SEED_NUMBERS = ("min_ess_bulk", "min_ess_tail", "compile_s", "ebfmi")
-SEED_VALUES = ("reliability", "referee")
+# discrepancies and the sizes they passed at) are not in the v0.8.0 documents. The times to
+# 400 ESS, the peak memory and `converged` (the verdict of the harness on each seed) are recorded
+# from v0.10.0 on.
+SEED_NUMBERS = ("min_ess_bulk", "min_ess_tail", "compile_s", "ebfmi",
+                "time_to_400_min_ess_warm_s", "time_to_400_min_ess_cold_s", "max_rss_mb")
+SEED_VALUES = ("reliability", "referee", "converged")
 
 
 def _seed_details(agg: dict[str, Any], n: int) -> dict[str, list[Any]]:
@@ -290,6 +293,7 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
                 "wall_s": v05.r6(wall),
                 "total_s": v05.r6(agg.get("median_total_s")),
                 "evals": v05.r6(v05.pos_finite(agg.get("median_evals"))),
+                **v05.cost_context(agg),
                 "seeds": {**v05.cpu_cell(agg, srows, sizes=v05.iid_sizes_for(int(doc.get("n_draws") or 1000)))[0]["seeds"],
                           **_seed_details(agg, n_seed)},
             })

@@ -363,6 +363,24 @@ def test_a_parity_receipt_is_dropped_once_its_source_changes() -> None:
     assert sources._parity({**receipt, "passed": False}, num, stan) is None
 
 
+def test_the_costs_of_v010_are_exported_and_allowed_in_a_held_out_row() -> None:
+    times = {"time_to_400_min_ess_warm_s": 0.8, "time_to_400_min_ess_cold_s": None, "time_to_400_bias_ess_s": 2.5}
+    agg = {**times, "max_rss_mb": 210.0, "median_max_rss_mb": 200.0, "seed_max_rss_mb": [190.0, 210.0],
+           "seed_time_to_400_min_ess_warm_s": [0.8, None], "seed_time_to_400_min_ess_cold_s": [None, None],
+           "seed_converged": [True, False], "seed_max_rhat": [1.001, 1.002]}
+    # A recorded null stays null, the memory is the median seed, and older documents gain no field.
+    context = v08.v05.cost_context(agg)
+    assert context == {**times, "max_rss_mb": 200.0}
+    assert v08.v05.cost_context({"median_wall_s": 1.0}) == {}
+    assert context.items() <= v08.v05.apin_context(agg).items()
+    seeds = v08._seed_details(agg, 2)
+    assert seeds == {"max_rss_mb": [190.0, 210.0], "time_to_400_min_ess_warm_s": [0.8, None],
+                     "converged": [True, False]}
+    row = {"target": SEALED, "sealed_holdout": True, "methods": {"numenomics": {
+        "apin": context, "seeds": {**seeds, "time_to_400_min_ess_cold_s": [1.0, None]}}}}
+    assert sources.payload_leaks({"v0.10.0.json": json.dumps({"targets": [row]}).encode()}) == []
+
+
 def test_exporter_passes_new_seed_fields_through_and_rejects_misaligned_ones() -> None:
     agg = {"seed_min_ess_bulk": [1.0, 2.0], "seed_ebfmi": [0.9, None], "seed_referee": [{"stats": {}}, None],
            "seed_min_ess_tail": [None, None]}
