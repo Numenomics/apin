@@ -833,6 +833,7 @@ class CascadeRepeatedSolver:
     log p is available."""
 
     method_id = "cascade_repeated"
+    capability = "posterior_sampler"
 
     def train(self, family: GenerativeFamily, train_budget: int, rng: np.random.Generator) -> tuple[dict[str, Any], int]:
         """Simulate exactly ``train_budget`` pairs (never more) and freeze the artifact.

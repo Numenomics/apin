@@ -411,8 +411,26 @@ def test_bayesflow_defaults_mask_and_batch(monkeypatch):
             self.opts = kwargs
 
         def fit_offline(self, *, data, validation_data, batch_size, epochs, verbose, callbacks):
-            assert epochs == 150 and verbose == 0
-            assert callbacks[0] == {"monitor": "val_loss", "patience": 15, "restore_best_weights": True}
+            net = self.opts["inference_network"]
+            if net in {"affine", "spline"}:
+                assert epochs == 150 and batch_size == 32 and verbose == 0
+                assert callbacks[0] == {"monitor": "val_loss", "patience": 15, "restore_best_weights": True}
+            elif net in {"stable", "meanflow"}:
+                assert epochs == 200 and verbose == 0
+                assert callbacks[0] == {
+                    "monitor": "val_loss",
+                    "patience": 50,
+                    "restore_best_weights": True,
+                    "start_from_epoch": 40,
+                }
+            else:
+                assert epochs == 150 and verbose == 0
+                assert callbacks[0] == {
+                    "monitor": "val_loss",
+                    "patience": 40,
+                    "restore_best_weights": True,
+                    "start_from_epoch": 25,
+                }
             assert len(data["theta"]) == 36 and len(validation_data["theta"]) == 4
             assert np.isfinite(data["y"]).all()
             if "summary_mask" in data:
@@ -435,6 +453,7 @@ def test_bayesflow_defaults_mask_and_batch(monkeypatch):
         FlowMatching=lambda: "flow",
         DiffusionModel=lambda: "diff",
         StableConsistencyModel=lambda: "stable",
+        MeanFlow=lambda: "meanflow",
         SetTransformer=lambda: "set",
         TimeSeriesNetwork=lambda: "sequence",
     )
@@ -450,10 +469,12 @@ def test_bayesflow_defaults_mask_and_batch(monkeypatch):
     _, rows = evaluate_structured_panel_family(
         make_exchangeable_normal_varn_structured(), methods, n_sim=40, n_eval=5, n_ref_cases=0, n_draws=24
     )
-    assert calls.count(("sample", 5)) == calls.count(("sample", 1)) == 5
+    # 1 warmup call + 1 timed steady-state call per shape across all 6 BayesFlow architectures
+    assert calls.count(("sample", 5)) == calls.count(("sample", 1)) == 12
     assert [c for c in calls if c[0] == "density"] == [("density", 5)] * 2
     assert all(r.out_of_support_rate == 0 and r.hardware_used == "cuda" for r in rows)
     assert rows[0].mean_heldout_log_q is not None and rows[-1].mean_heldout_log_q is None
+    assert rows[0].capability == "normalized_posterior" and rows[-1].capability == "posterior_sampler"
 
 
 def test_sbi_defaults_embedding_simformer_and_density(monkeypatch):
@@ -598,6 +619,7 @@ def test_full_roster_and_bank_only_legacy_adapters():
         "bf_flow_matching",
         "bf_diffusion",
         "bf_consistency",
+        "bf_meanflow",
         "sbi_npe_nsf",
         "sbi_fmpe",
         "sbi_npse",

@@ -52,6 +52,12 @@ from apin_eval.sbi import (
     ObservationOracle,
     RepeatedInferenceOutput,
 )
+from apin_eval.sbi_contracts import (
+    PosteriorCapability,
+    SimulationBudgetLedger,
+    pin_sbi_threads,
+    resolve_hardware_profile,
+)
 from apin_eval.contenders import _native
 
 PRISM_BACKEND_ENV = "NUMENOMICS_PRISM_BACKEND"
@@ -130,6 +136,13 @@ class _PrismFFI:
 
         lib.numenomics_prism_free.argtypes = [vp]
         lib.numenomics_prism_free.restype = None
+
+        self.has_json = hasattr(lib, "numenomics_prism_to_json") and hasattr(lib, "numenomics_prism_from_json")
+        if self.has_json:
+            lib.numenomics_prism_to_json.argtypes = [vp, pvp, pvp]
+            lib.numenomics_prism_to_json.restype = ctypes.c_int
+            lib.numenomics_prism_from_json.argtypes = [cp, pvp, pvp]
+            lib.numenomics_prism_from_json.restype = ctypes.c_int
 
         if self.has_sets:
             # numenomics_prism_fit_sets(
@@ -383,6 +396,15 @@ class _RustPrismHandle:
             if rc != 0:
                 raise self._ffi.error(err, "numenomics_prism_log_prob_sets", rc)
         return out_lq
+
+    def to_json(self) -> str | None:
+        if not self._ffi.has_json:
+            return None
+        out_json, err = ctypes.c_void_p(), ctypes.c_void_p()
+        rc = self._ffi.lib.numenomics_prism_to_json(self._ptr, ctypes.byref(out_json), ctypes.byref(err))
+        if rc != 0:
+            raise self._ffi.error(err, "numenomics_prism_to_json", rc)
+        return self._ffi.take_string(out_json)
 
     def log_prob_batch(self, ys: np.ndarray, thetas: np.ndarray) -> np.ndarray:
         batch = len(ys)
@@ -1019,6 +1041,11 @@ class _PythonPrismPortfolio:
         n_cal = max(8, int(0.10 * n_total))
         n_sel = max(12, int(0.15 * n_total))
         n_tr = max(16, n_total - n_sel - n_cal)
+        self.budget_ledger = SimulationBudgetLedger(
+            train=min(n_tr, n_total),
+            selection=max(0, min(n_sel, n_total - min(n_tr, n_total))),
+            calibration=max(0, n_total - min(n_tr, n_total) - max(0, min(n_sel, n_total - min(n_tr, n_total)))),
+        )
 
         tr_idx = perm[:n_tr]
         sel_idx = perm[n_tr : n_tr + n_sel]
@@ -1151,9 +1178,26 @@ class PrismContender:
         polish_with_oracle: bool = True,
         config_json: str | None = None,
         enable_oracle_polish: bool | None = None,
+        cpu_cores_pinned: int | None = None,
+        hardware_profile: str | None = None,
     ) -> None:
         self.polish_with_oracle = polish_with_oracle if enable_oracle_polish is None else enable_oracle_polish
         self.config_json = config_json
+        self.cpu_cores_pinned = cpu_cores_pinned
+        self.hardware_profile = hardware_profile
+
+    def effective_capability(self, *, has_oracle: bool = False) -> PosteriorCapability:
+        if self.polish_with_oracle and has_oracle:
+            return "posterior_sampler"
+        return "normalized_posterior"
+
+    def serialized_size_bytes(self, artifact: FrozenArtifact) -> int | None:
+        p = artifact.payload if isinstance(artifact.payload, dict) else {}
+        model = p.get("model")
+        if p.get("kind") == "rust" and hasattr(model, "to_json"):
+            txt = model.to_json()
+            return len(txt.encode("utf-8")) if txt is not None else None
+        return None
 
     def train(
         self,
@@ -1180,6 +1224,11 @@ class PrismContender:
 
     def _fit(self, ys_list, thetas, bounds, obs_kind, item_dim, rng):
         n_sim = len(thetas)
+        cores = self.cpu_cores_pinned
+        if cores is not None:
+            pin_sbi_threads(cores, set_xla=False, set_torch=False)
+        eff_cores = cores if cores is not None else int(os.environ.get("RAYON_NUM_THREADS", "1") or "1")
+        hw_profile = resolve_hardware_profile("cpu", cpu_cores_pinned=eff_cores, override=self.hardware_profile)
         ffi = _get_prism_ffi()
 
         if ffi is not None:
@@ -1194,10 +1243,36 @@ class PrismContender:
                 config_json=self.config_json,
                 seed=seed,
             )
-            return {"kind": "rust", "backend": handle.backend, "model": handle, "bounds": bounds}, n_sim
+            summ = handle.summary if isinstance(handle.summary, dict) else {}
+            n_tr = int(summ.get("n_train", 0) or 0)
+            n_sel = int(summ.get("n_selection", 0) or 0)
+            n_cal = int(summ.get("n_calibration", 0) or 0)
+            if n_tr + n_sel + n_cal == n_sim:
+                ledger = SimulationBudgetLedger(train=n_tr, selection=n_sel, calibration=n_cal)
+            else:
+                ledger = SimulationBudgetLedger(train=n_sim)
+            return {
+                "kind": "rust",
+                "backend": handle.backend,
+                "model": handle,
+                "bounds": bounds,
+                "hardware_used": "cpu",
+                "hardware_profile": hw_profile,
+                "cpu_cores_pinned": eff_cores,
+                "budget_ledger": ledger.to_dict(),
+            }, n_sim
 
         py_model = _PythonPrismPortfolio(ys_list, thetas, bounds, obs_kind, item_dim, rng)
-        return {"kind": "python", "backend": py_model.backend, "model": py_model, "bounds": bounds}, n_sim
+        return {
+            "kind": "python",
+            "backend": py_model.backend,
+            "model": py_model,
+            "bounds": bounds,
+            "hardware_used": "cpu",
+            "hardware_profile": hw_profile,
+            "cpu_cores_pinned": eff_cores,
+            "budget_ledger": py_model.budget_ledger.to_dict(),
+        }, n_sim
 
     def infer_batch(self, artifact, family, ys, oracles, infer_budget, rng):
         p = artifact.payload

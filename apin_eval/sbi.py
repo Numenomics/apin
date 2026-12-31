@@ -726,6 +726,7 @@ class PriorOnlyNegativeControl:
     """Mandatory negative control: ignores y_obs completely and draws from the prior."""
 
     method_id = "prior_only_control"
+    capability = "normalized_posterior"
 
     def train(
         self,
@@ -769,6 +770,7 @@ class PerDatasetSolver:
     """
 
     method_id = "per_dataset_solver"
+    capability = "posterior_sampler"
 
     def train(
         self,
@@ -896,6 +898,7 @@ class AmortizedNPESolver:
     """
 
     method_id = "amortized_npe"
+    capability = "normalized_posterior"
 
     def train(
         self,

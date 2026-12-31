@@ -29,6 +29,7 @@ from apin_eval.prism_eval import (
     OraclePolishedMethodWrapper,
     RepairedAegisJaxMethod,
     SbiPeerMethod,
+    SbijaxPeerMethod,
     build_prism_amortized_panel,
     build_prism_frontier_amortized_families,
     build_prism_frontier_sbi_families,
@@ -37,32 +38,44 @@ from apin_eval.prism_eval import (
     build_shared_simulation_bank,
     build_shared_test_bank,
     evaluate_frozen_banks,
+    is_sbijax_available,
     make_exchangeable_normal_varn_structured,
 )
 from apin_eval.sbi import AmortizedNPESolver, PriorOnlyNegativeControl
+from apin_eval.sbi_contracts import pin_sbi_threads
 from apin_eval.contenders.prism_contender import PrismContender
 from apin_eval.contenders.sbi_contender import CascadeRepeatedSolver
 
 
-def _methods(oracle, selection):
+def _methods(oracle, selection, *, cpu_threads: int = 1, hardware_profile: str | None = None):
     npe = AmortizedNPESolver()
     core = [
         PriorOnlyNegativeControl(),
         FrozenBankAbcBaseline(),
         npe,
         CascadeRepeatedSolver(),
-        PrismContender(polish_with_oracle=oracle),
+        PrismContender(
+            polish_with_oracle=oracle,
+            cpu_cores_pinned=cpu_threads,
+            hardware_profile=hardware_profile if (hardware_profile and hardware_profile.startswith("cpu")) else None,
+        ),
     ]
     if oracle:
-        raw = PrismContender(polish_with_oracle=False)
+        raw = PrismContender(
+            polish_with_oracle=False,
+            cpu_cores_pinned=cpu_threads,
+            hardware_profile=hardware_profile if (hardware_profile and hardware_profile.startswith("cpu")) else None,
+        )
         raw.method_id = "prism_raw"
         core.extend([raw, OraclePolishedMethodWrapper(npe)])
     if selection == "fast_core":
         return core
+    peer_kw = {"cpu_cores_pinned": cpu_threads, "hardware_profile": hardware_profile}
     peers = [
-        RepairedAegisJaxMethod(),
-        *(BayesFlowPeerMethod(architecture=k) for k in BayesFlowPeerMethod.architectures),
-        *(SbiPeerMethod(method_kind=k) for k in ("npe", "fmpe", "npse", "simformer")),
+        RepairedAegisJaxMethod(**peer_kw),
+        *(BayesFlowPeerMethod(architecture=k, **peer_kw) for k in BayesFlowPeerMethod.architectures),
+        *(SbiPeerMethod(method_kind=k, **peer_kw) for k in ("npe", "fmpe", "npse", "simformer")),
+        *(SbijaxPeerMethod(method_kind=k, **peer_kw) for k in ("npe", "fmpe", "npse")),
     ]
     methods = core + peers
     if oracle:
@@ -70,9 +83,11 @@ def _methods(oracle, selection):
             OraclePolishedMethodWrapper(m)
             for m in peers
             if m.method_id
-            in {"aegis_repaired_static_mask", "bf_coupling_affine", "bf_coupling_spline", "sbi_npe_nsf"}
+            in {"aegis_repaired_static_mask", "bf_coupling_affine", "bf_coupling_spline", "sbi_npe_nsf", "sbijax_npe"}
         )
     if selection == "all":
+        if not is_sbijax_available():
+            return [m for m in methods if not m.method_id.startswith("sbijax_")]
         return methods
     return [m for m in methods if m.method_id in _csv(selection)]
 
@@ -106,12 +121,18 @@ def _environment():
         "python": platform.python_version(),
         "prism_backend": os.environ.get("NUMENOMICS_PRISM_BACKEND", "auto"),
     }
-    for package in ("bayesflow", "keras", "sbi", "torch", "jax", "numpy", "scipy"):
+    for package in ("bayesflow", "keras", "sbi", "sbijax", "torch", "jax", "numpy", "scipy"):
         try:
             info[package] = version(package)
         except PackageNotFoundError:
             info[package] = None
     return info
+
+
+def _resolve_methods(oracle, selection, *, cpu_threads: int = 1, hardware_profile: str | None = None):
+    if cpu_threads == 1 and hardware_profile is None:
+        return _methods(oracle, selection)
+    return _methods(oracle, selection, cpu_threads=cpu_threads, hardware_profile=hardware_profile)
 
 
 def main(argv=None):
@@ -135,15 +156,31 @@ def main(argv=None):
     parser.add_argument(
         "--timeout-s", type=float, default=0, help="optional wall limit per fit or evaluation"
     )
+    parser.add_argument(
+        "--cpu-threads", type=int, default=1, help="pinned CPU threads for deterministic cpu-1 / cpu-N lanes"
+    )
+    parser.add_argument(
+        "--hardware-profile",
+        default=None,
+        help="explicit hardware profile override (e.g. cpu-1, cpu-6, gpu-T4, gpu-5090); auto-detected if omitted",
+    )
     parser.add_argument("--output", default="/tmp/prism_sbi_benchmark.json")
     args = parser.parse_args(argv)
+    if args.cpu_threads < 1:
+        parser.error("--cpu-threads must be >= 1")
+    pin_sbi_threads(args.cpu_threads, set_xla=True, set_torch=False)
     budgets = list(dict.fromkeys(int(s) for s in args.budgets.split(",")))
     if min(*budgets, args.seeds, args.n_eval, args.n_draws) < 1 or args.n_ref_cases < 0 or args.timeout_s < 0:
         parser.error("budgets, seeds, observations and draws must be positive")
     tracks = _csv(args.tracks)
     if not tracks or tracks - {"sbi", "amortized", "robustness"}:
         parser.error("unknown or empty track selection")
-    known = {m.method_id for m in _methods(True, "all")}
+    known = {m.method_id for m in _resolve_methods(True, "all", cpu_threads=args.cpu_threads)} | {
+        "sbijax_npe",
+        "sbijax_fmpe",
+        "sbijax_npse",
+        "sbijax_npe_oracle_polished",
+    }
     if args.methods not in {"all", "fast_core"} and _csv(args.methods) - known:
         parser.error(f"unknown methods {sorted(_csv(args.methods) - known)}")
     families = _csv(args.families)
@@ -206,7 +243,12 @@ def main(argv=None):
         if families and sf.family_id not in families:
             continue
         oracle = sf.base.has_log_density
-        methods = _methods(oracle, args.methods)
+        methods = _resolve_methods(
+            oracle,
+            args.methods,
+            cpu_threads=args.cpu_threads,
+            hardware_profile=args.hardware_profile,
+        )
         if not methods:
             continue
         for seed in range(args.seed, args.seed + args.seeds):

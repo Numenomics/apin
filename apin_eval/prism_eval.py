@@ -29,6 +29,7 @@ from scipy.stats import kstest, norm
 from .metrics import normalize_weights, weighted_quantile
 from .mmd import median_bandwidths, weighted_mmd
 from .prism_tempering import tempered_resample
+from .rusage import current_process_max_rss_mb
 from .sbi import (
     DEFAULT_K_GRID,
     AmortizedNPESolver,
@@ -49,6 +50,15 @@ from .sbi import (
     make_stochastic_sir_family,
     make_two_moons_family,
     weighted_energy_score,
+)
+from .sbi_contracts import (
+    PosteriorCapability,
+    SimulationBudgetLedger,
+    assert_normalized_posterior_eligible,
+    enforce_capability_output,
+    method_capability,
+    pin_sbi_threads,
+    resolve_hardware_profile,
 )
 
 SupportKind = Literal["unbounded", "bounded", "lower", "upper"]
@@ -768,7 +778,18 @@ def make_holdout_damped_oscillator_structured() -> StructuredFamily:
 
 
 def _unbounded_task(
-    name, d, obs_dim, sample_prior, simulate, reference, description, split="dev", *, log_prior
+    name,
+    d,
+    obs_dim,
+    sample_prior,
+    simulate,
+    reference,
+    description,
+    split="dev",
+    *,
+    log_prior,
+    obs_kind: ObsKind = "dense",
+    item_dim: int = 1,
 ):
     base = GenerativeFamily(
         name,
@@ -781,7 +802,14 @@ def _unbounded_task(
         prior_log_density=log_prior,
         description=description,
     )
-    return StructuredFamily(base, (ParamBound(),) * d, split=split, reference_posterior=reference)
+    return StructuredFamily(
+        base,
+        (ParamBound(),) * d,
+        obs_kind=obs_kind,
+        item_dim=item_dim,
+        split=split,
+        reference_posterior=reference,
+    )
 
 
 def make_slcp_distractors_structured():
@@ -893,6 +921,8 @@ def make_bernoulli_glm_raw_structured():
         log_prior=lambda t: float(
             -5 * math.log(2 * math.pi) - np.log(chol.diagonal()).sum() - 0.5 * t @ precision @ t
         ),
+        obs_kind="sequence_1d",
+        item_dim=1,
     )
 
 
@@ -1334,6 +1364,12 @@ class PrismExtendedMethodMetrics:
     backend: str | None = None
     ood_score_mean: float | None = None
     ood_score_max: float | None = None
+    t_jit_infer_s: float = 0.0
+    capability: PosteriorCapability = "posterior_sampler"
+    hardware_profile: str = "cpu-1"
+    max_rss_mb: float | None = None
+    artifact_bytes: int | None = None
+    budget_ledger: dict[str, Any] | None = None
 
 
 def sliced_wasserstein_w1(
@@ -1395,6 +1431,7 @@ def build_shared_test_bank(
 
 class FrozenBankAbcBaseline:
     method_id = "frozen_bank_abc"
+    capability: PosteriorCapability = "posterior_sampler"
 
     def fit_from_bank(self, bank, rng):
         from scipy.spatial import cKDTree
@@ -1418,6 +1455,9 @@ class _VectorBankAdapter:
     def __init__(self, inner, native_oracle=False):
         self.native_oracle = native_oracle
         self.inner, self.method_id = inner, inner.method_id
+
+    def effective_capability(self, *, has_oracle: bool = False) -> PosteriorCapability | None:
+        return method_capability(self.inner, has_oracle=has_oracle)
 
     def fit_from_bank(self, bank, rng):
         bij = SharedSupportBijection(
@@ -1554,7 +1594,16 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
     n = len(th)
     oracles = [sf.base.make_oracle(y) if sf.base.make_oracle else None for y in ys]
     query_oracles = [None] * n if raw_proposal else oracles
+    has_oracle = any(o is not None for o in query_oracles)
     family = sf.base if sf.base.has_log_density else _FrozenQueryFamilyProxy(bank)
+    declared_cap = method_capability(method, has_oracle=has_oracle)
+
+    t_jit_infer_s = 0.0
+    if hasattr(method, "warmup_infer") and type(method) is not PriorOnlyNegativeControl:
+        warm_rng = np.random.default_rng(seed + 666_666)
+        t_w0 = time.perf_counter()
+        method.warmup_infer(art, family, ys, query_oracles, n_draws, warm_rng)
+        t_jit_infer_s = float(time.perf_counter() - t_w0)
 
     def query(size, offset):
         rng = np.random.default_rng(seed + offset)
@@ -1579,9 +1628,16 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
 
     outputs, elapsed = query(n, 777_777)
     _, b1 = query(1, 888_888)
-    if hasattr(method, "log_prob_batch") and all(x.log_q_fn for x in outputs):
+    for out in outputs:
+        enforce_capability_output(declared_cap, out, method_id=method.method_id)
+    effective_cap: PosteriorCapability = (
+        declared_cap
+        if declared_cap is not None
+        else ("normalized_posterior" if all(x.log_q_fn for x in outputs) else "posterior_sampler")
+    )
+    if effective_cap == "normalized_posterior" and hasattr(method, "log_prob_batch") and all(x.log_q_fn for x in outputs):
         logs = np.asarray(method.log_prob_batch(art, ys, th)).reshape(n)
-    elif all(x.log_q_fn for x in outputs):
+    elif effective_cap == "normalized_posterior" and all(x.log_q_fn for x in outputs):
         logs = np.array([x.log_q_fn(t) for x, t in zip(outputs, th)])
     else:
         logs = []
@@ -1639,7 +1695,7 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         train_wall_seconds=art.train_wall_seconds,
         train_simulations=art.train_simulations,
         mean_infer_wall_seconds=elapsed,
-        total_wall_by_k={k: art.train_wall_seconds + k * elapsed for k in DEFAULT_K_GRID},
+        total_wall_by_k={k: art.train_wall_seconds + t_jit_infer_s + k * elapsed for k in DEFAULT_K_GRID},
         mean_energy_score=_mean(es),
         se_energy_score=_se(es),
         energy_scores=tuple(map(float, es)),
@@ -1664,6 +1720,22 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
     c2st, mmd, sw = zip(*refs) if refs else ([], [], [])
     payload = art.payload if isinstance(art.payload, dict) else {}
     ood = [out.ood_score for out in outputs if out.ood_score is not None]
+    hw_used = payload.get("hardware_used", "cpu")
+    hw_profile = payload.get("hardware_profile") or resolve_hardware_profile(
+        hw_used, cpu_cores_pinned=int(payload.get("cpu_cores_pinned", 1) or 1)
+    )
+    rss_mb = payload.get("max_rss_mb")
+    if rss_mb is None:
+        rss_mb = current_process_max_rss_mb()
+    art_bytes = payload.get("artifact_bytes")
+    if art_bytes is None and hasattr(method, "serialized_size_bytes"):
+        try:
+            art_bytes = method.serialized_size_bytes(art)
+        except Exception:
+            art_bytes = None
+    ledger = payload.get("budget_ledger")
+    if ledger is None:
+        ledger = SimulationBudgetLedger(train=int(art.train_simulations)).to_dict()
     return rep, PrismExtendedMethodMetrics(
         method_id=rep.method_id,
         family_id=sf.family_id,
@@ -1673,7 +1745,7 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         infer_wall_ms=elapsed * 1000,
         batch_infer_ms_per_obs=elapsed * 1000,
         single_obs_b1_ms=b1 * 1000,
-        hardware_used=payload.get("hardware_used", "cpu"),
+        hardware_used=hw_used,
         backend=payload.get("backend"),
         ood_score_mean=_mean(ood),
         ood_score_max=max(ood, default=None),
@@ -1693,6 +1765,12 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal
         total_wall_k1000_s=rep.total_wall_by_k[1000],
         scenario=test.scenario,
         seed=seed,
+        t_jit_infer_s=t_jit_infer_s,
+        capability=effective_cap,
+        hardware_profile=hw_profile,
+        max_rss_mb=rss_mb,
+        artifact_bytes=art_bytes,
+        budget_ledger=ledger,
     )
 
 
@@ -1979,9 +2057,12 @@ def apply_shared_defensive_oracle_polish(
 
 
 class OraclePolishedMethodWrapper:
-    """Apply the shared Track C correction to a fitted proposal."""
+    """Apply the shared Track C correction to a fitted normalized-density proposal."""
+
+    capability: PosteriorCapability = "posterior_sampler"
 
     def __init__(self, inner: RepeatedMethod, *, method_id: str | None = None, param_bounds=None) -> None:
+        assert_normalized_posterior_eligible(inner, action="OraclePolishedMethodWrapper")
         self._inner = inner
         self.method_id = method_id or f"{inner.method_id}_oracle_polished"
         self.param_bounds = param_bounds
@@ -1989,6 +2070,11 @@ class OraclePolishedMethodWrapper:
     def fit_from_bank(self, bank, rng):
         self.param_bounds = bank.param_bounds
         return self._inner.fit_from_bank(bank, rng)
+
+    def warmup_infer(self, artifact, family, ys, oracles, infer_budget, rng):
+        if hasattr(self._inner, "warmup_infer"):
+            pool = oracle_proposal_count(infer_budget) if any(o is not None for o in oracles) else infer_budget
+            self._inner.warmup_infer(artifact, family, ys, [None] * len(ys), pool, rng)
 
     def infer_batch(self, artifact, family, ys, oracles, infer_budget, rng):
         pool = oracle_proposal_count(infer_budget) if any(o is not None for o in oracles) else infer_budget
@@ -2078,16 +2164,31 @@ class RepairedAegisJaxMethod(_UnconstrainedPeer):
     """JAX RealNVP with a Student-t base and fixed binary masks outside Adam."""
 
     method_id = "aegis_repaired_static_mask"
+    capability: PosteriorCapability = "normalized_posterior"
 
-    def __init__(self, *, n_layers: int = 6, hidden: int = 96, max_steps: int = 450) -> None:
+    def __init__(
+        self,
+        *,
+        n_layers: int = 6,
+        hidden: int = 96,
+        max_steps: int = 450,
+        cpu_cores_pinned: int = 1,
+        hardware_profile: str | None = None,
+    ) -> None:
         self.n_layers = n_layers
         self.hidden = hidden
         self.max_steps = max_steps
+        self.cpu_cores_pinned = max(1, int(cpu_cores_pinned))
+        self.hardware_profile = hardware_profile
 
     def _fit(self, bank, thetas, rng):
+        pin_sbi_threads(self.cpu_cores_pinned, set_xla=True, set_torch=False)
         jax = importlib.import_module("jax")
         jnp = importlib.import_module("jax.numpy")
         self.hardware_used = "cuda" if jax.default_backend() == "gpu" else "cpu"
+        hw_profile = resolve_hardware_profile(
+            self.hardware_used, cpu_cores_pinned=self.cpu_cores_pinned, override=self.hardware_profile
+        )
         ys = bank.ys_fixed.astype(np.float32)
         n_tr = int(0.9 * bank.n_sim)
         th_mean = np.mean(thetas[:n_tr], axis=0)
@@ -2137,6 +2238,7 @@ class RepairedAegisJaxMethod(_UnconstrainedPeer):
             elif end - best_step >= 125:
                 break
 
+        ledger = SimulationBudgetLedger(train=n_tr, val=bank.n_sim - n_tr)
         return {
             "params": best_params,
             "th_mean": th_mean.astype(np.float64),
@@ -2149,6 +2251,9 @@ class RepairedAegisJaxMethod(_UnconstrainedPeer):
             "jax": jax,
             "jnp": jnp,
             "hardware_used": self.hardware_used,
+            "hardware_profile": hw_profile,
+            "cpu_cores_pinned": self.cpu_cores_pinned,
+            "budget_ledger": ledger.to_dict(),
             "density": True,
         }
 
@@ -2242,9 +2347,33 @@ class RepairedAegisJaxMethod(_UnconstrainedPeer):
         z = p["jnp"].asarray((w - p["th_mean"]) / p["th_std"], dtype=p["jnp"].float32)
         return np.asarray(p["flow_log_prob"](p["params"], z, self._condition(p, ys))) + p["log_jac_std"]
 
+    def warmup_infer(self, artifact, family, ys, oracles, infer_budget, rng):
+        """Pre-compile XLA sampling kernels for both `(len(ys), n)` and `(1, n)` shapes."""
+        p = artifact.payload
+        _ = self._sample(p, ys, infer_budget, rng)
+        if len(ys) > 1:
+            _ = self._sample(p, ys[:1], infer_budget, rng)
+
+
+def _build_early_stopping(keras: Any, *, patience: int, start_from_epoch: int = 0) -> Any:
+    kwargs: dict[str, Any] = {"monitor": "val_loss", "patience": patience, "restore_best_weights": True}
+    if start_from_epoch > 0:
+        es_cls = keras.callbacks.EarlyStopping
+        try:
+            params = inspect.signature(es_cls).parameters
+            accepts_start = "start_from_epoch" in params or any(
+                p.kind == p.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_start = True
+        if accepts_start:
+            kwargs["start_from_epoch"] = start_from_epoch
+    return keras.callbacks.EarlyStopping(**kwargs)
+
 
 class BayesFlowPeerMethod(_UnconstrainedPeer):
-    """BayesFlow 2.1 offline workflow. The adapter retains the canonical summary_mask key."""
+    """BayesFlow 2.1 offline workflow with JIT isolation, architecture-fair early stopping,
+    and strict `NormalizedPosterior` vs `PosteriorSampler` capability separation."""
 
     architectures: ClassVar[dict[str, str]] = {
         "coupling_affine": "CouplingFlow",
@@ -2252,22 +2381,37 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
         "flow_matching": "FlowMatching",
         "diffusion": "DiffusionModel",
         "consistency": "StableConsistencyModel",
+        "meanflow": "MeanFlow",
     }
+    normalized_architectures: ClassVar[frozenset[str]] = frozenset({"coupling_affine", "coupling_spline"})
 
     def __init__(
         self,
         *,
         architecture="coupling_affine",
-        epochs=150,
-        batch_size=32,
+        epochs: int | None = None,
+        batch_size: int | None = None,
         train_budget_s=math.inf,
         method_id=None,
         summary_kind="auto",
+        cpu_cores_pinned: int = 1,
+        hardware_profile: str | None = None,
     ):
         self.architecture = "coupling_affine" if architecture == "coupling_flow" else architecture
+        if self.architecture not in self.architectures:
+            raise ValueError(f"unknown BayesFlow architecture {architecture!r}")
         self.method_id = method_id or f"bf_{self.architecture}"
-        self.epochs, self.batch_size, self.train_budget_s = epochs, batch_size, train_budget_s
+        is_freeform = self.architecture not in self.normalized_architectures
+        is_fewstep = self.architecture in {"consistency", "meanflow"}
+        self.epochs = int(epochs) if epochs is not None else (200 if is_fewstep else 150)
+        self.batch_size = int(batch_size) if batch_size is not None else (64 if is_freeform else 32)
+        self.train_budget_s = train_budget_s
         self.summary_kind = summary_kind
+        self.cpu_cores_pinned = max(1, int(cpu_cores_pinned))
+        self.hardware_profile = hardware_profile
+        self.capability: PosteriorCapability = (
+            "normalized_posterior" if self.architecture in self.normalized_architectures else "posterior_sampler"
+        )
 
     @staticmethod
     def _conditions(kind, item_dim, ys):
@@ -2287,15 +2431,28 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
             }
         return {"y": y}
 
+    def _resolve_network_cls(self, bf: Any) -> Any:
+        name = self.architectures[self.architecture]
+        cls = getattr(bf.networks, name, None)
+        if cls is None and hasattr(bf, "experimental"):
+            cls = getattr(bf.experimental, name, None)
+        if cls is None:
+            raise RuntimeError(f"BayesFlow network {name!r} is unavailable in this bayesflow build")
+        return cls
+
     def _fit(self, bank, w, rng):
         os.environ.setdefault("KERAS_BACKEND", "jax")
+        pin_sbi_threads(self.cpu_cores_pinned, set_xla=True, set_torch=False)
         bf = importlib.import_module("bayesflow")
         keras = importlib.import_module("keras")
         if hasattr(keras, "backend") and keras.backend.backend() != "jax":
             raise RuntimeError("BayesFlow requires KERAS_BACKEND=jax before importing Keras")
         self.hardware_used = "cuda" if importlib.import_module("jax").default_backend() == "gpu" else "cpu"
+        hw_profile = resolve_hardware_profile(
+            self.hardware_used, cpu_cores_pinned=self.cpu_cores_pinned, override=self.hardware_profile
+        )
         keras.utils.set_random_seed(int(rng.integers(1, 2**30)))
-        cls = getattr(bf.networks, self.architectures[self.architecture])
+        cls = self._resolve_network_cls(bf)
         net = cls(transform="spline") if self.architecture == "coupling_spline" else cls()
         opts = {"inference_network": net, "inference_variables": ["theta"]}
         kind = "ragged" if bank.variable_n else bank.obs_kind
@@ -2325,7 +2482,17 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
                 if time.perf_counter() - start >= budget:
                     self.model.stop_training = True
 
-        early = keras.callbacks.EarlyStopping(monitor="val_loss", patience=15, restore_best_weights=True)
+        # Coupling flows have exact deterministic NLL val_loss; free-form and few-step
+        # models (FlowMatching, Diffusion, StableConsistency, MeanFlow) evaluate noisy
+        # single-draw MC val_loss and need higher patience + warmup epochs so EarlyStopping
+        # does not halt prematurely on MC noise.
+        if self.architecture in self.normalized_architectures:
+            early = _build_early_stopping(keras, patience=15, start_from_epoch=0)
+        elif self.architecture in {"consistency", "meanflow"}:
+            early = _build_early_stopping(keras, patience=50, start_from_epoch=40)
+        else:
+            early = _build_early_stopping(keras, patience=40, start_from_epoch=25)
+
         workflow.fit_offline(
             data={k: v[:split] for k, v in data.items()},
             validation_data={k: v[split:] for k, v in data.items()},
@@ -2334,11 +2501,15 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
             verbose=0,
             callbacks=[early, WallClockBudgetCallback()],
         )
+        ledger = SimulationBudgetLedger(train=split, val=bank.n_sim - split)
         return {
             "workflow": workflow,
             "kind": kind,
-            "density": self.architecture.startswith("coupling_"),
+            "density": self.capability == "normalized_posterior",
             "hardware_used": self.hardware_used,
+            "hardware_profile": hw_profile,
+            "cpu_cores_pinned": self.cpu_cores_pinned,
+            "budget_ledger": ledger.to_dict(),
         }
 
     def _sample(self, p, ys, n, rng):
@@ -2350,6 +2521,13 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
         data = dict(theta=w, **self._conditions(p["kind"], p["item_dim"], ys))
         raw = p["workflow"].log_prob(data=data)
         return raw["theta"] if isinstance(raw, dict) else raw
+
+    def warmup_infer(self, artifact, family, ys, oracles, infer_budget, rng):
+        """Warm XLA/Keras sampling graphs for `(len(ys), n)` and `(1, n)` shapes ONCE."""
+        p = artifact.payload
+        _ = self._sample(p, ys, infer_budget, rng)
+        if len(ys) > 1:
+            _ = self._sample(p, ys[:1], infer_budget, rng)
 
 
 class _NoFileTracker:
@@ -2366,10 +2544,23 @@ class _NoFileTracker:
 class SbiPeerMethod(_UnconstrainedPeer):
     """Single-round sbi 0.28 estimators on unconstrained parameters."""
 
-    def __init__(self, *, method_kind="npe", device=None, method_id=None):
+    def __init__(
+        self,
+        *,
+        method_kind="npe",
+        device=None,
+        method_id=None,
+        cpu_cores_pinned: int = 1,
+        hardware_profile: str | None = None,
+    ):
         self.method_kind = method_kind
         self.device = device
         self.method_id = method_id or ("sbi_npe_nsf" if method_kind == "npe" else f"sbi_{method_kind}")
+        self.cpu_cores_pinned = max(1, int(cpu_cores_pinned))
+        self.hardware_profile = hardware_profile
+        self.capability: PosteriorCapability = (
+            "normalized_posterior" if method_kind == "npe" else "posterior_sampler"
+        )
 
     def _fit(self, bank, w, rng):
         simformer = self.method_kind == "simformer"
@@ -2380,9 +2571,15 @@ class SbiPeerMethod(_UnconstrainedPeer):
         torch.manual_seed(int(rng.integers(1, 2**30)))
         dev = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.hardware_used = "cuda" if dev.startswith("cuda") else "cpu"
+        if self.hardware_used == "cpu":
+            pin_sbi_threads(self.cpu_cores_pinned, set_xla=False, set_torch=True)
+        hw_profile = resolve_hardware_profile(
+            self.hardware_used, cpu_cores_pinned=self.cpu_cores_pinned, override=self.hardware_profile
+        )
         opts = {"device": dev, "tracker": _NoFileTracker(), "show_progress_bars": False}
         x = bank.ys_fixed
         width = 0
+        sequence_cnn = False
         if simformer:
             cls = getattr(inf, "FlowMatchingSimformer", None) or inf.Simformer
             d = bank.theta_dim
@@ -2394,12 +2591,12 @@ class SbiPeerMethod(_UnconstrainedPeer):
             config = None
             if self.method_kind == "npe":
                 config = getattr(nets, "ZukoNSFConfig", None) or nets.NSFConfig
+            elif self.method_kind == "fmpe":
+                config = getattr(nets, "FlowMatchingConfig", None)
+            elif self.method_kind == "npse":
+                config = getattr(nets, "VEScoreConfig", None)
             config_opts = {}
             if bank.obs_kind == "exchangeable_set":
-                if self.method_kind == "fmpe":
-                    config = nets.FlowMatchingConfig
-                elif self.method_kind == "npse":
-                    config = nets.VEScoreConfig
                 embedding = importlib.import_module("sbi.neural_nets.embedding_nets")
                 params = inspect.signature(config).parameters
                 if "embedding_net" not in params:
@@ -2418,7 +2615,35 @@ class SbiPeerMethod(_UnconstrainedPeer):
                     x = _pad(bank.ys_sets, width)
                 else:
                     x = x.reshape(bank.n_sim, width, bank.item_dim)
-            if config:
+            elif bank.obs_kind == "sequence_1d" and config is not None:
+                seq_len = x.shape[1] // bank.item_dim
+                try:
+                    embedding = importlib.import_module("sbi.neural_nets.embedding_nets")
+                except Exception:
+                    embedding = None
+                cnn_cls = getattr(embedding, "CNNEmbedding", None) if embedding is not None else None
+                params = inspect.signature(config).parameters
+                if cnn_cls is not None and "embedding_net" in params and seq_len >= 8:
+                    cnn_params = inspect.signature(cnn_cls).parameters
+                    if "input_shape" in cnn_params:
+                        n_layers = min(3, max(1, int(math.log2(seq_len)) - 1))
+                        cnn_kw: dict[str, Any] = {"input_shape": (seq_len,)}
+                        if "in_channels" in cnn_params:
+                            cnn_kw["in_channels"] = bank.item_dim
+                        if "num_layers" in cnn_params:
+                            cnn_kw["num_layers"] = n_layers
+                        if "kernel_size" in cnn_params:
+                            cnn_kw["kernel_size"] = 3
+                        if "pool_kernel_size" in cnn_params:
+                            cnn_kw["pool_kernel_size"] = 2
+                        if "output_dim" in cnn_params:
+                            cnn_kw["output_dim"] = max(16, min(64, bank.theta_dim * 4))
+                        config_opts["embedding_net"] = cnn_cls(**cnn_kw)
+                        if "z_score_condition" in params:
+                            config_opts["z_score_condition"] = "none"
+                        x = x.reshape(bank.n_sim, seq_len, bank.item_dim).transpose(0, 2, 1)
+                        sequence_cnn = True
+            if config is not None and (self.method_kind == "npe" or config_opts):
                 key = "density_estimator" if self.method_kind == "npe" else "vf_estimator"
                 opts[key] = config(**config_opts)
         inference = cls(**opts)
@@ -2437,13 +2662,19 @@ class SbiPeerMethod(_UnconstrainedPeer):
             train_options["training_batch_size"] = min(bank.n_sim // 2, max(64, int(200 * (48 / tokens) ** 2)))
         estimator = inference.train(**train_options)
         posterior = inference.build_posterior(estimator)
+        n_val = max(1, int(round(0.1 * bank.n_sim)))
+        ledger = SimulationBudgetLedger(train=max(0, bank.n_sim - n_val), val=min(n_val, bank.n_sim))
         return {
             "posterior": posterior,
             "tensor": tensor,
             "width": width,
+            "sequence_cnn": sequence_cnn,
             "simformer": simformer,
-            "density": self.method_kind == "npe",
+            "density": self.capability == "normalized_posterior",
             "hardware_used": self.hardware_used,
+            "hardware_profile": hw_profile,
+            "cpu_cores_pinned": self.cpu_cores_pinned,
+            "budget_ledger": ledger.to_dict(),
             "observation_chunk": (
                 (2 if tokens > 128 else (8 if tokens > 48 else 16))
                 if simformer
@@ -2453,7 +2684,9 @@ class SbiPeerMethod(_UnconstrainedPeer):
 
     @staticmethod
     def _x(p, ys):
-        if p["width"]:
+        if p.get("sequence_cnn"):
+            y = ys.reshape(len(ys), -1, p["item_dim"]).transpose(0, 2, 1)
+        elif p["width"]:
             y = ys.reshape(len(ys), -1, p["item_dim"])
             if p["variable_n"]:
                 y = _pad(y, p["width"])
@@ -2481,3 +2714,139 @@ class SbiPeerMethod(_UnconstrainedPeer):
             )
             chunks.append(raw.detach().cpu().numpy().reshape(-1))
         return np.concatenate(chunks, axis=0)
+
+    def warmup_infer(self, artifact, family, ys, oracles, infer_budget, rng):
+        """Warm CUDA kernels once when running on GPU; no-op on CPU."""
+        p = artifact.payload
+        if p.get("hardware_used") == "cuda":
+            _ = self._sample(p, ys[:1], min(infer_budget, 16), rng)
+
+
+def is_sbijax_available() -> bool:
+    """Return True if `sbijax` and `jax` can be imported in this environment."""
+    try:
+        importlib.import_module("jax")
+        importlib.import_module("sbijax")
+        return True
+    except Exception:
+        return False
+
+
+class SbijaxPeerMethod(_UnconstrainedPeer):
+    """`sbijax` (v0.4.x) JAX peer baseline (NPE / FMPE / NPSE) with JIT isolation."""
+
+    def __init__(
+        self,
+        *,
+        method_kind: Literal["npe", "fmpe", "npse"] = "npe",
+        n_iter: int = 1000,
+        batch_size: int = 128,
+        method_id: str | None = None,
+        cpu_cores_pinned: int = 1,
+        hardware_profile: str | None = None,
+    ) -> None:
+        if method_kind not in ("npe", "fmpe", "npse"):
+            raise ValueError(f"sbijax method_kind must be 'npe', 'fmpe', or 'npse', got {method_kind!r}")
+        self.method_kind = method_kind
+        self.n_iter = max(1, int(n_iter))
+        self.batch_size = max(16, int(batch_size))
+        self.method_id = method_id or f"sbijax_{method_kind}"
+        self.cpu_cores_pinned = max(1, int(cpu_cores_pinned))
+        self.hardware_profile = hardware_profile
+        self.capability: PosteriorCapability = (
+            "normalized_posterior" if method_kind == "npe" else "posterior_sampler"
+        )
+
+    def _fit(self, bank, w, rng):
+        pin_sbi_threads(self.cpu_cores_pinned, set_xla=True, set_torch=False)
+        jax = importlib.import_module("jax")
+        jnp = importlib.import_module("jax.numpy")
+        sbijax = importlib.import_module("sbijax")
+        self.hardware_used = "cuda" if jax.default_backend() == "gpu" else "cpu"
+        hw_profile = resolve_hardware_profile(
+            self.hardware_used, cpu_cores_pinned=self.cpu_cores_pinned, override=self.hardware_profile
+        )
+
+        ys = bank.ys_fixed.astype(np.float32)
+        d = int(bank.theta_dim)
+        cls_name = self.method_kind.upper()
+        estim_cls = getattr(sbijax, cls_name, None)
+        if estim_cls is None:
+            raise RuntimeError(f"sbijax.{cls_name} is unavailable in this sbijax build")
+
+        nn_mod = getattr(sbijax, "nn", None)
+        if self.method_kind == "npe":
+            maker = getattr(nn_mod, "make_maf", None) or getattr(nn_mod, "make_nsf", None)
+            net = maker(d) if callable(maker) else None
+        elif self.method_kind == "fmpe":
+            maker = getattr(nn_mod, "make_cnf", None) or getattr(nn_mod, "make_fmpe_net", None)
+            net = maker(d) if callable(maker) else None
+        else:
+            maker = getattr(nn_mod, "make_score_model", None) or getattr(nn_mod, "make_npse_net", None)
+            net = maker(d) if callable(maker) else None
+
+        # Fixed-bank training never invokes the simulator; pass minimal dummy model_fns.
+        estim = estim_cls((lambda: None, lambda seed, theta: ys[:1]), net)
+        data = {"y": jnp.asarray(ys, dtype=jnp.float32), "theta": jnp.asarray(w, dtype=jnp.float32)}
+        key = jax.random.PRNGKey(int(rng.integers(1, 2**30)))
+        fit_kw: dict[str, Any] = {"data": data, "n_iter": self.n_iter, "batch_size": min(self.batch_size, bank.n_sim)}
+        try:
+            fit_params = inspect.signature(estim.fit).parameters
+            fit_kw = {k: v for k, v in fit_kw.items() if k in fit_params or any(p.kind == p.VAR_KEYWORD for p in fit_params.values())}
+        except (TypeError, ValueError):
+            pass
+        params, _info = estim.fit(key, **fit_kw)
+        n_val = max(1, int(round(0.1 * bank.n_sim)))
+        ledger = SimulationBudgetLedger(train=max(0, bank.n_sim - n_val), val=min(n_val, bank.n_sim))
+        return {
+            "estim": estim,
+            "params": params,
+            "jax": jax,
+            "jnp": jnp,
+            "density": self.capability == "normalized_posterior",
+            "hardware_used": self.hardware_used,
+            "hardware_profile": hw_profile,
+            "cpu_cores_pinned": self.cpu_cores_pinned,
+            "budget_ledger": ledger.to_dict(),
+        }
+
+    def _obs_matrix(self, p, ys):
+        y = _set_features(ys) if p["variable_n"] else ys
+        return p["jnp"].asarray(np.asarray(y, dtype=np.float32), dtype=p["jnp"].float32)
+
+    def _sample(self, p, ys, n, rng):
+        jax = p["jax"]
+        estim = p["estim"]
+        params = p["params"]
+        obs = self._obs_matrix(p, ys)
+        draws_list = []
+        for i in range(len(ys)):
+            key = jax.random.PRNGKey(int(rng.integers(1, 2**30)))
+            res = estim.sample_posterior(key, params, obs[i], n_samples=int(n))
+            inf_data = res[0] if isinstance(res, tuple) else res
+            if hasattr(inf_data, "posterior"):
+                arr = np.asarray(inf_data.posterior["theta"], dtype=np.float64)
+            elif isinstance(inf_data, dict):
+                arr = np.asarray(inf_data["theta"], dtype=np.float64)
+            else:
+                arr = np.asarray(inf_data, dtype=np.float64)
+            draws_list.append(arr.reshape(-1, len(p["bij"].bounds))[: int(n)])
+        return np.stack(draws_list, axis=0)
+
+    def _log_prob(self, p, ys, w):
+        estim = p["estim"]
+        params = p["params"]
+        obs = self._obs_matrix(p, ys)
+        w_j = p["jnp"].asarray(w, dtype=p["jnp"].float32)
+        if hasattr(estim, "model") and hasattr(estim.model, "apply"):
+            vals = estim.model.apply(params, method="log_prob", y=w_j, x=obs)
+            return np.asarray(vals, dtype=np.float64).reshape(-1)
+        if hasattr(estim, "log_prob"):
+            vals = estim.log_prob(params, w_j, obs)
+            return np.asarray(vals, dtype=np.float64).reshape(-1)
+        raise RuntimeError("sbijax estimator does not expose log_prob")
+
+    def warmup_infer(self, artifact, family, ys, oracles, infer_budget, rng):
+        """Pre-compile XLA sampling graph for `sbijax` once under `t_jit_infer_s`."""
+        p = artifact.payload
+        _ = self._sample(p, ys[:1], infer_budget, rng)
