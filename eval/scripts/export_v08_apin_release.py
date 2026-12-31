@@ -193,6 +193,26 @@ def _v08_cpu_targets(doc: dict[str, Any], suite: str, name: str) -> list[dict[st
     return targets
 
 
+def _native_case_excludes_compile(
+    agg: dict[str, Any],
+    comp: float | None,
+    wall: float | None,
+    total: float | None,
+) -> bool | None:
+    """Return True if a native `.num` case already separates `compile_s` from `wall_s`.
+
+    Post-apin#153 `run_numenomics_native` records `compile_seconds_scope="setup_and_compile"`
+    and sets `wall_s = total_s - compile_s` (sampling-only, matching peers), whereas legacy
+    v0.8.0 `full_native` artifacts recorded compile-inclusive `wall_s == total_s`.
+    """
+    scope = agg.get("compile_seconds_scope") or (agg.get("diagnostics") or {}).get("compile_seconds_scope")
+    if scope == "setup_and_compile":
+        return True
+    if comp is not None and comp > 1e-4 and wall is not None and total is not None:
+        return abs(total - (wall + comp)) < abs(total - wall)
+    return None
+
+
 def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
     cases: list[dict[str, Any]] = []
     sources: list[dict[str, Any]] = []
@@ -201,6 +221,7 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
     bess_rates: list[float] = []
     ess_bulk_rates: list[float] = []
     ess_tail_rates: list[float] = []
+    case_exclude_flags: list[bool] = []
     total_ok = 0
     total_cells = 0
     total_std_plus = 0
@@ -233,6 +254,14 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
             comp = v05.finite(agg.get("median_compile_s"))
             warmup_s = v05.finite(agg.get("median_warmup_s"))
             sampling_s = v05.finite(agg.get("median_sampling_s"))
+            if sampling_s is None:
+                sampling_s = v05.finite(agg.get("median_sample_s"))
+            total_s = v05.finite(agg.get("median_total_s"))
+            excl = _native_case_excludes_compile(agg, comp, wall, total_s)
+            if excl is not None:
+                case_exclude_flags.append(excl)
+            if total_s is None and wall is not None:
+                total_s = (wall + comp) if (excl is True and comp is not None) else wall
             ess_bulk = v05.finite(agg.get("median_min_ess_bulk"))
             ess_tail = v05.finite(agg.get("median_min_ess_tail"))
             max_rhat = v05.finite(agg.get("median_max_rhat"))
@@ -291,7 +320,7 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
                 **({"warmup_s": v05.r6(warmup_s)} if warmup_s is not None else {}),
                 **({"sampling_s": v05.r6(sampling_s)} if sampling_s is not None else {}),
                 "wall_s": v05.r6(wall),
-                "total_s": v05.r6(agg.get("median_total_s")),
+                "total_s": v05.r6(total_s),
                 "evals": v05.r6(v05.pos_finite(agg.get("median_evals"))),
                 **v05.cost_context(agg),
                 "seeds": {**v05.cpu_cell(agg, srows, sizes=v05.iid_sizes_for(int(doc.get("n_draws") or 1000)))[0]["seeds"],
@@ -300,6 +329,25 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
 
     if not cases:
         return None
+    if case_exclude_flags and len(set(case_exclude_flags)) > 1:
+        raise ValueError(
+            "mixed full_native compile-time attribution: cannot combine compile-inclusive "
+            "and compile-separated cases in one full_native block"
+        )
+    wall_includes_compile = not (bool(case_exclude_flags) and all(case_exclude_flags))
+    if not wall_includes_compile:
+        for c in cases:
+            if "sampling_s" in c and "sample_s" not in c:
+                c["sample_s"] = c["sampling_s"]
+    timing_note = (
+        "full_native wall_s equals compile-inclusive end-to-end total_s "
+        "(compile_s + warmup_s + sampling_s + process overhead); "
+        "compile_s, warmup_s, and sampling_s are reported separately for transparency."
+        if wall_includes_compile
+        else "full_native wall_s is sampling-only (warmup_s + sampling_s, matching peers); "
+        "compile_s is attributed separately and total_s = compile_s + wall_s holds per run "
+        "(per-model summary fields report independent seed medians)."
+    )
     showcase_path = apin_dir / V08_SHOWCASE_FILE
     showcase = _read(showcase_path) if showcase_path.is_file() else None
     return {
@@ -314,13 +362,9 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
         "median_bias_ess_per_s": v05.r6(statistics.median(bess_rates)) if bess_rates else None,
         "median_min_ess_bulk_per_s": v05.r6(statistics.median(ess_bulk_rates)) if ess_bulk_rates else None,
         "median_min_ess_tail_per_s": v05.r6(statistics.median(ess_tail_rates)) if ess_tail_rates else None,
-        "wall_s_includes_compile": True,
+        "wall_s_includes_compile": wall_includes_compile,
         "n_draws": n_draws,
-        "timing_note": (
-            "full_native wall_s equals compile-inclusive end-to-end total_s "
-            "(compile_s + warmup_s + sampling_s + process overhead); "
-            "compile_s, warmup_s, and sampling_s are reported separately for transparency."
-        ),
+        "timing_note": timing_note,
         "sources": sources,
         "cases": cases,
         **({"radon_varying_slopes_showcase": showcase} if showcase is not None else {}),

@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "eval" / "scripts"))
 import export_public_model_sources as sources  # noqa: E402
 import export_v08_apin_release as v08  # noqa: E402
 import export_v081_apin_release as v081  # noqa: E402
+import export_v090_apin_release as v090  # noqa: E402
 
 # Built from parts, so that the repository-wide scan for private ids does not flag this file.
 PRIVATE_ID = "priv" + "_test_model"
@@ -49,7 +50,7 @@ def test_every_list_of_sealed_targets_agrees() -> None:
 
     viewer = (ROOT / "eval" / "web" / "source.js").read_text(encoding="utf-8")
     listed = set(re.findall(r'"(\w+)"', viewer.split("const SEALED = new Set([")[1].split("])")[0]))
-    assert set(V08_SEALED_HOLDOUT_CASE_IDS) == sources.SEALED_IDS == v08.V08_SEALED_HOLDOUT_CASE_IDS == listed
+    assert set(V08_SEALED_HOLDOUT_CASE_IDS) == sources.SEALED_IDS == v08.V08_SEALED_HOLDOUT_CASE_IDS == v081.V08_SEALED_HOLDOUT_CASE_IDS == v090.V08_SEALED_HOLDOUT_CASE_IDS == listed
     assert sources.SEALED_IDS <= sources.sealed_ids()
 
 
