@@ -21,6 +21,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -112,35 +113,54 @@ class GpuEnvironmentReport:
 
 @dataclass(frozen=True)
 class GpuMemorySnapshot:
-    """Per-method peak GPU VRAM telemetry (all values in MiB, or None if unavailable)."""
+    """Per-method and process-scoped GPU VRAM telemetry (all values in MiB, or None if unavailable)."""
 
     peak_vram_torch_allocated_mb: float | None = None
     peak_vram_torch_reserved_mb: float | None = None
-    peak_vram_jax_mb: float | None = None
+    process_cumulative_jax_vram_mb: float | None = None
     nvidia_smi_baseline_mb: float | None = None
     nvidia_smi_peak_mb: float | None = None
     nvidia_smi_delta_mb: float | None = None
 
     @property
     def peak_vram_mb(self) -> float | None:
-        """Best available peak VRAM estimate (MiB): framework peaks first, else nvidia-smi delta/peak."""
-        fw_cands = [
-            v
-            for v in (self.peak_vram_torch_allocated_mb, self.peak_vram_jax_mb)
-            if v is not None and math.isfinite(v)
-        ]
-        if fw_cands:
-            return max(fw_cands)
+        """Best per-method peak VRAM estimate (MiB).
+
+        Uses per-method PyTorch CUDA peak allocation when positive (> 0 MiB); otherwise uses the
+        per-method `nvidia-smi` device delta (covering JAX and Rust Vulkan/wgpu contenders without
+        being shadowed by an idle 0.0 MiB PyTorch counter or cumulative process-lifetime JAX peaks).
+        """
+        if (
+            self.peak_vram_torch_allocated_mb is not None
+            and math.isfinite(self.peak_vram_torch_allocated_mb)
+            and self.peak_vram_torch_allocated_mb > 0.0
+        ):
+            return self.peak_vram_torch_allocated_mb
         if self.nvidia_smi_delta_mb is not None and math.isfinite(self.nvidia_smi_delta_mb):
             return self.nvidia_smi_delta_mb
-        if self.nvidia_smi_peak_mb is not None and math.isfinite(self.nvidia_smi_peak_mb):
-            return self.nvidia_smi_peak_mb
         return None
 
     def to_dict(self) -> dict[str, float | None]:
         d = asdict(self)
         d["peak_vram_mb"] = self.peak_vram_mb
         return d
+
+
+def _select_smi_row(rows: Sequence[list[str]]) -> list[str]:
+    """Select the active GPU row, honoring the first numeric index in `CUDA_VISIBLE_DEVICES`."""
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if vis:
+        first_tok = vis.split(",", 1)[0].strip()
+        if first_tok.isdigit():
+            idx = int(first_tok)
+            if 0 <= idx < len(rows):
+                return rows[idx]
+    return rows[0]
+
+
+def _is_positive_gpu_hardware(hardware_used: Any) -> bool:
+    hw = str(hardware_used or "").strip().lower()
+    return hw in {"cuda", "gpu", "rocm", "mps"} or hw.startswith("gpu-")
 
 
 def _parse_float(raw: str | None) -> float | None:
@@ -240,7 +260,7 @@ def probe_gpu_sbi_environment(
     total_vram_mb: float | None = None
     compute_cap: str | None = None
     if smi_rows:
-        row = smi_rows[0]
+        row = _select_smi_row(smi_rows)
         gpu_name = row[0] if len(row) > 0 and row[0] else None
         driver_version = row[1] if len(row) > 1 and row[1] else None
         total_vram_mb = _parse_float(row[2]) if len(row) > 2 else None
@@ -330,6 +350,7 @@ class GpuMemoryMonitor:
         self.enable_nvidia_smi_poll = bool(enable_nvidia_smi_poll)
         self._smi_query_fn = smi_query_fn or self._default_smi_used_mb
         self._stop = threading.Event()
+        self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._baseline_mb: float | None = None
         self._peak_smi_mb: float | None = None
@@ -338,16 +359,20 @@ class GpuMemoryMonitor:
     @staticmethod
     def _default_smi_used_mb() -> float | None:
         rows = _query_nvidia_smi("memory.used", timeout_s=1.0)
-        if not rows or not rows[0]:
+        if not rows:
             return None
-        return _parse_float(rows[0][0])
+        row = _select_smi_row(rows)
+        return _parse_float(row[0]) if row else None
 
     def _poll_loop(self) -> None:
         while not self._stop.wait(self.poll_interval_s):
             val = self._smi_query_fn()
             if val is not None and math.isfinite(val):
-                if self._peak_smi_mb is None or val > self._peak_smi_mb:
-                    self._peak_smi_mb = val
+                with self._lock:
+                    if not self._stop.is_set() and (
+                        self._peak_smi_mb is None or val > self._peak_smi_mb
+                    ):
+                        self._peak_smi_mb = val
 
     def __enter__(self) -> GpuMemoryMonitor:
         torch_mod = sys.modules.get("torch")
@@ -379,8 +404,13 @@ class GpuMemoryMonitor:
             self._thread = None
             final_val = self._smi_query_fn()
             if final_val is not None and math.isfinite(final_val):
-                if self._peak_smi_mb is None or final_val > self._peak_smi_mb:
-                    self._peak_smi_mb = final_val
+                with self._lock:
+                    if self._peak_smi_mb is None or final_val > self._peak_smi_mb:
+                        self._peak_smi_mb = final_val
+
+        with self._lock:
+            baseline_mb = self._baseline_mb
+            peak_smi_mb = self._peak_smi_mb
 
         torch_alloc_mb: float | None = None
         torch_res_mb: float | None = None
@@ -413,15 +443,15 @@ class GpuMemoryMonitor:
                 pass
 
         delta_mb: float | None = None
-        if self._baseline_mb is not None and self._peak_smi_mb is not None:
-            delta_mb = max(0.0, self._peak_smi_mb - self._baseline_mb)
+        if baseline_mb is not None and peak_smi_mb is not None:
+            delta_mb = max(0.0, peak_smi_mb - baseline_mb)
 
         self.snapshot = GpuMemorySnapshot(
             peak_vram_torch_allocated_mb=torch_alloc_mb,
             peak_vram_torch_reserved_mb=torch_res_mb,
-            peak_vram_jax_mb=jax_peak_mb,
-            nvidia_smi_baseline_mb=self._baseline_mb,
-            nvidia_smi_peak_mb=self._peak_smi_mb,
+            process_cumulative_jax_vram_mb=jax_peak_mb,
+            nvidia_smi_baseline_mb=baseline_mb,
+            nvidia_smi_peak_mb=peak_smi_mb,
             nvidia_smi_delta_mb=delta_mb,
         )
 
@@ -636,7 +666,7 @@ def run_gpu_sbi_benchmark(
                     method_rows: list[dict[str, Any]] = []
                     method_errs: list[dict[str, Any]] = []
 
-                    def _capture_err(mid: str, scen: str, exc: Exception, details: dict[str, Any]) -> None:
+                    def _capture_err(mid: str, scen: str, exc: Exception, **details: Any) -> None:
                         err_rec = {
                             "method_id": mid,
                             "family_id": sf.family_id,
@@ -668,10 +698,11 @@ def run_gpu_sbi_benchmark(
                         if (
                             require_gpu
                             and rec["method_id"] not in CPU_ELIGIBLE_METHOD_IDS
-                            and rec.get("hardware_used") == "cpu"
+                            and not _is_positive_gpu_hardware(rec.get("hardware_used"))
                         ):
                             raise RuntimeError(
-                                f"method {rec['method_id']!r} silently fell back to CPU under require_gpu=True "
+                                f"method {rec['method_id']!r} lacked positive GPU execution evidence "
+                                f"(hardware_used={rec.get('hardware_used')!r}) under require_gpu=True "
                                 f"on family {sf.family_id!r}"
                             )
                         rec["t_sim_bank_s"] = t_sim_bank_s
@@ -800,7 +831,23 @@ def write_gpu_sbi_report(payload: Mapping[str, Any], output_path: str | Path) ->
     """Atomically serialize a GPU SBI benchmark report with strict `allow_nan=False`."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
-    tmp.replace(out)
+    serialized = json.dumps(payload, indent=2, allow_nan=False)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=out.parent,
+            prefix=f".{out.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(serialized)
+            fh.flush()
+        os.replace(tmp_path, out)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
     return out

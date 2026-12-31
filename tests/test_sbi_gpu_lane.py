@@ -216,3 +216,74 @@ def test_bench_gpu_sbi_cli_cpu_smoke_roundtrip(tmp_path: Path):
     # Verify atomic writer enforces allow_nan=False
     with pytest.raises(ValueError):
         write_gpu_sbi_report({"bad": float("nan")}, tmp_path / "nan.json")
+
+
+def test_gpu_memory_snapshot_excludes_cumulative_jax_and_zero_torch_from_per_method_peak():
+    from apin_eval.sbi_gpu_lane import GpuMemorySnapshot
+
+    # Idle 0.0 MiB Torch peak and cumulative process-lifetime JAX peak must not shadow nvidia-smi delta
+    snap = GpuMemorySnapshot(
+        peak_vram_torch_allocated_mb=0.0,
+        process_cumulative_jax_vram_mb=9500.0,
+        nvidia_smi_baseline_mb=1000.0,
+        nvidia_smi_peak_mb=2400.0,
+        nvidia_smi_delta_mb=1400.0,
+    )
+    assert snap.peak_vram_mb == pytest.approx(1400.0)
+
+    # Active positive Torch allocation takes precedence for PyTorch contenders
+    snap_torch = GpuMemorySnapshot(
+        peak_vram_torch_allocated_mb=820.5,
+        process_cumulative_jax_vram_mb=9500.0,
+        nvidia_smi_delta_mb=1400.0,
+    )
+    assert snap_torch.peak_vram_mb == pytest.approx(820.5)
+
+
+def test_run_gpu_sbi_benchmark_captures_failing_contender_and_continues():
+    class _FailingContender:
+        method_id = "failing_probe"
+        capability = "posterior_sampler"
+
+        def fit_from_bank(self, bank, rng):
+            raise RuntimeError("synthetic fit crash")
+
+    preset = build_gpu_sbi_preset("gpu_smoke")
+    single_fam = type(preset)(
+        name=preset.name,
+        evidence_tier="fast_dev",
+        families=(preset.families[0],),
+        budgets=(64,),
+        n_eval=4,
+        n_draws=32,
+        n_ref_cases=0,
+        seeds=1,
+        description="single-family failure test",
+    )
+    report = run_gpu_sbi_benchmark(
+        single_fam,
+        methods_factory=lambda sf: [_FailingContender(), *build_gpu_sbi_methods("prior_only_control")],
+        require_gpu=False,
+        enable_nvidia_smi_poll=False,
+    )
+    assert len(report["errors"]) == 1
+    assert report["errors"][0]["method_id"] == "failing_probe"
+    assert "synthetic fit crash" in report["errors"][0]["status"]
+    assert len(report["rows"]) == 1
+    assert report["rows"][0]["method_id"] == "prior_only_control"
+
+
+def test_probe_gpu_honors_cuda_visible_devices(monkeypatch):
+    def fake_smi(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="Tesla T4, 550.54, 15360, 7.5\nNVIDIA GeForce RTX 5090, 572.16, 32607, 12.0\n",
+            stderr="",
+        )
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    rep = probe_gpu_sbi_environment(smi_runner=fake_smi)
+    assert rep.gpu_name == "NVIDIA GeForce RTX 5090"
+    assert rep.hardware_profile == "gpu-5090"
+
