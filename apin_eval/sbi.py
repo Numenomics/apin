@@ -39,6 +39,7 @@ from scipy.stats import kstest
 
 from .contracts import AccessContract, TaskContract, WorkloadSpec
 from .metrics import normalize_weights, weighted_quantile
+from .sbi_contracts import enforce_capability_output, method_capability
 
 ArtifactProvenance = Literal["trained_under_meter", "inference_with_supplied_artifact"]
 DEFAULT_K_GRID: tuple[int, ...] = (1, 10, 100, 1000)
@@ -726,6 +727,7 @@ class PriorOnlyNegativeControl:
     """Mandatory negative control: ignores y_obs completely and draws from the prior."""
 
     method_id = "prior_only_control"
+    capability = "normalized_posterior"
 
     def train(
         self,
@@ -769,6 +771,7 @@ class PerDatasetSolver:
     """
 
     method_id = "per_dataset_solver"
+    capability = "posterior_sampler"
 
     def train(
         self,
@@ -896,6 +899,7 @@ class AmortizedNPESolver:
     """
 
     method_id = "amortized_npe"
+    capability = "normalized_posterior"
 
     def train(
         self,
@@ -1129,6 +1133,11 @@ def evaluate_repeated_family(
         for i in range(n_eval):
             t0 = time.perf_counter()
             out = method.infer(artifact, family, ys_obs[i], oracles[i], infer_budget, infer_rng)
+            enforce_capability_output(
+                method_capability(method, has_oracle=oracles[i] is not None),
+                out,
+                method_id=artifact.method_id,
+            )
             if out.refused:
                 n_refused += 1
                 walls.append(time.perf_counter() - t0)
