@@ -21,6 +21,7 @@ from apin_eval.contenders.prism_contender import PrismContender
 from apin_eval.prism_eval import (
     _amortized_harmonic_3d_reference,
     _amortized_linear_4d_reference,
+    _slcp_log_box_prob_and_mu_weights,
     _slcp_mode_labeller,
     _slcp_reference_posterior,
     build_prism_amortized_panel,
@@ -76,6 +77,36 @@ def test_slcp_reference_posterior_independent_runs_agree_including_tight_funnel(
         assert mm.missing_modes == 0
         assert mm.mode_mass_tv < 0.10, (i, mm)
         assert c2.accuracy < 0.59, (i, c2)
+
+    # High-correlation boundary box-quadrature regression cases (s1 = s2 = 0.2, rho = tanh(3))
+    from scipy.integrate import quad
+    from scipy.stats import norm as _norm
+
+    rho_hi = math.tanh(3.0)
+    for y_b, s1, s2 in (
+        (np.array([0.0, 3.0]), 0.2, 0.2),
+        (np.array([0.0, 2.9]), 0.2, 0.2),
+        (np.array([2.9, -2.9]), 0.2, 0.2),
+    ):
+        lp_est, _, _ = _slcp_log_box_prob_and_mu_weights(
+            y_b, np.array([s1]), np.array([s2]), np.array([rho_hi])
+        )
+        p_est = math.exp(float(lp_est[0]))
+        sd0, sd1 = 0.5 * s1, 0.5 * s2
+        sd1c = sd1 * math.sqrt(1.0 - rho_hi * rho_hi)
+        p_ref, _ = quad(
+            lambda m0: _norm.pdf(m0, y_b[0], sd0)
+            * (
+                _norm.cdf((3.0 - (y_b[1] + rho_hi * sd1 / sd0 * (m0 - y_b[0]))) / sd1c)
+                - _norm.cdf((-3.0 - (y_b[1] + rho_hi * sd1 / sd0 * (m0 - y_b[0]))) / sd1c)
+            ),
+            -3.0,
+            3.0,
+            epsabs=1e-12,
+            epsrel=1e-12,
+            limit=200,
+        )
+        assert abs(p_est - p_ref) / max(p_ref, 1e-12) < 1e-6, (y_b, p_est, p_ref)
 
 
 def test_exact_references_for_amortized_linear_and_harmonic_pass_sbc_and_tarp():
