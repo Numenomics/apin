@@ -4,8 +4,8 @@ Unified with `apin_eval.prism_eval.SbiPeerMethod` and `apin_eval.sbi_contracts`:
 - Supports `npe`, `fmpe`, `npse`, and `simformer`.
 - Enforces `NormalizedPosterior` (`npe`) vs `PosteriorSampler` (`fmpe`/`npse`/`simformer`).
 - Enforces CPU thread pinning (`torch.set_num_threads` + BLAS env) and honest hardware profiles.
-- Honors `train_budget_s` (recording wall budget compliance in protocol metadata) and emits a
-  `SimulationBudgetLedger`.
+- Records `train_budget_s` compliance (pre-train check; `sbi.train` lacks a mid-epoch
+  wall-clock callback) and emits a `SimulationBudgetLedger`.
 """
 
 from __future__ import annotations

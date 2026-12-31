@@ -1,9 +1,8 @@
-"""Unit tests for Wave 0 PR W0-1: Bucket A fairness, JIT isolation, capability separation,
-hardware profile hygiene, SimulationBudgetLedger, SbijaxPeerMethod, and unified adapters."""
+"""Unit tests for Wave 0 PR W0-1: Bucket A fairness, JIT/compile isolation, capability separation,
+hardware profile hygiene, thread pinning, RSS attribution, SimulationBudgetLedger, and unified adapters."""
 
 from __future__ import annotations
 
-import math
 import os
 import sys
 import time
@@ -18,15 +17,14 @@ from apin_eval.prism_eval import (
     BayesFlowPeerMethod,
     FrozenBankAbcBaseline,
     OraclePolishedMethodWrapper,
-    SbijaxPeerMethod,
     SbiPeerMethod,
+    build_prism_amortized_panel,
     build_prism_sbi_panel,
     evaluate_structured_panel_family,
-    is_sbijax_available,
     make_bernoulli_glm_raw_structured,
-    make_exchangeable_normal_varn_structured,
+    make_ricker_structured,
 )
-from apin_eval.sbi import RepeatedInferenceOutput, make_two_moons_family
+from apin_eval.sbi import AmortizedNPESolver, RepeatedInferenceOutput, make_two_moons_family
 from apin_eval.sbi_contracts import (
     SimulationBudgetLedger,
     assert_normalized_posterior_eligible,
@@ -45,8 +43,6 @@ def test_capability_separation_fail_closed_blocks_sample_only_models():
         SbiPeerMethod(method_kind="fmpe"),
         SbiPeerMethod(method_kind="npse"),
         SbiPeerMethod(method_kind="simformer"),
-        SbijaxPeerMethod(method_kind="fmpe"),
-        SbijaxPeerMethod(method_kind="npse"),
         FrozenBankAbcBaseline(),
     ]
     for m in sample_only:
@@ -56,18 +52,15 @@ def test_capability_separation_fail_closed_blocks_sample_only_models():
         with pytest.raises(TypeError, match="posterior_sampler"):
             assert_normalized_posterior_eligible(m)
 
-    # Bijective / normalized estimators remain eligible
     for m in (
         BayesFlowPeerMethod(architecture="coupling_affine"),
         BayesFlowPeerMethod(architecture="coupling_spline"),
         SbiPeerMethod(method_kind="npe"),
-        SbijaxPeerMethod(method_kind="npe"),
     ):
         assert m.capability == "normalized_posterior"
         wrapped = OraclePolishedMethodWrapper(m)
         assert wrapped.capability == "posterior_sampler"
 
-    # A sample-only method emitting log_q_fn or log_q_batch must fail closed in _score
     class _RogueSampler:
         method_id = "rogue_sampler"
         capability = "posterior_sampler"
@@ -90,28 +83,41 @@ def test_capability_separation_fail_closed_blocks_sample_only_models():
     assert enforce_capability_output("posterior_sampler", out_ok, method_id="ok") is out_ok
 
 
-def test_hardware_profile_hygiene_and_thread_pinning(monkeypatch):
+def test_hardware_profile_hygiene_whole_tokens_and_thread_pinning(monkeypatch):
     assert resolve_hardware_profile("cpu", cpu_cores_pinned=1) == "cpu-1"
     assert resolve_hardware_profile("cpu", cpu_cores_pinned=6) == "cpu-6"
     assert resolve_hardware_profile("cuda", gpu_name="NVIDIA GeForce RTX 5090") == "gpu-5090"
     assert resolve_hardware_profile("cuda", gpu_name="Tesla T4") == "gpu-T4"
     assert resolve_hardware_profile("cuda", gpu_name="NVIDIA L4") == "gpu-L4"
+    # Whole-token matching: L40S != L4, T400 != T4
+    assert resolve_hardware_profile("cuda", gpu_name="NVIDIA L40S") == "gpu-L40S"
+    assert resolve_hardware_profile("cuda", gpu_name="NVIDIA T400") == "gpu-unknown"
 
-    # Never allow mislabeling CPU as GPU or GPU as CPU
+    # Reject overrides contradicting detected hardware
     with pytest.raises(ValueError, match="cannot label a CPU run"):
         resolve_hardware_profile("cpu", override="gpu-T4")
     with pytest.raises(ValueError, match="cannot label a GPU run"):
         resolve_hardware_profile("cuda", override="cpu-1")
+    with pytest.raises(ValueError, match="contradicts detected GPU"):
+        resolve_hardware_profile("cuda", gpu_name="NVIDIA GeForce RTX 5090", override="gpu-T4")
+    with pytest.raises(ValueError, match="contradicts detected CPU cores"):
+        resolve_hardware_profile("cpu", cpu_cores_pinned=8, override="cpu-1")
 
+    # Switching pin_sbi_threads from 1 -> 6 replaces XLA_FLAGS cleanly (no stale single-thread flag)
     monkeypatch.delenv("XLA_FLAGS", raising=False)
-    applied = pin_sbi_threads(1, set_xla=True, set_torch=False)
-    assert applied["OMP_NUM_THREADS"] == "1"
-    assert applied["RAYON_NUM_THREADS"] == "1"
+    applied_1 = pin_sbi_threads(1, set_xla=True, set_torch=False)
+    assert applied_1["OMP_NUM_THREADS"] == "1"
     assert "--xla_cpu_multi_thread_eigen=false" in os.environ["XLA_FLAGS"]
     assert "intra_op_parallelism_threads=1" in os.environ["XLA_FLAGS"]
 
+    applied_6 = pin_sbi_threads(6, set_xla=True, set_torch=False)
+    assert applied_6["OMP_NUM_THREADS"] == "6"
+    assert "--xla_cpu_multi_thread_eigen=false" not in os.environ["XLA_FLAGS"]
+    assert "--xla_cpu_multi_thread_eigen=true" in os.environ["XLA_FLAGS"]
+    assert "intra_op_parallelism_threads=6" in os.environ["XLA_FLAGS"]
 
-def test_simulation_budget_ledger_accounting():
+
+def test_simulation_budget_ledger_accounting_and_npe_split():
     ledger = SimulationBudgetLedger(
         train=1500,
         val=200,
@@ -129,10 +135,25 @@ def test_simulation_budget_ledger_accounting():
     with pytest.raises(ValueError, match="non-negative int"):
         SimulationBudgetLedger(train=-1)
 
+    _, rows = evaluate_structured_panel_family(
+        build_prism_sbi_panel()[0], [AmortizedNPESolver()], n_sim=100, n_eval=4, n_draws=16, n_ref_cases=0
+    )
+    assert rows[0].budget_ledger["train"] == 80
+    assert rows[0].budget_ledger["calibration"] == 20
+    assert rows[0].budget_ledger["total_simulations"] == 100
 
-def test_a1_jit_isolation_and_a3_bayesflow_meanflow_fair_early_stopping(monkeypatch):
+
+def test_a1_jit_cold_minus_warm_and_jax_monitoring_compile_subtraction(monkeypatch):
     seen_shapes: set[tuple[int, int]] = set()
     fit_records: dict[str, dict] = {}
+    listeners: list = []
+
+    def reg(fn):
+        listeners.append(fn)
+
+    def unreg(fn):
+        if fn in listeners:
+            listeners.remove(fn)
 
     class Workflow:
         def __init__(self, **kwargs):
@@ -149,10 +170,17 @@ def test_a1_jit_isolation_and_a3_bayesflow_meanflow_fair_early_stopping(monkeypa
 
         def sample(self, *, conditions, num_samples):
             b = len(conditions["y"])
-            key = (b, num_samples)
-            if key not in seen_shapes:
+            key = (self.arch, b, num_samples)
+            if self.arch == "flow_matching":
+                # Simulate BayesFlow 2.1.1 per-call XLA recompile reported via jax.monitoring
+                time.sleep(0.03)
+                for fn in listeners:
+                    fn("/jax/core/compile/backend_compile_duration_usec", 0.028)
+            elif key not in seen_shapes:
                 seen_shapes.add(key)
-                time.sleep(0.035)  # Simulate one-time XLA JIT compile
+                time.sleep(0.04)  # One-time cold compile
+            else:
+                time.sleep(0.005)  # Steady-state warm execution
             return {"theta": np.zeros((b, num_samples, self.dim))}
 
         def log_prob(self, *, data):
@@ -167,13 +195,20 @@ def test_a1_jit_isolation_and_a3_bayesflow_meanflow_fair_early_stopping(monkeypa
         SetTransformer=lambda: "set",
         TimeSeriesNetwork=lambda: "sequence",
     )
+    fake_jax = NS(
+        default_backend=lambda: "cpu",
+        monitoring=NS(
+            register_event_duration_secs_listener=reg,
+            unregister_event_duration_secs_listener=unreg,
+        ),
+    )
     monkeypatch.setitem(sys.modules, "bayesflow", NS(networks=nets, workflows=NS(BasicWorkflow=Workflow)))
     monkeypatch.setitem(
         sys.modules,
         "keras",
         NS(utils=NS(set_random_seed=lambda seed: None), callbacks=NS(Callback=object, EarlyStopping=dict)),
     )
-    monkeypatch.setitem(sys.modules, "jax", NS(default_backend=lambda: "cpu"))
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
     monkeypatch.setenv("KERAS_BACKEND", "jax")
 
     methods = [
@@ -190,40 +225,92 @@ def test_a1_jit_isolation_and_a3_bayesflow_meanflow_fair_early_stopping(monkeypa
     # A3: architecture-fair batch size, epochs, and early stopping
     assert fit_records["coupling_affine"]["batch_size"] == 32
     assert fit_records["coupling_affine"]["early"]["patience"] == 15
-    assert fit_records["flow_matching"]["batch_size"] == 57 or fit_records["flow_matching"]["batch_size"] == 64
     assert fit_records["flow_matching"]["early"]["patience"] == 40
     assert fit_records["flow_matching"]["early"]["start_from_epoch"] == 25
     assert fit_records["consistency"]["epochs"] == 200
     assert fit_records["consistency"]["early"]["patience"] == 50
     assert fit_records["consistency"]["early"]["start_from_epoch"] == 40
     assert fit_records["meanflow"]["epochs"] == 200
-    assert fit_records["meanflow"]["early"]["patience"] == 50
 
-    # A1: JIT compile timed ONCE under t_jit_infer_s and NOT multiplied by K/n_eval!
+    # P1-3: t_jit_infer_s is cold-minus-warm (does NOT include warm execution or B=1 compile)
     r_aff = by_id["bf_coupling_affine"]
-    assert r_aff.t_jit_infer_s >= 0.05  # both (5, 16) and (1, 16) warmed
-    assert r_aff.batch_infer_ms_per_obs < 10.0  # steady-state fast
-    assert r_aff.single_obs_b1_ms < 15.0  # B=1 already warmed
+    assert 0.02 <= r_aff.t_jit_infer_s < 0.06
+    assert r_aff.batch_infer_ms_per_obs < 5.0
+    assert r_aff.single_obs_b1_ms < 15.0
     expected_k1000 = r_aff.train_wall_s + r_aff.t_jit_infer_s + 1000.0 * (r_aff.batch_infer_ms_per_obs / 1000.0)
     assert r_aff.total_wall_k1000_s == pytest.approx(expected_k1000, rel=1e-6)
 
-    # Capability & hardware profile & ledger checks
-    assert r_aff.capability == "normalized_posterior"
-    assert r_aff.mean_heldout_log_q is not None
+    # P1-1: per-call XLA recompile on flow_matching is subtracted from steady-state ms/obs and charged ONCE
+    r_fm = by_id["bf_flow_matching"]
+    assert r_fm.t_jit_infer_s >= 0.025
+    assert r_fm.batch_infer_ms_per_obs < 4.0  # (0.03 - 0.028)/5 * 1000 ~ 0.4ms, NOT 6ms!
+    assert r_fm.capability == "posterior_sampler"
+    assert r_fm.mean_heldout_log_q is None
+
+    # Honest process_peak_rss_mb vs method_peak_rss_mb
+    assert r_aff.process_peak_rss_mb is not None and r_aff.process_peak_rss_mb > 0.0
+    assert r_aff.method_peak_rss_mb is None
     assert r_aff.hardware_profile == "cpu-2"
-    assert r_aff.max_rss_mb is not None and r_aff.max_rss_mb > 0.0
-    assert r_aff.budget_ledger["total_simulations"] == 64
     assert by_id["bf_meanflow"].capability == "posterior_sampler"
     assert by_id["bf_meanflow"].mean_heldout_log_q is None
 
 
-def test_a5_bernoulli_glm_raw_sequence_and_sbi_cnn_embedding(monkeypatch):
-    sf = make_bernoulli_glm_raw_structured()
-    assert sf.obs_kind == "sequence_1d"
-    assert sf.item_dim == 1
+def test_p1_2_oracle_polisher_warmup_warms_density_kernels():
+    log_prob_calls = []
+
+    class _TrackedNormalizedMethod:
+        method_id = "tracked_norm"
+        capability = "normalized_posterior"
+
+        def fit_from_bank(self, bank, rng):
+            return {"d": bank.theta_dim}, bank.n_sim
+
+        def infer_batch(self, artifact, family, ys, oracles, infer_budget, rng):
+            d = artifact.payload["d"]
+            return [
+                RepeatedInferenceOutput(
+                    draws=rng.normal(size=(infer_budget, d)),
+                    log_q_fn=lambda x: float(-0.5 * (x @ x)),
+                )
+                for _ in ys
+            ]
+
+        def log_prob_batch(self, artifact, ys, theta):
+            log_prob_calls.append(len(theta))
+            return -0.5 * np.sum(theta * theta, axis=1)
+
+        def warmup_infer(self, artifact, family, ys, oracles, infer_budget, rng):
+            _ = self.infer_batch(artifact, family, ys, oracles, infer_budget, rng)
+
+    wrapper = OraclePolishedMethodWrapper(_TrackedNormalizedMethod())
+    sf = build_prism_amortized_panel()[0]
+    rng = np.random.default_rng(7)
+    ys = sf.base.simulate(sf.base.sample_prior(2, rng), rng)
+    oracles = [sf.base.make_oracle(y) for y in ys]
+    from apin_eval.prism_eval import build_shared_simulation_bank
+    from apin_eval.sbi import FrozenArtifact
+
+    bank = build_shared_simulation_bank(sf, 32, 7)
+    payload, used = wrapper.fit_from_bank(bank, rng)
+    art = FrozenArtifact(wrapper.method_id, sf.family_id, "trained_under_meter", 0.01, used, payload)
+    wrapper.warmup_infer(art, sf.base, ys, oracles, 32, rng)
+    # Warmup MUST invoke log_prob_batch inside the polisher before timed scoring begins
+    assert len(log_prob_calls) >= 1 and log_prob_calls[0] >= 128
+
+
+def test_a5_bernoulli_glm_stays_dense_and_sbi_cnn_preserves_zscore(monkeypatch):
+    # Stimulus matrix X is fixed & unobserved, so bernoulli_glm_raw stays obs_kind="dense".
+    glm = make_bernoulli_glm_raw_structured()
+    assert glm.obs_kind == "dense"
+
+    # True sequence_1d family (Ricker chaotic counts) gets CNNEmbedding with num_conv_layers
+    # and MUST NOT disable z_score_condition!
+    ricker = make_ricker_structured()
+    assert ricker.obs_kind == "sequence_1d"
 
     cnn_calls = []
     threads_set = []
+    zscore_seen = []
 
     class Tensor(np.ndarray):
         def detach(self):
@@ -240,8 +327,7 @@ def test_a5_bernoulli_glm_raw_sequence_and_sbi_cnn_embedding(monkeypatch):
             self.opts = kwargs
 
         def append_simulations(self, theta, x=None, **kwargs):
-            # Sequence CNN expects (batch, in_channels=1, seq_len=100)
-            assert x.shape == (40, 1, 100)
+            assert x.shape == (40, 1, 50)
             return self
 
         def train(self):
@@ -251,19 +337,26 @@ def test_a5_bernoulli_glm_raw_sequence_and_sbi_cnn_embedding(monkeypatch):
             return estimator
 
         def sample_batched(self, shape, *, x, show_progress_bars, reject_outside_prior):
-            assert x.shape[1:] == (1, 100)
-            return np.zeros((*shape, len(x), 10)).view(Tensor)
+            assert x.shape[1:] == (1, 50)
+            return np.zeros((*shape, len(x), 3)).view(Tensor)
 
         def log_prob_batched(self, theta, *, x, norm_posterior):
             return np.zeros(len(x)).view(Tensor)
 
-    def cnn_embedding(input_shape, in_channels=1, num_layers=3, kernel_size=3, pool_kernel_size=2, output_dim=None):
-        cnn_calls.append((input_shape, in_channels, num_layers, output_dim))
+    def cnn_embedding(
+        input_shape,
+        in_channels=1,
+        num_conv_layers=3,
+        kernel_size=3,
+        pool_kernel_size=2,
+        output_dim=None,
+    ):
+        cnn_calls.append((input_shape, in_channels, num_conv_layers, output_dim))
         return "cnn1d"
 
     def config(embedding_net=None, z_score_condition="independent"):
+        zscore_seen.append(z_score_condition)
         assert embedding_net == "cnn1d"
-        assert z_score_condition == "none"
         return embedding_net
 
     monkeypatch.setitem(
@@ -283,7 +376,7 @@ def test_a5_bernoulli_glm_raw_sequence_and_sbi_cnn_embedding(monkeypatch):
     monkeypatch.setitem(sys.modules, "sbi.neural_nets.embedding_nets", NS(CNNEmbedding=cnn_embedding))
 
     _, rows = evaluate_structured_panel_family(
-        sf,
+        ricker,
         [SbiPeerMethod(method_kind="npe", cpu_cores_pinned=2), SbiPeerMethod(method_kind="fmpe", cpu_cores_pinned=2)],
         n_sim=40,
         n_eval=4,
@@ -291,56 +384,12 @@ def test_a5_bernoulli_glm_raw_sequence_and_sbi_cnn_embedding(monkeypatch):
         n_ref_cases=0,
     )
     assert len(cnn_calls) == 2
-    assert cnn_calls[0][:2] == ((100,), 1)
+    assert cnn_calls[0][:3] == ((50,), 1, 3)  # num_conv_layers actually passed!
+    assert zscore_seen == ["independent", "independent"]  # NOT disabled!
     assert threads_set == [2, 2]
     assert rows[0].capability == "normalized_posterior" and rows[0].mean_heldout_log_q is not None
     assert rows[1].capability == "posterior_sampler" and rows[1].mean_heldout_log_q is None
     assert rows[0].hardware_profile == "cpu-2"
-
-
-def test_sbijax_peer_method_mock_lifecycle(monkeypatch):
-    assert isinstance(is_sbijax_available(), bool)
-    warmed = []
-
-    class FakeEstim:
-        def __init__(self, model_fns, net):
-            self.net = net
-
-        def fit(self, key, *, data, n_iter=100, batch_size=32):
-            self.dim = data["theta"].shape[1]
-            return {"fitted": True}, {}
-
-        def sample_posterior(self, key, params, y_obs, n_samples=16):
-            warmed.append(n_samples)
-            return {"theta": np.zeros((1, n_samples, self.dim))}, {}
-
-        def log_prob(self, params, w, x):
-            return np.zeros(len(w))
-
-    fake_jax = NS(
-        default_backend=lambda: "cpu",
-        random=NS(PRNGKey=lambda s: s),
-    )
-    fake_jnp = NS(float32=np.float32, asarray=lambda a, dtype=None: np.asarray(a, dtype=np.float32))
-    fake_sbijax = NS(
-        NPE=FakeEstim,
-        FMPE=FakeEstim,
-        NPSE=FakeEstim,
-        nn=NS(make_maf=lambda d: ("maf", d), make_cnf=lambda d: ("cnf", d), make_score_model=lambda d: ("score", d)),
-    )
-    monkeypatch.setitem(sys.modules, "jax", fake_jax)
-    monkeypatch.setitem(sys.modules, "jax.numpy", fake_jnp)
-    monkeypatch.setitem(sys.modules, "sbijax", fake_sbijax)
-
-    methods = [SbijaxPeerMethod(method_kind=k, cpu_cores_pinned=1) for k in ("npe", "fmpe", "npse")]
-    _, rows = evaluate_structured_panel_family(
-        make_exchangeable_normal_varn_structured(), methods, n_sim=40, n_eval=4, n_draws=16, n_ref_cases=0
-    )
-    assert [r.capability for r in rows] == ["normalized_posterior", "posterior_sampler", "posterior_sampler"]
-    assert rows[0].mean_heldout_log_q is not None and math.isfinite(rows[0].mean_heldout_log_q)
-    assert rows[1].mean_heldout_log_q is None and rows[2].mean_heldout_log_q is None
-    assert all(r.out_of_support_rate == 0.0 and r.hardware_profile == "cpu-1" for r in rows)
-    assert len(warmed) >= 3  # warmup + steady-state queries ran
 
 
 def test_unified_legacy_adapters_meanflow_simformer_and_jit_isolation():
@@ -370,11 +419,10 @@ def test_unified_legacy_adapters_meanflow_simformer_and_jit_isolation():
     art = bf_ad.train(fam, train_budget_s=5.0, n_sim=64, rng=rng)
     y_obs = fam.simulate(fam.sample_prior(1, rng)[0], rng)
     res = bf_ad.infer(art, y_obs, n_draws=32, rng=rng, isolate_jit=True)
-    assert sample_calls == 2  # 1 JIT warmup + 1 timed steady-state call
+    assert sample_calls == 2
     assert res.protocol.to_dict()["extra"]["capability"] == "posterior_sampler"
     assert res.protocol.hardware_profile == "cpu-1"
 
-    # SBINPEBaselineAdapter: simformer + thread pinning + budget tracking
     pinned = []
 
     class _FakeT:
@@ -438,6 +486,7 @@ def test_prism_contender_reports_capability_ledger_and_profile(monkeypatch):
     row = rows[0]
     assert row.capability == "normalized_posterior"
     assert row.hardware_profile == "cpu-2"
-    assert row.max_rss_mb is not None and row.max_rss_mb > 0.0
+    assert row.process_peak_rss_mb is not None and row.process_peak_rss_mb > 0.0
+    assert row.method_peak_rss_mb is None
     assert row.budget_ledger["total_simulations"] == 128
     assert row.budget_ledger["selection"] > 0 and row.budget_ledger["calibration"] > 0

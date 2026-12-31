@@ -39,6 +39,7 @@ from scipy.stats import kstest
 
 from .contracts import AccessContract, TaskContract, WorkloadSpec
 from .metrics import normalize_weights, weighted_quantile
+from .sbi_contracts import enforce_capability_output, method_capability
 
 ArtifactProvenance = Literal["trained_under_meter", "inference_with_supplied_artifact"]
 DEFAULT_K_GRID: tuple[int, ...] = (1, 10, 100, 1000)
@@ -1132,6 +1133,11 @@ def evaluate_repeated_family(
         for i in range(n_eval):
             t0 = time.perf_counter()
             out = method.infer(artifact, family, ys_obs[i], oracles[i], infer_budget, infer_rng)
+            enforce_capability_output(
+                method_capability(method, has_oracle=oracles[i] is not None),
+                out,
+                method_id=artifact.method_id,
+            )
             if out.refused:
                 n_refused += 1
                 walls.append(time.perf_counter() - t0)

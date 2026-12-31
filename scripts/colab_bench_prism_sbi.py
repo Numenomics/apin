@@ -23,13 +23,30 @@ APIN_ROOT = Path(__file__).resolve().parents[1]
 if str(APIN_ROOT) not in sys.path:
     sys.path.insert(0, str(APIN_ROOT))
 
+# Pin BLAS/OpenMP/Rayon/XLA threads BEFORE importing NumPy/SciPy/JAX/Torch.
+def _preparse_cpu_threads(argv: list[str] | None) -> int | None:
+    raw = sys.argv[1:] if argv is None else list(argv)
+    for i, tok in enumerate(raw):
+        if tok == "--cpu-threads" and i + 1 < len(raw) and raw[i + 1].isdigit():
+            return max(1, int(raw[i + 1]))
+        if tok.startswith("--cpu-threads="):
+            val = tok.split("=", 1)[1]
+            if val.isdigit():
+                return max(1, int(val))
+    return None
+
+
+from apin_eval.sbi_contracts import pin_sbi_threads
+
+if _pre_threads := _preparse_cpu_threads(None):
+    pin_sbi_threads(_pre_threads, set_xla=True, set_torch=False, enforce_affinity=True)
+
 from apin_eval.prism_eval import (
     BayesFlowPeerMethod,
     FrozenBankAbcBaseline,
     OraclePolishedMethodWrapper,
     RepairedAegisJaxMethod,
     SbiPeerMethod,
-    SbijaxPeerMethod,
     build_prism_amortized_panel,
     build_prism_frontier_amortized_families,
     build_prism_frontier_sbi_families,
@@ -38,11 +55,9 @@ from apin_eval.prism_eval import (
     build_shared_simulation_bank,
     build_shared_test_bank,
     evaluate_frozen_banks,
-    is_sbijax_available,
     make_exchangeable_normal_varn_structured,
 )
 from apin_eval.sbi import AmortizedNPESolver, PriorOnlyNegativeControl
-from apin_eval.sbi_contracts import pin_sbi_threads
 from apin_eval.contenders.prism_contender import PrismContender
 from apin_eval.contenders.sbi_contender import CascadeRepeatedSolver
 
@@ -75,7 +90,6 @@ def _methods(oracle, selection, *, cpu_threads: int = 1, hardware_profile: str |
         RepairedAegisJaxMethod(**peer_kw),
         *(BayesFlowPeerMethod(architecture=k, **peer_kw) for k in BayesFlowPeerMethod.architectures),
         *(SbiPeerMethod(method_kind=k, **peer_kw) for k in ("npe", "fmpe", "npse", "simformer")),
-        *(SbijaxPeerMethod(method_kind=k, **peer_kw) for k in ("npe", "fmpe", "npse")),
     ]
     methods = core + peers
     if oracle:
@@ -83,11 +97,9 @@ def _methods(oracle, selection, *, cpu_threads: int = 1, hardware_profile: str |
             OraclePolishedMethodWrapper(m)
             for m in peers
             if m.method_id
-            in {"aegis_repaired_static_mask", "bf_coupling_affine", "bf_coupling_spline", "sbi_npe_nsf", "sbijax_npe"}
+            in {"aegis_repaired_static_mask", "bf_coupling_affine", "bf_coupling_spline", "sbi_npe_nsf"}
         )
     if selection == "all":
-        if not is_sbijax_available():
-            return [m for m in methods if not m.method_id.startswith("sbijax_")]
         return methods
     return [m for m in methods if m.method_id in _csv(selection)]
 
@@ -121,7 +133,7 @@ def _environment():
         "python": platform.python_version(),
         "prism_backend": os.environ.get("NUMENOMICS_PRISM_BACKEND", "auto"),
     }
-    for package in ("bayesflow", "keras", "sbi", "sbijax", "torch", "jax", "numpy", "scipy"):
+    for package in ("bayesflow", "keras", "sbi", "torch", "jax", "numpy", "scipy"):
         try:
             info[package] = version(package)
         except PackageNotFoundError:
@@ -175,12 +187,7 @@ def main(argv=None):
     tracks = _csv(args.tracks)
     if not tracks or tracks - {"sbi", "amortized", "robustness"}:
         parser.error("unknown or empty track selection")
-    known = {m.method_id for m in _resolve_methods(True, "all", cpu_threads=args.cpu_threads)} | {
-        "sbijax_npe",
-        "sbijax_fmpe",
-        "sbijax_npse",
-        "sbijax_npe_oracle_polished",
-    }
+    known = {m.method_id for m in _resolve_methods(True, "all", cpu_threads=args.cpu_threads)}
     if args.methods not in {"all", "fast_core"} and _csv(args.methods) - known:
         parser.error(f"unknown methods {sorted(_csv(args.methods) - known)}")
     families = _csv(args.families)

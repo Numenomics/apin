@@ -292,6 +292,7 @@ class BayesFlowBaselineAdapter:
             fit_kwargs.pop("callbacks", None)
             fit_kwargs.pop("validation_data", None)
             fit_kwargs["data"] = {"theta": thetas, "y": ys}
+            ledger = SimulationBudgetLedger(train=int(n_sim), val=0)
             workflow.fit_offline(**fit_kwargs)
 
         train_wall_s = time.perf_counter() - t0

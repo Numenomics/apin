@@ -55,6 +55,7 @@ from apin_eval.sbi import (
 from apin_eval.sbi_contracts import (
     PosteriorCapability,
     SimulationBudgetLedger,
+    infer_effective_cpu_cores,
     pin_sbi_threads,
     resolve_hardware_profile,
 )
@@ -1227,7 +1228,7 @@ class PrismContender:
         cores = self.cpu_cores_pinned
         if cores is not None:
             pin_sbi_threads(cores, set_xla=False, set_torch=False)
-        eff_cores = cores if cores is not None else int(os.environ.get("RAYON_NUM_THREADS", "1") or "1")
+        eff_cores = infer_effective_cpu_cores(cores)
         hw_profile = resolve_hardware_profile("cpu", cpu_cores_pinned=eff_cores, override=self.hardware_profile)
         ffi = _get_prism_ffi()
 
