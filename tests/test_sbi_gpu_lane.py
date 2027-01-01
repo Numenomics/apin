@@ -171,7 +171,7 @@ def test_summarize_gpu_sbi_results_separates_capabilities():
     assert summary["posterior_sampler"][0]["t_train_s"] == pytest.approx(6.5)
     assert summary["posterior_sampler"][0]["train_wall_s"] == pytest.approx(6.5)
 
-    # Real prism_eval rows emit `train_wall_s`; verify both summary keys populate cleanly.
+    # Real prism_eval rows emit `train_wall_s`; verify precedence, NaN/Inf filtering, and fallback.
     real_rows = [
         {
             "family_id": "ddm_varn",
@@ -183,20 +183,49 @@ def test_summarize_gpu_sbi_results_separates_capabilities():
             "es_skill": 0.74,
             "mean_heldout_log_q": 4.1,
             "train_wall_s": 38.4,
+            "t_train_s": 999.0,  # train_wall_s takes precedence
             "peak_vram_mb": 420.0,
-        }
+        },
+        {
+            "family_id": "ddm_varn",
+            "n_sim": 2000,
+            "hardware_profile": "gpu-5090",
+            "method_id": "sbi_npe_nsf",
+            "capability": "normalized_posterior",
+            "mean_energy_score": 0.23,
+            "es_skill": 0.72,
+            "mean_heldout_log_q": 3.9,
+            "train_wall_s": float("nan"),  # non-finite falls back to t_train_s
+            "t_train_s": 41.6,
+            "peak_vram_mb": 440.0,
+        },
+        {
+            "family_id": "ddm_varn",
+            "n_sim": 2000,
+            "hardware_profile": "gpu-5090",
+            "method_id": "sbi_npe_nsf",
+            "capability": "normalized_posterior",
+            "mean_energy_score": 0.22,
+            "es_skill": 0.73,
+            "mean_heldout_log_q": 4.0,
+            "train_wall_s": float("inf"),  # non-finite excluded entirely
+            "t_train_s": float("nan"),
+            "peak_vram_mb": 430.0,
+        },
     ]
     real_summary = summarize_gpu_sbi_results(real_rows)
-    assert real_summary["normalized_posterior"][0]["train_wall_s"] == pytest.approx(38.4)
-    assert real_summary["normalized_posterior"][0]["t_train_s"] == pytest.approx(38.4)
+    assert real_summary["normalized_posterior"][0]["train_wall_s"] == pytest.approx(40.0)
+    assert real_summary["normalized_posterior"][0]["t_train_s"] == pytest.approx(40.0)
 
 
 def test_probe_gpu_sbi_environment_lazily_imports_jax_when_installed(monkeypatch):
     import importlib
     import importlib.metadata
+    import os
     import sys
     import types
 
+    seen_prealloc: list[str | None] = []
     fake_jax = types.ModuleType("jax")
     fake_jax.default_backend = lambda: "gpu"
     fake_dev = types.SimpleNamespace(device_kind="NVIDIA GeForce RTX 5090")
@@ -204,6 +233,7 @@ def test_probe_gpu_sbi_environment_lazily_imports_jax_when_installed(monkeypatch
 
     monkeypatch.delitem(sys.modules, "jax", raising=False)
     monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_PREALLOCATE", raising=False)
 
     orig_version = importlib.metadata.version
     orig_import = importlib.import_module
@@ -217,6 +247,7 @@ def test_probe_gpu_sbi_environment_lazily_imports_jax_when_installed(monkeypatch
 
     def _fake_import(name: str, package=None):
         if name == "jax":
+            seen_prealloc.append(os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE"))
             return fake_jax
         return orig_import(name, package)
 
@@ -226,10 +257,35 @@ def test_probe_gpu_sbi_environment_lazily_imports_jax_when_installed(monkeypatch
     def _no_smi(*args, **kwargs):
         raise FileNotFoundError("nvidia-smi")
 
+    # 1. Initially absent: preallocation disabled during import and cleaned up afterward.
     rep = probe_gpu_sbi_environment(smi_runner=_no_smi)
     assert rep.jax_gpu_available is True
     assert rep.gpu_name == "NVIDIA GeForce RTX 5090"
     assert rep.hardware_profile == "gpu-5090"
+    assert seen_prealloc == ["false"]
+    assert "XLA_PYTHON_CLIENT_PREALLOCATE" not in os.environ
+
+    # 2. Explicit caller override is preserved during and after probe.
+    seen_prealloc.clear()
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", "true")
+    rep_override = probe_gpu_sbi_environment(smi_runner=_no_smi)
+    assert rep_override.jax_gpu_available is True
+    assert seen_prealloc == ["true"]
+    assert os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE") == "true"
+
+    # 3. Failed JAX import still cleans up injected env var.
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_PREALLOCATE", raising=False)
+
+    def _failing_import(name: str, package=None):
+        if name == "jax":
+            assert os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE") == "false"
+            raise ImportError("synthetic jax failure")
+        return orig_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _failing_import)
+    rep_fail = probe_gpu_sbi_environment(smi_runner=_no_smi)
+    assert rep_fail.jax_gpu_available is False
+    assert "XLA_PYTHON_CLIENT_PREALLOCATE" not in os.environ
 
 
 def test_bench_gpu_sbi_cli_cpu_smoke_roundtrip(tmp_path: Path):

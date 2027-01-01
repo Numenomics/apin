@@ -289,21 +289,33 @@ def probe_gpu_sbi_environment(
 
     jax_gpu = False
     jax_mod = sys.modules.get("jax")
+    prev_xla_prealloc: str | None = None
+    injected_xla_prealloc = False
     if jax_mod is None and packages.get("jax") is not None:
-        os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+        prev_xla_prealloc = os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE")
+        if prev_xla_prealloc is None:
+            os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+            injected_xla_prealloc = True
         try:
             jax_mod = importlib.import_module("jax")
         except Exception:
             jax_mod = None
-    if jax_mod is not None:
-        try:
-            jax_gpu = jax_mod.default_backend() == "gpu"
-            if jax_gpu and not gpu_name:
-                devs = jax_mod.devices("gpu")
-                if devs:
-                    gpu_name = str(getattr(devs[0], "device_kind", "")) or None
-        except Exception:
-            jax_gpu = False
+    try:
+        if jax_mod is not None:
+            try:
+                jax_gpu = jax_mod.default_backend() == "gpu"
+                if jax_gpu and not gpu_name:
+                    devs = jax_mod.devices("gpu")
+                    if devs:
+                        gpu_name = str(getattr(devs[0], "device_kind", "")) or None
+            except Exception:
+                jax_gpu = False
+    finally:
+        if injected_xla_prealloc:
+            if prev_xla_prealloc is None:
+                os.environ.pop("XLA_PYTHON_CLIENT_PREALLOCATE", None)
+            else:
+                os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = prev_xla_prealloc
 
     has_gpu = bool(smi_rows or torch_cuda or jax_gpu)
     hardware_used = "cuda" if has_gpu else "cpu"
