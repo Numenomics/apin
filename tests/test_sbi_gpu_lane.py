@@ -168,6 +168,68 @@ def test_summarize_gpu_sbi_results_separates_capabilities():
     assert summary["normalized_posterior"][0]["mean_heldout_log_q"] == pytest.approx(-5.1)
     assert len(summary["posterior_sampler"]) == 1
     assert summary["posterior_sampler"][0]["mean_heldout_log_q"] is None
+    assert summary["posterior_sampler"][0]["t_train_s"] == pytest.approx(6.5)
+    assert summary["posterior_sampler"][0]["train_wall_s"] == pytest.approx(6.5)
+
+    # Real prism_eval rows emit `train_wall_s`; verify both summary keys populate cleanly.
+    real_rows = [
+        {
+            "family_id": "ddm_varn",
+            "n_sim": 2000,
+            "hardware_profile": "gpu-5090",
+            "method_id": "sbi_npe_nsf",
+            "capability": "normalized_posterior",
+            "mean_energy_score": 0.21,
+            "es_skill": 0.74,
+            "mean_heldout_log_q": 4.1,
+            "train_wall_s": 38.4,
+            "peak_vram_mb": 420.0,
+        }
+    ]
+    real_summary = summarize_gpu_sbi_results(real_rows)
+    assert real_summary["normalized_posterior"][0]["train_wall_s"] == pytest.approx(38.4)
+    assert real_summary["normalized_posterior"][0]["t_train_s"] == pytest.approx(38.4)
+
+
+def test_probe_gpu_sbi_environment_lazily_imports_jax_when_installed(monkeypatch):
+    import importlib
+    import importlib.metadata
+    import sys
+    import types
+
+    fake_jax = types.ModuleType("jax")
+    fake_jax.default_backend = lambda: "gpu"
+    fake_dev = types.SimpleNamespace(device_kind="NVIDIA GeForce RTX 5090")
+    fake_jax.devices = lambda kind=None: [fake_dev]
+
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+
+    orig_version = importlib.metadata.version
+    orig_import = importlib.import_module
+
+    def _fake_version(name: str) -> str:
+        if name == "jax":
+            return "0.12.2"
+        if name == "torch":
+            raise importlib.metadata.PackageNotFoundError(name)
+        return orig_version(name)
+
+    def _fake_import(name: str, package=None):
+        if name == "jax":
+            return fake_jax
+        return orig_import(name, package)
+
+    monkeypatch.setattr(importlib.metadata, "version", _fake_version)
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+
+    def _no_smi(*args, **kwargs):
+        raise FileNotFoundError("nvidia-smi")
+
+    rep = probe_gpu_sbi_environment(smi_runner=_no_smi)
+    assert rep.jax_gpu_available is True
+    assert rep.gpu_name == "NVIDIA GeForce RTX 5090"
+    assert rep.hardware_profile == "gpu-5090"
 
 
 def test_bench_gpu_sbi_cli_cpu_smoke_roundtrip(tmp_path: Path):

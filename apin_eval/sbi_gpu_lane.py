@@ -289,6 +289,12 @@ def probe_gpu_sbi_environment(
 
     jax_gpu = False
     jax_mod = sys.modules.get("jax")
+    if jax_mod is None and packages.get("jax") is not None:
+        os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+        try:
+            jax_mod = importlib.import_module("jax")
+        except Exception:
+            jax_mod = None
     if jax_mod is not None:
         try:
             jax_gpu = jax_mod.default_backend() == "gpu"
@@ -786,16 +792,26 @@ def summarize_gpu_sbi_results(rows: Sequence[Mapping[str, Any]]) -> dict[str, An
             )
             grouped.setdefault(key, []).append(r)
 
-        def _mean_finite(items: Sequence[Mapping[str, Any]], field_name: str) -> float | None:
-            vals = [
-                float(x[field_name])
-                for x in items
-                if x.get(field_name) is not None and math.isfinite(float(x[field_name]))
-            ]
+        def _mean_finite(
+            items: Sequence[Mapping[str, Any]], *field_names: str
+        ) -> float | None:
+            vals: list[float] = []
+            for x in items:
+                val: float | None = None
+                for fname in field_names:
+                    raw = x.get(fname)
+                    if raw is not None:
+                        fval = float(raw)
+                        if math.isfinite(fval):
+                            val = fval
+                            break
+                if val is not None:
+                    vals.append(val)
             return (sum(vals) / len(vals)) if vals else None
 
         out: list[dict[str, Any]] = []
         for (fam, n_sim, hw_prof, mid), grp in sorted(grouped.items()):
+            train_s = _mean_finite(grp, "train_wall_s", "t_train_s")
             entry: dict[str, Any] = {
                 "family_id": fam,
                 "n_sim": n_sim,
@@ -806,7 +822,8 @@ def summarize_gpu_sbi_results(rows: Sequence[Mapping[str, Any]]) -> dict[str, An
                 "es_skill": _mean_finite(grp, "es_skill"),
                 "ref_mlp_c2st_mean": _mean_finite(grp, "ref_mlp_c2st_mean"),
                 "tarp_ks_p": _mean_finite(grp, "tarp_ks_p"),
-                "t_train_s": _mean_finite(grp, "t_train_s"),
+                "train_wall_s": train_s,
+                "t_train_s": train_s,
                 "t_jit_infer_s": _mean_finite(grp, "t_jit_infer_s"),
                 "batch_infer_ms_per_obs": _mean_finite(grp, "batch_infer_ms_per_obs"),
                 "single_obs_b1_ms": _mean_finite(grp, "single_obs_b1_ms"),
