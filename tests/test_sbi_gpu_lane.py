@@ -275,16 +275,18 @@ def test_probe_gpu_sbi_environment_lazily_imports_jax_when_installed(monkeypatch
 
     # 3. Failed JAX import still cleans up injected env var.
     monkeypatch.delenv("XLA_PYTHON_CLIENT_PREALLOCATE", raising=False)
+    seen_fail_prealloc: list[str | None] = []
 
     def _failing_import(name: str, package=None):
         if name == "jax":
-            assert os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE") == "false"
+            seen_fail_prealloc.append(os.environ.get("XLA_PYTHON_CLIENT_PREALLOCATE"))
             raise ImportError("synthetic jax failure")
         return orig_import(name, package)
 
     monkeypatch.setattr(importlib, "import_module", _failing_import)
     rep_fail = probe_gpu_sbi_environment(smi_runner=_no_smi)
     assert rep_fail.jax_gpu_available is False
+    assert seen_fail_prealloc == ["false"]
     assert "XLA_PYTHON_CLIENT_PREALLOCATE" not in os.environ
 
 

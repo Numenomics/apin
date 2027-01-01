@@ -296,11 +296,12 @@ def probe_gpu_sbi_environment(
         if prev_xla_prealloc is None:
             os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
             injected_xla_prealloc = True
-        try:
-            jax_mod = importlib.import_module("jax")
-        except Exception:
-            jax_mod = None
     try:
+        if jax_mod is None and packages.get("jax") is not None:
+            try:
+                jax_mod = importlib.import_module("jax")
+            except Exception:
+                jax_mod = None
         if jax_mod is not None:
             try:
                 jax_gpu = jax_mod.default_backend() == "gpu"
