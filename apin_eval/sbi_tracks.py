@@ -438,7 +438,11 @@ MaskFamilyKind = Literal["posterior", "likelihood", "partial_obs_50", "mixed_joi
 
 @dataclass(frozen=True)
 class ArbitraryConditioningMask:
-    """Typed arbitrary conditioning query `p(z_T | z_C)` over a `joint_dim`-dimensional joint vector."""
+    """Typed arbitrary conditioning query `p(z_T | z_C)` over a `joint_dim`-dimensional joint vector.
+
+    `cond_indices` and `target_indices` are disjoint subsets of `0..joint_dim-1` (`target_indices`
+    non-empty); any indices in neither set are marginalized out (e.g., `partial_obs_50`).
+    """
 
     mask_id: str
     mask_family: MaskFamilyKind
@@ -466,11 +470,17 @@ def exact_gaussian_conditional(
     cond_indices: Sequence[int],
     target_indices: Sequence[int],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Exact analytical Gaussian conditional `(mu_{T|C}, Sigma_{T|C})` via Cholesky Schur complement."""
+    """Closed-form Gaussian conditional `(mu_{T|C}, Sigma_{T|C})` via Cholesky Schur complement."""
     mu = np.asarray(mean, dtype=np.float64)
     sig = np.asarray(cov, dtype=np.float64)
     z = np.asarray(z_obs, dtype=np.float64).reshape(-1)
+    if mu.ndim != 1:
+        raise ValueError(f"mean must be 1D, got shape {mu.shape}")
     d = mu.shape[0]
+    if sig.shape != (d, d):
+        raise ValueError(f"cov shape {sig.shape} does not match mean dim {d}")
+    if z.shape != (d,):
+        raise ValueError(f"z_obs length {z.shape[0]} does not match joint_dim {d}")
     c_idx = np.asarray(cond_indices, dtype=np.int64)
     t_idx = np.asarray(target_indices, dtype=np.int64)
     if t_idx.size == 0:
@@ -493,23 +503,28 @@ def exact_gaussian_conditional(
     gain_t = cho_solve(cf, sig_tc.T, check_finite=False)
     cov_cond = sig_tt - sig_tc @ gain_t
     cov_cond = 0.5 * (cov_cond + cov_cond.T)
-    # Guard tiny negative numerical eigenvalues on degenerate Schur complements
     eigvals, eigvecs = np.linalg.eigh(cov_cond)
-    if np.min(eigvals) < 1e-12:
+    min_eig = float(np.min(eigvals))
+    if min_eig < -1e-9:
+        raise ValueError(f"singular or indefinite Schur complement (min eigenvalue {min_eig:.3e})")
+    if min_eig < 1e-12:
         cov_cond = (eigvecs * np.maximum(eigvals, 1e-12)) @ eigvecs.T
         cov_cond = 0.5 * (cov_cond + cov_cond.T)
     return mu_cond, cov_cond
 
 
-def _simformer_tree_arbitrary_reference(
+def simformer_tree_arbitrary_reference_with_diagnostics(
     z_obs: np.ndarray,
     cond_indices: Sequence[int],
     target_indices: Sequence[int],
     n_draws: int,
     rng: np.random.Generator,
-    n_proposals: int = 16384,
-) -> np.ndarray:
-    """Exact topological DAG importance-resampling + independence MH for `holdout_simformer_tree_7d`.
+    *,
+    init_proposals: int = 16384,
+    max_proposals: int = 262144,
+    min_ess_factor: float = 2.0,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Rao-Blackwellized self-normalised importance sampling for `holdout_simformer_tree_7d`.
 
     Joint vector ordering (`joint_dim = 11`):
       `z[0] = root ~ N(0, 1)`
@@ -518,52 +533,113 @@ def _simformer_tree_arbitrary_reference(
       `z[5] ~ N(z[2]^2, 0.2^2)`, `z[6] ~ N(sin(3*z[2]), 0.2^2)`
       `z[7..10] ~ N(z[3..6], 0.15^2)`
 
-    Traversing in topological order `0..10`, unobserved nodes are sampled from their exact conditional
-    `p(z_i | pa(z_i))` and observed nodes accumulate `log p(z_obs[i] | pa(z_i))`, yielding unbiased
-    importance weights `w = prod_{i in C} p(z_obs[i] | pa(z_i))` for EVERY conditioning mask `C`.
+    Whenever a latent parent `z[3+k]` is unobserved and its noisy leaf `z[7+k]` is observed,
+    `z[3+k]` is analytically marginalized (`y_k ~ N(mu_{3+k}, 0.2^2 + 0.15^2)`) during weighting
+    and sampled from its closed-form Gaussian conditional after ancestor weighting. Proposal
+    budget doubles adaptively up to `max_proposals` until Kish ESS >= `min_ess_factor * n_draws`,
+    failing closed with `ValueError` if ESS still collapses.
     """
     z_obs_arr = np.asarray(z_obs, dtype=np.float64).reshape(11)
     c_set = set(int(i) for i in cond_indices)
     t_idx = np.asarray(target_indices, dtype=np.int64)
-    n_prop = max(int(n_proposals), int(n_draws) * 4)
+    n_d = int(n_draws)
+    target_ess = max(float(min_ess_factor) * n_d, 64.0)
+    sd_mid = 0.2
+    sd_leaf = 0.15
+    var_mid = sd_mid * sd_mid
+    var_leaf = sd_leaf * sd_leaf
+    var_marg = var_mid + var_leaf
+    sd_marg = math.sqrt(var_marg)
+    sd_mid_cond = (sd_mid * sd_leaf) / sd_marg
 
-    z = np.empty((n_prop, 11), dtype=np.float64)
-    log_w = np.zeros(n_prop, dtype=np.float64)
+    n_prop = max(int(init_proposals), n_d * 4)
+    best_draws: np.ndarray | None = None
+    best_diag: dict[str, float] = {}
 
-    def _step(node: int, mu: np.ndarray, sd: float) -> None:
-        if node in c_set:
-            val = float(z_obs_arr[node])
-            z[:, node] = val
-            log_w[:] += -0.5 * ((val - mu) / sd) ** 2 - math.log(sd) - 0.5 * _LOG_2PI
+    while True:
+        z = np.empty((n_prop, 11), dtype=np.float64)
+        log_w = np.zeros(n_prop, dtype=np.float64)
+
+        def _step(node: int, mu: np.ndarray, sd: float) -> None:
+            if node in c_set:
+                val = float(z_obs_arr[node])
+                z[:, node] = val
+                log_w[:] += -0.5 * ((val - mu) / sd) ** 2 - math.log(sd) - 0.5 * _LOG_2PI
+            else:
+                z[:, node] = mu + rng.normal(0.0, sd, size=n_prop)
+
+        _step(0, np.zeros(n_prop, dtype=np.float64), 1.0)
+        _step(1, np.sin(2.0 * z[:, 0]), 0.3)
+        _step(2, np.cos(2.0 * z[:, 0]), 0.3)
+
+        mid_means = (
+            z[:, 1] ** 2,
+            np.sin(3.0 * z[:, 1]),
+            z[:, 2] ** 2,
+            np.sin(3.0 * z[:, 2]),
+        )
+        for k in range(4):
+            mid_node = 3 + k
+            leaf_node = 7 + k
+            mu_k = mid_means[k]
+            if (mid_node not in c_set) and (leaf_node in c_set):
+                # Rao-Blackwellized marginalization of latent z[mid_node] given observed leaf z[leaf_node]
+                y_val = float(z_obs_arr[leaf_node])
+                z[:, leaf_node] = y_val
+                log_w[:] += -0.5 * ((y_val - mu_k) / sd_marg) ** 2 - math.log(sd_marg) - 0.5 * _LOG_2PI
+                post_mu = (var_leaf * mu_k + var_mid * y_val) / var_marg
+                z[:, mid_node] = post_mu + rng.normal(0.0, sd_mid_cond, size=n_prop)
+            else:
+                _step(mid_node, mu_k, sd_mid)
+                _step(leaf_node, z[:, mid_node], sd_leaf)
+
+        lw_shift = log_w - float(np.max(log_w))
+        w = np.exp(lw_shift)
+        w_sum = float(np.sum(w))
+        if not math.isfinite(w_sum) or w_sum <= 0.0:
+            ess = 0.0
         else:
-            z[:, node] = mu + rng.normal(0.0, sd, size=n_prop)
+            w /= w_sum
+            ess = float(1.0 / np.sum(w * w))
 
-    _step(0, np.zeros(n_prop, dtype=np.float64), 1.0)
-    _step(1, np.sin(2.0 * z[:, 0]), 0.3)
-    _step(2, np.cos(2.0 * z[:, 0]), 0.3)
-    _step(3, z[:, 1] ** 2, 0.2)
-    _step(4, np.sin(3.0 * z[:, 1]), 0.2)
-    _step(5, z[:, 2] ** 2, 0.2)
-    _step(6, np.sin(3.0 * z[:, 2]), 0.2)
-    for k in range(4):
-        _step(7 + k, z[:, 3 + k], 0.15)
+        if ess >= target_ess or n_prop >= int(max_proposals):
+            if ess < target_ess:
+                raise ValueError(
+                    f"simformer_tree_7d importance reference collapsed (ESS={ess:.1f} < {target_ess:.1f} "
+                    f"at n_proposals={n_prop}, cond={sorted(c_set)})"
+                )
+            u0 = rng.random() / n_d
+            positions = u0 + np.arange(n_d, dtype=np.float64) / n_d
+            cdf = np.cumsum(w)
+            cdf[-1] = 1.0
+            chosen = np.clip(np.searchsorted(cdf, positions), 0, n_prop - 1)
+            n_unique = int(np.unique(chosen).size)
+            rng.shuffle(chosen)
+            best_draws = z[chosen][:, t_idx]
+            best_diag = {
+                "ess": ess,
+                "n_proposals": float(n_prop),
+                "n_unique": float(n_unique),
+                "unique_frac": float(n_unique) / float(max(n_d, 1)),
+            }
+            break
+        n_prop = min(n_prop * 2, int(max_proposals))
 
-    # Independence MH seeded by importance draw (reduces duplicate resampling variance)
-    lw_shift = log_w - float(np.max(log_w))
-    w = np.exp(lw_shift)
-    w_sum = float(np.sum(w))
-    if not math.isfinite(w_sum) or w_sum <= 0.0:
-        raise ValueError("arbitrary conditioning importance weights degenerated on simformer_tree_7d")
-    w /= w_sum
-    # Systematic resampling to get exact weighted empirical distribution
-    u0 = rng.random() / int(n_draws)
-    positions = u0 + np.arange(int(n_draws), dtype=np.float64) / int(n_draws)
-    cdf = np.cumsum(w)
-    cdf[-1] = 1.0
-    chosen = np.searchsorted(cdf, positions)
-    chosen = np.clip(chosen, 0, n_prop - 1)
-    rng.shuffle(chosen)
-    return z[chosen][:, t_idx]
+    assert best_draws is not None
+    return best_draws, best_diag
+
+
+def _simformer_tree_arbitrary_reference(
+    z_obs: np.ndarray,
+    cond_indices: Sequence[int],
+    target_indices: Sequence[int],
+    n_draws: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    draws, _ = simformer_tree_arbitrary_reference_with_diagnostics(
+        z_obs, cond_indices, target_indices, n_draws, rng
+    )
+    return draws
 
 
 @dataclass(frozen=True)
@@ -660,7 +736,7 @@ def generate_canonical_masks(
     *,
     n_random_per_family: int = 2,
 ) -> tuple[ArbitraryConditioningMask, ...]:
-    """Generate deterministic canonical masks across posterior, likelihood, partial-obs, and mixed joint."""
+    """Generate seeded canonical masks across posterior, likelihood, partial-obs, and mixed joint."""
     d_th = int(theta_dim)
     d_y = int(obs_dim)
     joint_dim = d_th + d_y
@@ -795,12 +871,13 @@ def evaluate_arbitrary_conditioning_task(
     seed: int = 42,
     masks: Sequence[ArbitraryConditioningMask] | None = None,
 ) -> ArbitraryConditioningReport:
-    """Evaluate a method on arbitrary conditioning queries `p(z_T | z_C)` against exact reference conditionals."""
+    """Evaluate a method on arbitrary conditioning queries `p(z_T | z_C)` against reference conditionals."""
     rng_train = np.random.default_rng(int(seed))
     rng_eval = np.random.default_rng(int(seed) + 10_000)
     rng_masks = np.random.default_rng(int(seed) + 20_000)
     rng_ref = np.random.default_rng(int(seed) + 30_000)
     rng_meth = np.random.default_rng(int(seed) + 40_000)
+    rng_prior = np.random.default_rng(int(seed) + 50_000)
 
     z_train = task.sample_joint(int(n_train), rng_train)
     z_eval = task.sample_joint(int(n_eval_cases), rng_eval)
@@ -818,8 +895,9 @@ def evaluate_arbitrary_conditioning_task(
         for m in query_masks:
             m.validate(task.joint_dim)
 
-    by_family: dict[MaskFamilyKind, list[tuple[float, float, float]]] = {}
-    all_skills: list[float] = []
+    by_family: dict[MaskFamilyKind, list[tuple[float, float, float, float]]] = {}
+    all_es_pred: list[float] = []
+    all_es_prior: list[float] = []
     all_maes: list[float] = []
 
     for m in query_masks:
@@ -845,20 +923,20 @@ def evaluate_arbitrary_conditioning_task(
             if not np.all(np.isfinite(pred_draws)):
                 raise ValueError(f"method {method.method_id!r} returned non-finite draws on {m.mask_id}")
 
-            # Energy score skill relative to empirical marginal prior on target coordinates
-            p_idx = rng_eval.integers(0, prior_pool.shape[0], size=int(n_draws))
+            # Decoupled prior baseline RNG stream + pooled ES ratio per family to avoid small-denominator ratio bias
+            p_idx = rng_prior.integers(0, prior_pool.shape[0], size=int(n_draws))
             prior_draws = prior_pool[p_idx]
             es_pred = float(weighted_energy_score(pred_draws, z_true_t))
             es_prior = float(weighted_energy_score(prior_draws, z_true_t))
-            skill = 1.0 - (es_pred / max(es_prior, 1e-12))
 
             mae = float(np.mean(np.abs(np.mean(pred_draws, axis=0) - np.mean(ref_draws, axis=0))))
             sd_pred = np.maximum(np.std(pred_draws, axis=0), 1e-6)
             sd_ref = np.maximum(np.std(ref_draws, axis=0), 1e-6)
             std_lr = float(np.mean(np.abs(np.log(sd_pred / sd_ref))))
 
-            by_family.setdefault(m.mask_family, []).append((skill, mae, std_lr))
-            all_skills.append(skill)
+            by_family.setdefault(m.mask_family, []).append((es_pred, es_prior, mae, std_lr))
+            all_es_pred.append(es_pred)
+            all_es_prior.append(es_prior)
             all_maes.append(mae)
 
     rows: list[ArbitraryConditioningMaskRow] = []
@@ -867,16 +945,22 @@ def evaluate_arbitrary_conditioning_task(
         if not vals:
             continue
         arr = np.asarray(vals, dtype=np.float64)
+        fam_skill = 1.0 - float(np.sum(arr[:, 0])) / max(float(np.sum(arr[:, 1])), 1e-12)
         rows.append(
             ArbitraryConditioningMaskRow(
                 mask_family=fam_kind,
                 n_queries=int(arr.shape[0]),
-                mean_energy_score_skill=float(np.mean(arr[:, 0])),
-                mean_abs_err=float(np.mean(arr[:, 1])),
-                mean_std_log_ratio=float(np.mean(arr[:, 2])),
+                mean_energy_score_skill=fam_skill,
+                mean_abs_err=float(np.mean(arr[:, 2])),
+                mean_std_log_ratio=float(np.mean(arr[:, 3])),
             )
         )
 
+    overall_skill = (
+        1.0 - float(np.sum(all_es_pred)) / max(float(np.sum(all_es_prior)), 1e-12)
+        if all_es_pred
+        else 0.0
+    )
     return ArbitraryConditioningReport(
         track_id="arbitrary_conditioning",
         task_id=task.task_id,
@@ -888,7 +972,7 @@ def evaluate_arbitrary_conditioning_task(
         n_draws=int(n_draws),
         seed=int(seed),
         per_mask_family=tuple(rows),
-        overall_energy_score_skill=float(np.mean(all_skills)) if all_skills else 0.0,
+        overall_energy_score_skill=overall_skill,
         overall_mean_abs_err=float(np.mean(all_maes)) if all_maes else 0.0,
     )
 
@@ -2547,6 +2631,7 @@ __all__ = [
     "evaluate_model_comparison_task",
     "exact_gaussian_conditional",
     "generate_canonical_masks",
+    "simformer_tree_arbitrary_reference_with_diagnostics",
     "make_discrete_xor_interaction_structured",
     "make_mc_ar1_vs_ar2",
     "make_mc_gauss_vs_student_t",

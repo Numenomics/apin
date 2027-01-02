@@ -21,6 +21,7 @@ from apin_eval.sbi_tracks import (
     evaluate_arbitrary_conditioning_task,
     exact_gaussian_conditional,
     generate_canonical_masks,
+    simformer_tree_arbitrary_reference_with_diagnostics,
 )
 
 
@@ -118,12 +119,35 @@ def test_arbitrary_conditioning_suite_exactness_and_validation():
     assert np.max(np.abs(np.mean(lik_draws, axis=0) - z_tree[3:7])) < 0.025
     assert np.max(np.abs(np.std(lik_draws, axis=0) - 0.15)) < 0.02
 
-    # Mixed conditioning on internal nodes (root unobserved, x1 & y0 & y2 observed) stays finite
-    mixed_draws = tree_task.reference_conditional(
-        z_tree, [1, 7, 9], [0, 2, 3, 4, 5, 6, 8, 10], 512, rng
+    # Verify Rao-Blackwellized simformer_tree reference maintains high ESS on BOTH posterior_full and mixed_joint
+    post_draws, post_diag = simformer_tree_arbitrary_reference_with_diagnostics(
+        z_tree, [7, 8, 9, 10], list(range(7)), 256, rng
     )
-    assert mixed_draws.shape == (512, 8)
+    assert post_draws.shape == (256, 7)
+    assert np.all(np.isfinite(post_draws))
+    assert post_diag["ess"] >= 512.0
+    assert post_diag["unique_frac"] > 0.5
+
+    mixed_draws, mixed_diag = simformer_tree_arbitrary_reference_with_diagnostics(
+        z_tree, [1, 7, 9], [0, 2, 3, 4, 5, 6, 8, 10], 256, rng
+    )
+    assert mixed_draws.shape == (256, 8)
     assert np.all(np.isfinite(mixed_draws))
+    assert mixed_diag["ess"] >= 512.0
+    assert mixed_diag["unique_frac"] > 0.5
+
+    # Verify ESS fail-closed guard triggers cleanly when max_proposals is artificially starved
+    with pytest.raises(ValueError, match="collapsed"):
+        simformer_tree_arbitrary_reference_with_diagnostics(
+            z_tree, [7, 8, 9, 10], list(range(7)), 256, rng, init_proposals=64, max_proposals=64
+        )
+
+    # Verify exact_gaussian_conditional rejects mismatched z_obs length and indefinite Schur complements
+    with pytest.raises(ValueError, match="z_obs length"):
+        exact_gaussian_conditional(np.zeros(4), np.eye(4), np.zeros(3), [0], [1])
+    bad_cov = np.array([[1.0, 2.0], [2.0, 1.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="indefinite Schur complement"):
+        exact_gaussian_conditional(np.zeros(2), bad_cov, np.zeros(2), [0], [1])
 
     # Exact oracle method vs prior null control on hmm_chain_16d
     class _ExactOracleMethod:

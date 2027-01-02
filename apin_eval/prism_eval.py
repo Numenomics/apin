@@ -1213,9 +1213,9 @@ def make_gaussian_linear_uniform_structured() -> StructuredFamily:
 
 
 def make_hodgkin_huxley_7d_structured() -> StructuredFamily:
-    """Canonical 7-parameter single-compartment Hodgkin-Huxley neuroscience simulator.
+    """7-parameter single-compartment Pospischil-style Hodgkin-Huxley neuroscience simulator variant.
 
-    Parameters (`theta_dim = 7`, uniform box prior matching Pospischil et al. 2008 / sbi / Simformer):
+    Parameters (`theta_dim = 7`, uniform box prior):
       0. `g_Na` in `[0.5, 80.0]` mS/cm^2
       1. `g_K` in `[1e-4, 15.0]` mS/cm^2
       2. `g_M` in `[1e-4, 0.6]` mS/cm^2
@@ -1225,8 +1225,9 @@ def make_hodgkin_huxley_7d_structured() -> StructuredFamily:
       6. `tau_max` in `[50.0, 3000.0]` ms
 
     Integrates the HH voltage + `(m, h, n, p)` gating ODEs over `t in [0, 120] ms` (`dt = 0.05 ms`,
-    step-current stimulus `[10, 110] ms`) using Rush-Larsen exponential updates for gating variables
-    and semi-implicit exponential stepping for membrane voltage, returning 7 canonical summary stats:
+    unscaled step-current density `I_stim = 1.5 uA/cm^2` on `[10, 110] ms`, `C_m = 1 uF/cm^2`) using
+    Rush-Larsen exponential updates for gating variables and semi-implicit exponential stepping for
+    membrane voltage, returning 7 summary stats computed via centered two-pass moments:
     `[spike_count, rest_mean, rest_std, stim_mean, stim_std, stim_skew, stim_kurt_excess]`.
     """
     bounds = (
@@ -1284,7 +1285,6 @@ def make_hodgkin_huxley_7d_structured() -> StructuredFamily:
         tau_max = np.maximum(arr[:, 6], 1.0)
 
         v = np.full(b, -70.0, dtype=np.float64)
-        # Initialize gates at steady state for V = -70 mV
         dv0 = v - v_t
         am0 = 0.32 * 4.0 * _efun((13.0 - dv0) / 4.0)
         bm0 = 0.28 * 5.0 * _efun((dv0 - 40.0) / 5.0)
@@ -1297,13 +1297,9 @@ def make_hodgkin_huxley_7d_structured() -> StructuredFamily:
         n_gate = an0 / np.maximum(an0 + bn0, 1e-12)
         p_gate = 1.0 / (1.0 + np.exp(np.clip(-(v + 35.0) / 10.0, -50.0, 50.0)))
 
-        # Online moment accumulators (rest [0, stim_start) and stimulus [stim_start, stim_end))
-        rest_sum = np.zeros(b, dtype=np.float64)
-        rest_sq = np.zeros(b, dtype=np.float64)
-        stim_sum = np.zeros(b, dtype=np.float64)
-        stim_sq = np.zeros(b, dtype=np.float64)
-        stim_cu = np.zeros(b, dtype=np.float64)
-        stim_qu = np.zeros(b, dtype=np.float64)
+        # Store rest and stimulus voltage windows for exact centered two-pass central moments
+        rest_trace = np.empty((stim_start, b), dtype=np.float64)
+        stim_trace = np.empty((stim_end - stim_start, b), dtype=np.float64)
         spikes = np.zeros(b, dtype=np.float64)
         prev_above = np.zeros(b, dtype=bool)
         noise = rng.standard_normal((n_steps, b)) * (sigma_v * sqrt_dt)
@@ -1341,40 +1337,26 @@ def make_hodgkin_huxley_7d_structured() -> StructuredFamily:
             v = np.clip(v, -150.0, 100.0)
 
             if step < stim_start:
-                rest_sum += v
-                rest_sq += v * v
+                rest_trace[step] = v
             elif step < stim_end:
                 above = v > -10.0
                 spikes += (above & ~prev_above).astype(np.float64)
                 prev_above = above
-                # Shift by -60 mV for numerical stability of 3rd/4th central moments
-                vs = v + 60.0
-                vs2 = vs * vs
-                stim_sum += vs
-                stim_sq += vs2
-                stim_cu += vs2 * vs
-                stim_qu += vs2 * vs2
+                stim_trace[step - stim_start] = v
 
-        n_rest = float(stim_start)
-        n_stim = float(stim_end - stim_start)
-        rest_mean = rest_sum / n_rest
-        rest_var = np.maximum(rest_sq / n_rest - rest_mean * rest_mean, 0.0)
-        rest_std = np.sqrt(rest_var)
+        rest_mean = np.mean(rest_trace, axis=0)
+        rest_std = np.std(rest_trace, axis=0)
 
-        stim_mu_s = stim_sum / n_stim
-        stim_mean = stim_mu_s - 60.0
-        m2 = np.maximum(stim_sq / n_stim - stim_mu_s * stim_mu_s, 0.0)
-        stim_std = np.sqrt(m2)
-        m3 = (stim_cu / n_stim) - 3.0 * stim_mu_s * (stim_sq / n_stim) + 2.0 * (stim_mu_s ** 3)
-        m4 = (
-            (stim_qu / n_stim)
-            - 4.0 * stim_mu_s * (stim_cu / n_stim)
-            + 6.0 * (stim_mu_s ** 2) * (stim_sq / n_stim)
-            - 3.0 * (stim_mu_s ** 4)
-        )
-        safe_sd = np.where(stim_std > 1e-4, stim_std, 1.0)
-        skew = np.where(stim_std > 1e-4, np.clip(m3 / (safe_sd ** 3), -20.0, 20.0), 0.0)
-        kurt = np.where(stim_std > 1e-4, np.clip(m4 / (safe_sd ** 4) - 3.0, -20.0, 50.0), 0.0)
+        stim_mean = np.mean(stim_trace, axis=0)
+        centered = stim_trace - stim_mean[None, :]
+        m2 = np.mean(centered * centered, axis=0)
+        stim_std = np.sqrt(np.maximum(m2, 0.0))
+        m3 = np.mean((centered ** 3), axis=0)
+        m4 = np.mean((centered ** 4), axis=0)
+        # Smooth shrinkage denominator avoids an abrupt threshold discontinuity at low variance
+        denom_sd = np.sqrt(m2 + 1e-8)
+        skew = np.clip(m3 / (denom_sd ** 3), -20.0, 20.0)
+        kurt = np.clip(m4 / (denom_sd ** 4) - 3.0, -20.0, 50.0)
 
         out = np.column_stack([spikes, rest_mean, rest_std, stim_mean, stim_std, skew, kurt])
         return out[0] if single else out
@@ -1387,7 +1369,7 @@ def make_hodgkin_huxley_7d_structured() -> StructuredFamily:
         sample_prior=prior,
         simulate=simulate,
         prior_log_density=log_prior,
-        description="Canonical 7-parameter single-compartment Hodgkin-Huxley neuroscience simulator.",
+        description="7-parameter single-compartment Pospischil-style Hodgkin-Huxley neuroscience simulator variant.",
     )
     return StructuredFamily(
         base=base,
@@ -1403,7 +1385,7 @@ def make_hodgkin_huxley_7d_structured() -> StructuredFamily:
 def hmm_chain_16d_joint_cov(
     *, n_steps: int = 8, phi: float = 0.85, sigma_y: float = 0.45
 ) -> np.ndarray:
-    """Return exact `(2*n_steps, 2*n_steps)` joint covariance of the linear-Gaussian HMM.
+    """Return closed-form `(2*n_steps, 2*n_steps)` joint covariance of the linear-Gaussian HMM.
 
     Latent AR(1) chain `x_0 ~ N(0, 1)`, `x_t = phi * x_{t-1} + sqrt(1 - phi^2) * eps_t`
     (`t = 1..n_steps-1`) and emissions `y_t = x_t + sigma_y * eta_t` (`t = 0..n_steps-1`).
@@ -1419,9 +1401,11 @@ def hmm_chain_16d_joint_cov(
 def make_hmm_chain_16d_structured() -> StructuredFamily:
     """16D linear-Gaussian HMM (`theta_dim = 8` latent AR(1) states, `obs_dim = 8` noisy emissions).
 
-    Exact analytical Kalman smoother / Gaussian Schur-complement reference posterior (`ref_tier="analytical"`),
-    and exact closed-form conditional Gaussian for arbitrary conditioning masks over all 16 joint variables.
+    Closed-form Gaussian Schur-complement smoother reference posterior (`ref_tier="analytical"`),
+    and closed-form conditional Gaussian for arbitrary conditioning masks over all 16 joint variables.
     """
+    from scipy.linalg import cho_factor, cho_solve
+
     t = 8
     phi = 0.85
     sigma_p = math.sqrt(1.0 - phi * phi)
@@ -1430,10 +1414,8 @@ def make_hmm_chain_16d_structured() -> StructuredFamily:
     sig_xx = joint_cov[:t, :t]
     sig_xy = joint_cov[:t, t:]
     sig_yy = joint_cov[t:, t:]
-    # Exact Kalman smoother gain and conditional covariance via Cholesky solve
-    l_yy = np.linalg.cholesky(sig_yy)
-    # Solve sig_yy @ K^T = sig_yx  =>  K = sig_xy @ sig_yy^{-1}
-    k_gain = np.linalg.solve(l_yy.T, np.linalg.solve(l_yy, sig_xy.T)).T
+    cf_yy = cho_factor(sig_yy, lower=True, check_finite=False)
+    k_gain = cho_solve(cf_yy, sig_xy.T, check_finite=False).T
     post_cov = sig_xx - k_gain @ sig_xy.T
     post_cov = 0.5 * (post_cov + post_cov.T)
     post_chol = np.linalg.cholesky(post_cov)
@@ -1470,7 +1452,7 @@ def make_hmm_chain_16d_structured() -> StructuredFamily:
         prior,
         simulate,
         reference,
-        "16D linear-Gaussian HMM (8 latent AR(1) states + 8 emissions) with exact Kalman smoother reference.",
+        "16D linear-Gaussian HMM (8 latent AR(1) states + 8 emissions) with closed-form Schur-complement smoother reference.",
         "dev",
         log_prior=log_prior,
         ref_tier="analytical",
