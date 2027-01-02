@@ -37,6 +37,15 @@ from .runner import (
     format_leaderboard,
     run_suite,
 )
+from .rust_worker import (
+    RustPFNV2MartingaleSolver,
+    RustPFNV2TrackASolver,
+    RustPFNV2TrackBSolver,
+    RustPFNV2WorkerClient,
+    WORKER_PROTOCOL_VERSION,
+    has_pfn_v2_worker_bin,
+    resolve_pfn_v2_worker_bin,
+)
 
 __all__ = [
     "AccessContract",
@@ -58,6 +67,10 @@ __all__ = [
     "PredictiveTask",
     "PriorOnlyControl",
     "RegimeId",
+    "RustPFNV2MartingaleSolver",
+    "RustPFNV2TrackASolver",
+    "RustPFNV2TrackBSolver",
+    "RustPFNV2WorkerClient",
     "SUITE_SCHEMA_VERSION",
     "SimpleSetFlowBaseline",
     "SuitePreset",
@@ -65,10 +78,13 @@ __all__ = [
     "TabPFNV2Baseline",
     "VisiblePosteriorContext",
     "VisiblePredictiveRequest",
+    "WORKER_PROTOCOL_VERSION",
     "build_benchmark_tasks",
     "evaluate_loop_scaling",
     "format_leaderboard",
     "has_numenomics_bin",
+    "has_pfn_v2_worker_bin",
     "resolve_numenomics_bin",
+    "resolve_pfn_v2_worker_bin",
     "run_suite",
 ]

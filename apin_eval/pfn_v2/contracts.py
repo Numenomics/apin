@@ -409,6 +409,7 @@ class PredictiveEstimate:
     capability: PosteriorCapability
     joint_log_prob_fn: Callable[[np.ndarray], float] | None = None  # y (m,) -> log p(y)
     marginal_log_prob_fn: Callable[[int, float], float] | None = None  # (j, y_j) -> log p(y_j)
+    joint_log_prob_batch_fn: Callable[[np.ndarray], np.ndarray] | None = None  # (B, m) -> (B,)
     ood_score: float | None = None
     loop_residuals: tuple[float, ...] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -421,10 +422,12 @@ class PredictiveEstimate:
             raise ValueError(f"draws must be (S>=2, m), got {arr.shape}")
         object.__setattr__(self, "draws", arr)
         if self.capability == "posterior_sampler" and (
-            self.joint_log_prob_fn is not None or self.marginal_log_prob_fn is not None
+            self.joint_log_prob_fn is not None
+            or self.marginal_log_prob_fn is not None
+            or self.joint_log_prob_batch_fn is not None
         ):
             raise ValueError(
-                "posterior_sampler cannot emit joint_log_prob_fn or marginal_log_prob_fn"
+                "posterior_sampler cannot emit joint_log_prob_fn, joint_log_prob_batch_fn, or marginal_log_prob_fn"
             )
         if self.capability == "normalized_posterior" and self.joint_log_prob_fn is None:
             raise ValueError("normalized_posterior must provide joint_log_prob_fn")
