@@ -264,7 +264,7 @@ def test_dev_lock_and_publication_shapes():
         "holdout_simformer_tree_7d",
         "holdout_hierarchical_funnel_16d",
     ]
-    assert sum(s.reference_posterior is not None for s in dev + hold) == 9
+    assert sum(s.reference_posterior is not None for s in dev + hold) == 10
     rng = np.random.default_rng(42)
     spikes = dev[4].base.simulate(dev[4].base.sample_prior(8, rng), rng)
     assert spikes.shape == (8, 100) and set(np.unique(spikes)) == {0, 1}

@@ -24,8 +24,8 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 import numpy as np
 from scipy.spatial.distance import cdist
-from scipy.special import expit, logsumexp
-from scipy.stats import kstest, norm
+from scipy.special import expit, log_expit, logsumexp, ndtr
+from scipy.stats import kstest, norm, truncnorm
 
 from .metrics import normalize_weights, weighted_quantile
 from .mmd import median_bandwidths, weighted_mmd
@@ -74,6 +74,7 @@ from .sbi_diagnostics import (
 SupportKind = Literal["unbounded", "bounded", "lower", "upper"]
 ObsKind = Literal["dense", "exchangeable_set", "sequence_1d", "nested_set"]
 SplitTag = Literal["dev", "holdout", "frontier"]
+RefTier = Literal["analytical", "numerical", "approximate", "none"]
 
 
 @dataclass(frozen=True)
@@ -115,12 +116,20 @@ class StructuredFamily:
     shifted_prior_sample: Callable[[int, np.random.Generator], np.ndarray] | None = None
     shifted_prior_log_density: Callable[[np.ndarray], float] | None = None
     mode_labeller: Callable[[np.ndarray], np.ndarray] | None = None
+    ref_tier: RefTier | None = None
 
     def __post_init__(self) -> None:
         if len(self.param_bounds) != self.base.theta_dim:
             raise ValueError(f"param_bounds len {len(self.param_bounds)} != theta_dim {self.base.theta_dim}")
         if self.obs_kind != "dense" and self.base.obs_dim % self.item_dim != 0:
             raise ValueError(f"obs_dim {self.base.obs_dim} not divisible by item_dim {self.item_dim}")
+
+    @property
+    def resolved_ref_tier(self) -> RefTier:
+        """Explicit reference-posterior fidelity tier (`analytical`, `numerical`, `approximate`, or `none`)."""
+        if self.ref_tier is not None:
+            return self.ref_tier
+        return "none" if self.reference_posterior is None else "numerical"
 
     @property
     def family_id(self) -> str:
@@ -851,6 +860,7 @@ def make_exchangeable_normal_varn_structured(
         variable_n_range=(n_min, n_max),
         simulate_set=simulate_set,
         reference_posterior=reference_posterior,
+        ref_tier="numerical",
         shifted_prior_sample=lambda n, rng: np.column_stack(
             [rng.normal(1.2, 1.2, size=n), np.exp(rng.normal(0.25, 0.4, size=n))]
         ),
@@ -1062,6 +1072,7 @@ def _unbounded_task(
     log_prior,
     obs_kind: ObsKind = "dense",
     item_dim: int = 1,
+    ref_tier: RefTier | None = None,
 ):
     base = GenerativeFamily(
         name,
@@ -1081,6 +1092,7 @@ def _unbounded_task(
         item_dim=item_dim,
         split=split,
         reference_posterior=reference,
+        ref_tier=ref_tier,
     )
 
 
@@ -1146,6 +1158,57 @@ def make_gaussian_linear_structured():
         reference,
         "sbibm Gaussian linear, prior and noise covariance 0.1 I.",
         log_prior=lambda t: float(norm.logpdf(t, scale=sd).sum()),
+        ref_tier="analytical",
+    )
+
+
+def make_gaussian_linear_uniform_structured() -> StructuredFamily:
+    """Canonical sbibm `gaussian_linear_uniform` (10D): U(-1, 1)^10 prior + N(theta, 0.1 I) likelihood.
+
+    Exact analytical reference posterior is coordinate-wise TruncatedNormal(loc=y_j, scale=sqrt(0.1))
+    on [-1, 1], sampled via log-space inverse-CDF (`scipy.stats.truncnorm`).
+    """
+    sd = math.sqrt(0.1)
+    log_prior_const = -10.0 * math.log(2.0)
+
+    def prior(n, rng):
+        return rng.uniform(-1.0, 1.0, size=(int(n), 10))
+
+    def simulate(theta, rng):
+        arr = np.asarray(theta, dtype=np.float64)
+        return arr + rng.normal(0.0, sd, size=arr.shape)
+
+    def reference(y, n, rng):
+        y_vec = np.asarray(y, dtype=np.float64).reshape(10)
+        a = (-1.0 - y_vec) / sd
+        b = (1.0 - y_vec) / sd
+        draws = truncnorm.rvs(a, b, loc=y_vec, scale=sd, size=(int(n), 10), random_state=rng)
+        return np.clip(draws, np.nextafter(-1.0, 0.0), np.nextafter(1.0, 0.0))
+
+    def log_prior(t):
+        arr = np.asarray(t, dtype=np.float64)
+        if arr.shape != (10,) or not np.all((arr > -1.0) & (arr < 1.0)):
+            return -math.inf
+        return log_prior_const
+
+    base = GenerativeFamily(
+        family_id="gaussian_linear_uniform",
+        theta_dim=10,
+        obs_dim=10,
+        access="simulator",
+        sample_prior=prior,
+        simulate=simulate,
+        prior_log_density=log_prior,
+        description="sbibm Gaussian linear uniform: U(-1, 1)^10 prior, N(theta, 0.1 I) likelihood.",
+    )
+    return StructuredFamily(
+        base=base,
+        param_bounds=(ParamBound("bounded", -1.0, 1.0),) * 10,
+        obs_kind="dense",
+        item_dim=1,
+        split="dev",
+        reference_posterior=reference,
+        ref_tier="analytical",
     )
 
 
@@ -1267,6 +1330,346 @@ def make_inverse_kinematics_structured():
     )
 
 
+_WFPT_KS = np.arange(-8, 9, dtype=np.float64)
+_WFPT_KL = np.arange(1, 13, dtype=np.float64)
+
+
+def wfpt_logpdf(
+    tau: np.ndarray | float,
+    choice: np.ndarray | float,
+    v: np.ndarray | float,
+    a: np.ndarray | float,
+    w: np.ndarray | float,
+) -> np.ndarray:
+    """Log first-passage time density for the Wiener diffusion `dx = v dt + dW` on `(0, a)`.
+
+    Uses Navarro & Fuss (2009) dual-regime small-time (`t_s < 0.25`) and large-time (`t_s >= 0.25`)
+    series evaluated in shifted log-space (zero overflow/underflow). `choice < 0` evaluates the
+    lower boundary `0`; `choice > 0` uses exact symmetry `(v, w) -> (-v, 1 - w)` for boundary `a`.
+    """
+    tau_arr, ch_arr, v_arr, a_arr, w_arr = np.broadcast_arrays(
+        np.asarray(tau, dtype=np.float64),
+        np.asarray(choice, dtype=np.float64),
+        np.asarray(v, dtype=np.float64),
+        np.asarray(a, dtype=np.float64),
+        np.asarray(w, dtype=np.float64),
+    )
+    valid = (
+        np.isfinite(tau_arr)
+        & (tau_arr > 0.0)
+        & np.isfinite(v_arr)
+        & np.isfinite(a_arr)
+        & (a_arr > 0.0)
+        & np.isfinite(w_arr)
+        & (w_arr > 0.0)
+        & (w_arr < 1.0)
+    )
+    out = np.full(tau_arr.shape, -np.inf, dtype=np.float64)
+    if not np.any(valid):
+        return out
+
+    t_v = tau_arr[valid]
+    c_v = ch_arr[valid]
+    v_eff = np.where(c_v >= 0.0, -v_arr[valid], v_arr[valid])
+    a_v = a_arr[valid]
+    w_eff = np.where(c_v >= 0.0, 1.0 - w_arr[valid], w_arr[valid])
+
+    t_s = t_v / (a_v * a_v)
+    small = t_s < 0.25
+    log_p0 = np.empty_like(t_s)
+
+    if np.any(small):
+        ts_s = t_s[small]
+        w_s = w_eff[small]
+        w_2k = w_s[:, None] + 2.0 * _WFPT_KS[None, :]
+        exp_s = -2.0 * _WFPT_KS[None, :] * (_WFPT_KS[None, :] + w_s[:, None]) / ts_s[:, None]
+        series_s = np.sum(w_2k * np.exp(exp_s), axis=-1)
+        log_p0[small] = (
+            -0.5 * math.log(2.0 * math.pi)
+            - 1.5 * np.log(ts_s)
+            - (w_s * w_s) / (2.0 * ts_s)
+            + np.log(np.maximum(series_s, 1e-300))
+        )
+
+    if np.any(~small):
+        ts_l = t_s[~small]
+        w_l = w_eff[~small]
+        kl = _WFPT_KL[None, :]
+        exp_l = -0.5 * (kl * kl - 1.0) * (math.pi * math.pi) * ts_l[:, None]
+        series_l = np.sum(kl * np.sin(kl * math.pi * w_l[:, None]) * np.exp(exp_l), axis=-1)
+        log_p0[~small] = (
+            math.log(math.pi)
+            - 0.5 * (math.pi * math.pi) * ts_l
+            + np.log(np.maximum(series_l, 1e-300))
+        )
+
+    out[valid] = -2.0 * np.log(a_v) - v_eff * a_v * w_eff - 0.5 * (v_eff * v_eff) * t_v + log_p0
+    return out
+
+
+def wfpt_log_survival(
+    t_max: float,
+    v: np.ndarray | float,
+    a: np.ndarray | float,
+    w: np.ndarray | float,
+) -> np.ndarray:
+    """Log total survival probability `log P(tau >= t_max | v, a, w)` for censored DDM trials.
+
+    Uses the exact killed-Brownian image-method Gaussian CDF series for short scaled times
+    (`t_s = t_max / a^2 < 0.25`) and the exact Fourier integral series for `t_s >= 0.25`,
+    returning exact `0.0` for `t_max <= 0` and guaranteeing `log_surv <= 0.0`.
+    """
+    v_arr, a_arr, w_arr = np.broadcast_arrays(
+        np.asarray(v, dtype=np.float64),
+        np.asarray(a, dtype=np.float64),
+        np.asarray(w, dtype=np.float64),
+    )
+    t_val = float(t_max)
+    if not math.isfinite(t_val) or t_val <= 0.0:
+        return np.zeros(v_arr.shape, dtype=np.float64)
+
+    flat_shape = v_arr.size
+    v_r = v_arr.ravel()
+    a_r = a_arr.ravel()
+    w_r = w_arr.ravel()
+    t_s = t_val / (a_r * a_r)
+    small = t_s < 0.25
+    out = np.empty(flat_shape, dtype=np.float64)
+
+    if np.any(small):
+        vs = v_r[small][:, None]
+        as_ = a_r[small][:, None]
+        ws = w_r[small][:, None]
+        x0 = ws * as_
+        sqrt_t = math.sqrt(t_val)
+        ks = _WFPT_KS[None, :]
+        # Exact integral of killed-BM transition density over (0, a)
+        m_pos = x0 - 2.0 * ks * as_ + vs * t_val
+        m_neg = -x0 - 2.0 * ks * as_ + vs * t_val
+        c_pos = ndtr((as_ - m_pos) / sqrt_t) - ndtr((-m_pos) / sqrt_t)
+        c_neg = ndtr((as_ - m_neg) / sqrt_t) - ndtr((-m_neg) / sqrt_t)
+        # Evaluate in log-safe form only where CDF differences are strictly positive
+        e_pos = -2.0 * ks * as_ * vs
+        e_neg = -2.0 * (x0 + ks * as_) * vs
+        term_pos = np.where(c_pos > 0.0, np.exp(np.clip(e_pos, -700.0, 700.0)) * c_pos, 0.0)
+        term_neg = np.where(c_neg > 0.0, np.exp(np.clip(e_neg, -700.0, 700.0)) * c_neg, 0.0)
+        surv_s = np.sum(term_pos - term_neg, axis=-1)
+        out[small] = np.log(np.clip(surv_s, 1e-300, 1.0))
+
+    if np.any(~small):
+        vl = v_r[~small][:, None]
+        al = a_r[~small][:, None]
+        wl = w_r[~small][:, None]
+        va_l = vl * al
+        kl = _WFPT_KL
+        kpi = kl * math.pi
+        sin_kw = np.sin(kpi[None, :] * wl)
+        sign_k = np.where((kl.astype(np.int64) % 2) == 1, 1.0, -1.0)[None, :]
+        base_decay = -0.5 * (vl * vl + (kpi[None, :] / al) ** 2) * t_val
+        e_lo = -va_l * wl + base_decay
+        e_hi = va_l * (1.0 - wl) + base_decay
+        shift = np.maximum(np.max(e_lo, axis=-1, keepdims=True), np.max(e_hi, axis=-1, keepdims=True))
+        coeff = (2.0 * kpi[None, :]) / (va_l * va_l + kpi[None, :] ** 2) * sin_kw
+        terms = coeff * (np.exp(e_lo - shift) + sign_k * np.exp(e_hi - shift))
+        total = np.sum(terms, axis=-1)
+        out[~small] = np.minimum(shift[:, 0] + np.log(np.maximum(total, 1e-300)), 0.0)
+
+    return out.reshape(v_arr.shape)
+
+
+def _ddm_log_posterior_batch(
+    thetas: np.ndarray, choices: np.ndarray, rts: np.ndarray
+) -> np.ndarray:
+    """Vectorized Navarro-Fuss DDM approximate log posterior for batch `thetas: (M, 4)`.
+
+    Enforces exact simulator support `max(0.1, max(rt) - 5.0) < t0 < min(0.5, min(rt))` so no
+    candidate `t0` yields an impossible elapsed decision time `tau > 5.0`.
+    """
+    arr = np.atleast_2d(np.asarray(thetas, dtype=np.float64))
+    v = arr[:, 0]
+    a = arr[:, 1]
+    w = arr[:, 2]
+    t0 = arr[:, 3]
+    min_rt = float(np.min(rts))
+    max_rt = float(np.max(rts))
+    t0_lo_eff = max(0.1, max_rt - 5.0 - 1e-6)
+    in_sup = (
+        np.isfinite(arr).all(axis=1)
+        & (a > 0.6)
+        & (a < 2.5)
+        & (w > 0.25)
+        & (w < 0.75)
+        & (t0 > t0_lo_eff)
+        & (t0 < min(0.5, min_rt))
+    )
+    out = np.full(arr.shape[0], -np.inf, dtype=np.float64)
+    if not np.any(in_sup):
+        return out
+
+    idx = np.flatnonzero(in_sup)
+    v_i, a_i, w_i, t0_i = v[idx], a[idx], w[idx], t0[idx]
+    tau = rts[None, :] - t0_i[:, None]  # (K, N)
+    impossible = tau > (5.0 + 1e-6)
+    cens = np.abs(tau - 5.0) <= 1e-6
+
+    ll = np.zeros(idx.size, dtype=np.float64)
+    if np.any(~cens & ~impossible):
+        ll_mat = np.where(
+            cens | impossible,
+            0.0,
+            wfpt_logpdf(
+                np.where(cens | impossible, 1.0, tau),
+                choices[None, :],
+                v_i[:, None],
+                a_i[:, None],
+                w_i[:, None],
+            ),
+        )
+        ll += np.sum(ll_mat, axis=1)
+    if np.any(cens):
+        n_cens = np.sum(cens, axis=1)
+        ll += n_cens * wfpt_log_survival(5.0, v_i, a_i, w_i)
+    ll = np.where(np.any(impossible, axis=1), -np.inf, ll)
+
+    lp = norm.logpdf(v_i, scale=1.5) - math.log(1.9 * 0.5 * 0.4)
+    out[idx] = np.where(np.isfinite(ll), ll + lp, -np.inf)
+    return out
+
+
+def _ddm_reference_posterior(
+    y: np.ndarray, n_draws: int, rng: np.random.Generator
+) -> np.ndarray:
+    """Approximate continuous Navarro-Fuss DDM reference posterior via vectorized multi-chain MH.
+
+    Note (`ref_tier = "approximate"`): evaluates the continuous Wiener first-passage likelihood
+    with total survival censoring at `tau = 5.0`, rather than the discrete `dt = 0.005`
+    Euler-Maruyama boundary-crossing lattice and nearer-boundary censoring rule of `simulate_set`.
+    """
+    mat = np.asarray(y, dtype=np.float64).reshape(-1, 2)
+    choices = mat[:, 0]
+    rts = mat[:, 1]
+    min_rt = float(np.min(rts))
+    max_rt = float(np.max(rts))
+    t0_lo = max(0.1, max_rt - 5.0)
+    t0_hi = min(0.5, min_rt)
+    if t0_hi <= t0_lo + 1e-6:
+        raise ValueError(
+            f"ddm_varn observation has empty feasible t0 interval ({t0_lo}, {t0_hi})"
+        )
+
+    a_lo, a_hi = 0.6, 2.5
+    w_lo, w_hi = 0.25, 0.75
+
+    def u_to_theta_and_ld(u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        v = u[:, 0]
+        ua, uw, ut = u[:, 1], u[:, 2], u[:, 3]
+        sa = expit(ua)
+        sw = expit(uw)
+        st = expit(ut)
+        a = a_lo + (a_hi - a_lo) * sa
+        w = w_lo + (w_hi - w_lo) * sw
+        t0 = t0_lo + (t0_hi - t0_lo) * st
+        # Exact unclipped log-sigmoid Jacobian (`log(s(u)*(1-s(u))) = log_expit(u) + log_expit(-u)`)
+        ld = (
+            math.log(a_hi - a_lo)
+            + log_expit(ua)
+            + log_expit(-ua)
+            + math.log(w_hi - w_lo)
+            + log_expit(uw)
+            + log_expit(-uw)
+            + math.log(t0_hi - t0_lo)
+            + log_expit(ut)
+            + log_expit(-ut)
+        )
+        # Reject numerically saturated boundary proposals fail-closed
+        in_open = (
+            np.isfinite(u).all(axis=1)
+            & (a > a_lo)
+            & (a < a_hi)
+            & (w > w_lo)
+            & (w < w_hi)
+            & (t0 > t0_lo)
+            & (t0 < t0_hi)
+        )
+        ld = np.where(in_open, ld, -np.inf)
+        return np.column_stack((v, a, w, t0)), ld
+
+    def theta_to_u(th: np.ndarray) -> np.ndarray:
+        eps = 1e-6
+        pa = np.clip((th[:, 1] - a_lo) / (a_hi - a_lo), eps, 1.0 - eps)
+        pw = np.clip((th[:, 2] - w_lo) / (w_hi - w_lo), eps, 1.0 - eps)
+        pt = np.clip((th[:, 3] - t0_lo) / (t0_hi - t0_lo), eps, 1.0 - eps)
+        return np.column_stack(
+            (th[:, 0], np.log(pa / (1.0 - pa)), np.log(pw / (1.0 - pw)), np.log(pt / (1.0 - pt)))
+        )
+
+    n_chains = 8
+    n_init = 512
+    init_th = np.column_stack(
+        (
+            rng.normal(0.0, 1.5, n_init),
+            rng.uniform(a_lo + 1e-4, a_hi - 1e-4, n_init),
+            rng.uniform(w_lo + 1e-4, w_hi - 1e-4, n_init),
+            rng.uniform(t0_lo + 1e-4, t0_hi - 1e-4, n_init),
+        )
+    )
+    init_lp = _ddm_log_posterior_batch(init_th, choices, rts)
+    finite_mask = np.isfinite(init_lp)
+    if np.any(finite_mask):
+        lp_f = init_lp[finite_mask]
+        probs = np.exp(lp_f - float(logsumexp(lp_f)))
+        probs /= probs.sum()
+        pick = rng.choice(np.flatnonzero(finite_mask), size=n_chains, replace=True, p=probs)
+        u_cur = theta_to_u(init_th[pick])
+    else:
+        u_cur = np.zeros((n_chains, 4), dtype=np.float64)
+
+    th_cur, ld_cur = u_to_theta_and_ld(u_cur)
+    lp_cur = _ddm_log_posterior_batch(th_cur, choices, rts) + ld_cur
+
+    chol = np.eye(4, dtype=np.float64) * 0.35
+    scale = 1.0
+    n_warmup = 450
+    thin = 3
+    steps_per_chain = max(int(math.ceil(int(n_draws) / n_chains)), 32)
+    warm_hist = np.empty((n_warmup, n_chains, 4), dtype=np.float64)
+
+    for step in range(n_warmup):
+        prop_u = u_cur + (rng.standard_normal((n_chains, 4)) @ chol.T) * scale
+        prop_th, prop_ld = u_to_theta_and_ld(prop_u)
+        prop_lp = _ddm_log_posterior_batch(prop_th, choices, rts) + prop_ld
+        log_acc = prop_lp - lp_cur
+        accept = np.isfinite(prop_lp) & (np.log(rng.random(n_chains)) < log_acc)
+        u_cur[accept] = prop_u[accept]
+        th_cur[accept] = prop_th[accept]
+        lp_cur[accept] = prop_lp[accept]
+        warm_hist[step] = u_cur
+        acc_rate = float(np.mean(accept))
+        scale *= math.exp(0.05 * (acc_rate - 0.28))
+        scale = float(np.clip(scale, 0.05, 5.0))
+        if step in (150, 300, 420):
+            pts = warm_hist[max(0, step - 120) : step + 1].reshape(-1, 4)
+            cov = np.cov(pts, rowvar=False) + 1e-4 * np.eye(4)
+            chol = np.linalg.cholesky(cov) * (2.38 / math.sqrt(4.0))
+            scale = 1.0
+
+    collected = np.empty((steps_per_chain, n_chains, 4), dtype=np.float64)
+    for s_idx in range(steps_per_chain):
+        for _ in range(thin):
+            prop_u = u_cur + (rng.standard_normal((n_chains, 4)) @ chol.T) * scale
+            prop_th, prop_ld = u_to_theta_and_ld(prop_u)
+            prop_lp = _ddm_log_posterior_batch(prop_th, choices, rts) + prop_ld
+            accept = np.isfinite(prop_lp) & (np.log(rng.random(n_chains)) < (prop_lp - lp_cur))
+            u_cur[accept] = prop_u[accept]
+            th_cur[accept] = prop_th[accept]
+            lp_cur[accept] = prop_lp[accept]
+        collected[s_idx] = th_cur
+
+    flat = collected.reshape(-1, 4)
+    perm = rng.permutation(flat.shape[0])[: int(n_draws)]
+    return flat[perm]
+
+
 def make_ddm_varn_structured(default_n=48, n_min=24, n_max=96):
     """BayesFlow-style drift diffusion. Unfinished trials use the nearer boundary at 5 s."""
 
@@ -1330,7 +1733,9 @@ def make_ddm_varn_structured(default_n=48, n_min=24, n_max=96):
         2,
         variable_n_range=(n_min, n_max),
         simulate_set=simulate_set,
+        reference_posterior=_ddm_reference_posterior,
         shifted_prior_sample=shifted,
+        ref_tier="approximate",
     )
 
 
@@ -1465,6 +1870,7 @@ def build_prism_sbi_panel(
                 item_dim=2,
                 reference_posterior=_two_moons_reference_posterior,
                 mode_labeller=_two_moons_mode_labeller,
+                ref_tier="analytical",
             ),
             StructuredFamily(
                 make_slcp_family(),
@@ -1473,6 +1879,7 @@ def build_prism_sbi_panel(
                 2,
                 reference_posterior=_slcp_reference_posterior,
                 mode_labeller=_slcp_mode_labeller,
+                ref_tier="numerical",
             ),
             make_slcp_distractors_structured(),
             make_gaussian_linear_structured(),
@@ -1490,12 +1897,29 @@ def build_prism_sbi_panel(
                 "sequence_1d",
                 1,
                 "holdout",
+                ref_tier="none",
             ),
             make_ricker_structured(),
             make_simformer_tree_structured(),
             make_funnel_structured(),
         )
     return tasks
+
+
+def build_sbibm_parity_panel() -> tuple[StructuredFamily, ...]:
+    """Return classic sbibm parity tasks including `gaussian_linear_uniform`."""
+    dev_by_id = {sf.family_id: sf for sf in build_prism_sbi_panel(split="dev")}
+    hold_by_id = {sf.family_id: sf for sf in build_prism_sbi_panel(split="holdout")}
+    return (
+        dev_by_id["two_moons"],
+        dev_by_id["slcp"],
+        dev_by_id["slcp_distractors"],
+        dev_by_id["gaussian_linear_10d"],
+        make_gaussian_linear_uniform_structured(),
+        dev_by_id["bernoulli_glm_raw"],
+        hold_by_id["holdout_gaussian_mixture_2d"],
+        dev_by_id["lotka_volterra_ts"],
+    )
 
 
 def build_prism_amortized_panel() -> tuple[StructuredFamily, ...]:
@@ -1676,6 +2100,7 @@ class PrismExtendedMethodMetrics:
     joint_cred90_cov: float | None = None
     joint_cred90_width: float | None = None
     joint_cred90_frac_inf: float | None = None
+    ref_tier: RefTier = "none"
 
 
 def sliced_wasserstein_w1(
@@ -2219,6 +2644,7 @@ def _score(
         joint_cred90_cov=conf_res.original.coverage,
         joint_cred90_width=orig_w if math.isfinite(orig_w) else None,
         joint_cred90_frac_inf=conf_res.original.frac_infinite,
+        ref_tier=sf.resolved_ref_tier,
     )
 
 
