@@ -22,7 +22,7 @@ const EvalResults = (() => {
 
   const BAKEOFF_FORMAT = "apin_sota_bakeoff";
 
-  const companions = ["prism_sbi", "pfn_ppd", "cascade_versions"];
+  const companions = ["prism_sbi", "pfn_ppd", "cascade_versions", "reactive_retry"];
 
   // Only a published release gets a reader. Local JSON never initiates a request,
   // even if it contains filenames alongside (or instead of) inline results.
@@ -479,6 +479,20 @@ const EvalResults = (() => {
         classical: (data.friends.classical || []).map((c) => completeBakeoffCell(c, appliedDraws)),
         bnn_posterior: (data.friends.bnn_posterior || []).map((c) => completeBakeoffCell(c, appliedDraws)),
       },
+      ...(data.reactive_retry?.targets && {
+        reactive_retry: {
+          ...data.reactive_retry,
+          targets: data.reactive_retry.targets.map((t) => ({
+            ...t,
+            methods: Object.fromEntries(
+              Object.entries(t.methods).map(([m, c]) => [
+                m,
+                completeBakeoffCell(c, posNum(data.reactive_retry.n_draws) ?? drawsForSuite(t.suite)),
+              ]),
+            ),
+          })),
+        },
+      }),
     };
   }
 
@@ -501,6 +515,7 @@ const EvalResults = (() => {
       cascade_v06_blackbox: "Cascade (black-box)",
       cascade_v06_whitebox: "Cascade (white-box)",
       nutpie: "nutpie",
+      nutpie_low_rank: "nutpie (low-rank)",
       walnutpie: "walnutpie",
       cmdstan_diag_e: "CmdStan diag",
       cmdstan_dense_e: "CmdStan dense",
@@ -511,6 +526,16 @@ const EvalResults = (() => {
       blackjax_nuts: "BlackJAX NUTS",
       blackjax_smc: "BlackJAX SMC",
       blackjax_nuts_t4: "BlackJAX NUTS",
+      pymc_nutpie: "PyMC nutpie",
+      pymc_nutpie_low_rank: "PyMC nutpie (low-rank)",
+      nutpie_retry: "nutpie (retry)",
+      nutpie_low_rank_retry: "nutpie low-rank (retry)",
+      cmdstan_diag_e_retry: "CmdStan diag (retry)",
+      cmdstan_dense_e_retry: "CmdStan dense (retry)",
+      numpyro_retry: "NumPyro (retry)",
+      blackjax_nuts_retry: "BlackJAX NUTS (retry)",
+      pymc_nutpie_retry: "PyMC nutpie (retry)",
+      pymc_nutpie_low_rank_retry: "PyMC nutpie low-rank (retry)",
       wiese_nuts: "NUTS, 1,274 chains",
       wiese_single_chain: "NUTS, one chain",
       izmailov_hmc: "Long HMC",
@@ -1506,6 +1531,15 @@ const EvalResults = (() => {
     const release = normalizeRelease(data);
     if (!["apin_case_summary", BAKEOFF_FORMAT].includes(release.source_format)) return [];
     const native = nativeCells(release.full_native);
+    const retryByTarget = new Map(
+      (release.reactive_retry?.targets ?? []).map((t) => [
+        `${t.suite}\0${t.target}`,
+        {
+          methods: Object.fromEntries(Object.entries(t.methods ?? {}).map(([id, cell]) => [id, cell.apin ?? cell])),
+          ...(t.thermal_audit && { thermal_audit: t.thermal_audit }),
+        },
+      ]),
+    );
     for (const t of release.paper_evals?.targets ?? []) {
       add(
         t.target,
@@ -1518,6 +1552,7 @@ const EvalResults = (() => {
           ...(t.thermal_audit && { thermal_audit: t.thermal_audit }),
           ...(t.sealed_holdout != null && { sealed_holdout: t.sealed_holdout }),
           ...(native.has(t.target) && t.suite.startsWith("cpu-") && { native: native.get(t.target) }),
+          ...(retryByTarget.has(`${t.suite}\0${t.target}`) && { retry: retryByTarget.get(`${t.suite}\0${t.target}`) }),
         },
       );
     }
