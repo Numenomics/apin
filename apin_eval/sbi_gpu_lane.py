@@ -5,8 +5,10 @@ Provides:
    hardware-profile validation via `apin_eval.sbi_contracts.resolve_hardware_profile`.
 2. Per-method isolated peak VRAM telemetry (`GpuMemoryMonitor`: PyTorch CUDA peak allocation,
    JAX device `peak_bytes_in_use`, and optional `nvidia-smi` device-level polling).
-3. Locked high-budget GPU benchmark presets (`gpu_smoke`, `gpu_core_5090`, `gpu_sealed_5090`,
-   `gpu_frontier_scale`) with automatic `evidence_tier` downgrade on CLI overrides.
+3. Locked high-budget GPU benchmark presets (`gpu_smoke`, `gpu_core`, `gpu_sealed`,
+   `gpu_frontier_scale`; legacy `*_5090` aliases resolve to the hardware-neutral names while the
+   active device is recorded in `hardware_profile` metadata) with automatic `evidence_tier`
+   downgrade on CLI overrides.
 4. Per-method isolated execution over identical frozen simulation/test banks, preserving strict
    `NormalizedPosterior` vs `PosteriorSampler` capability separation and fail-closed GPU checks.
 """
@@ -475,8 +477,28 @@ class GpuMemoryMonitor:
         )
 
 
+GPU_SBI_PRESET_NAMES: tuple[str, ...] = (
+    "gpu_smoke",
+    "gpu_core",
+    "gpu_sealed",
+    "gpu_frontier_scale",
+)
+
+GPU_SBI_PRESET_ALIASES: dict[str, str] = {
+    "gpu_core_5090": "gpu_core",
+    "gpu_sealed_5090": "gpu_sealed",
+}
+
+
 def build_gpu_sbi_preset(name: str) -> GpuSbiPreset:
-    """Return a locked GPU SBI benchmark preset (`gpu_smoke`, `gpu_core_5090`, `gpu_sealed_5090`, `gpu_frontier_scale`)."""
+    """Return a locked hardware-neutral GPU SBI benchmark preset.
+
+    Canonical preset names are `gpu_smoke`, `gpu_core`, `gpu_sealed`, and
+    `gpu_frontier_scale`. Legacy `gpu_core_5090` and `gpu_sealed_5090` aliases
+    resolve to `gpu_core` and `gpu_sealed`, with the actual GPU recorded in
+    `hardware_profile` metadata.
+    """
+    canonical = GPU_SBI_PRESET_ALIASES.get(name, name)
     dev_by_id = {sf.family_id: sf for sf in build_prism_sbi_panel(split="dev")}
     frontier_by_id = {
         sf.family_id: sf
@@ -485,7 +507,7 @@ def build_gpu_sbi_preset(name: str) -> GpuSbiPreset:
     nested_task = make_nested_hierarchical_normal_structured()
     xor_task = make_discrete_xor_interaction_structured()
 
-    if name == "gpu_smoke":
+    if canonical == "gpu_smoke":
         return GpuSbiPreset(
             name="gpu_smoke",
             evidence_tier="fast_dev",
@@ -497,9 +519,9 @@ def build_gpu_sbi_preset(name: str) -> GpuSbiPreset:
             seeds=1,
             description="Fast 2-task GPU lane sanity check (slcp + ddm_varn at N=2k).",
         )
-    if name == "gpu_core_5090":
+    if canonical == "gpu_core":
         return GpuSbiPreset(
-            name="gpu_core_5090",
+            name="gpu_core",
             evidence_tier="dev_regression",
             families=(
                 dev_by_id["ddm_varn"],
@@ -517,9 +539,9 @@ def build_gpu_sbi_preset(name: str) -> GpuSbiPreset:
             seeds=3,
             description="High-budget (10k-50k) GPU core comparison across signature set, multimodal, hierarchical, and spectral tasks.",
         )
-    if name == "gpu_sealed_5090":
+    if canonical == "gpu_sealed":
         return GpuSbiPreset(
-            name="gpu_sealed_5090",
+            name="gpu_sealed",
             evidence_tier="sealed_promotion",
             families=tuple(build_prism_sbi_panel(split="holdout")),
             budgets=(10000, 20000, 50000),
@@ -529,7 +551,7 @@ def build_gpu_sbi_preset(name: str) -> GpuSbiPreset:
             seeds=3,
             description="Sealed holdout GPU promotion panel (5 holdout families, N=10k-50k, 3 seeds).",
         )
-    if name == "gpu_frontier_scale":
+    if canonical == "gpu_frontier_scale":
         return GpuSbiPreset(
             name="gpu_frontier_scale",
             evidence_tier="scale_stress",
@@ -549,7 +571,7 @@ def build_gpu_sbi_preset(name: str) -> GpuSbiPreset:
         )
     raise ValueError(
         f"unknown GPU SBI preset {name!r}; expected one of: "
-        "gpu_smoke, gpu_core_5090, gpu_sealed_5090, gpu_frontier_scale"
+        f"{', '.join(GPU_SBI_PRESET_NAMES)}"
     )
 
 
@@ -761,6 +783,7 @@ def run_gpu_sbi_benchmark(
     return {
         "schema_version": "prism.sbi_gpu_lane.v1",
         "preset": preset.name,
+        "hardware_profile": env.hardware_profile,
         "evidence_tier": evidence_tier,
         "preset_overridden": overridden,
         "environment": env.to_dict(),

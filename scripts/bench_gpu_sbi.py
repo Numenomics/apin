@@ -36,6 +36,8 @@ if __name__ == "__main__":
         pin_sbi_threads(_pre_t, set_xla=True, set_torch=False, enforce_affinity=False)
 
 from apin_eval.sbi_gpu_lane import (
+    GPU_SBI_PRESET_ALIASES,
+    GPU_SBI_PRESET_NAMES,
     build_gpu_sbi_methods,
     build_gpu_sbi_preset,
     probe_gpu_sbi_environment,
@@ -57,9 +59,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--preset",
-        choices=("gpu_smoke", "gpu_core_5090", "gpu_sealed_5090", "gpu_frontier_scale"),
+        choices=(*GPU_SBI_PRESET_NAMES, *GPU_SBI_PRESET_ALIASES),
         default="gpu_smoke",
-        help="Locked GPU SBI benchmark preset",
+        help=(
+            "Locked hardware-neutral GPU SBI benchmark preset "
+            f"({', '.join(GPU_SBI_PRESET_NAMES)}; legacy *_5090 aliases accepted)"
+        ),
     )
     parser.add_argument(
         "--methods",
