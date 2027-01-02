@@ -1212,6 +1212,271 @@ def make_gaussian_linear_uniform_structured() -> StructuredFamily:
     )
 
 
+def make_hodgkin_huxley_7d_structured() -> StructuredFamily:
+    """Canonical 7-parameter single-compartment Hodgkin-Huxley neuroscience simulator.
+
+    Parameters (`theta_dim = 7`, uniform box prior matching Pospischil et al. 2008 / sbi / Simformer):
+      0. `g_Na` in `[0.5, 80.0]` mS/cm^2
+      1. `g_K` in `[1e-4, 15.0]` mS/cm^2
+      2. `g_M` in `[1e-4, 0.6]` mS/cm^2
+      3. `g_leak` in `[1e-4, 0.6]` mS/cm^2
+      4. `E_leak` in `[-100.0, -35.0]` mV
+      5. `V_T` in `[-90.0, -40.0]` mV
+      6. `tau_max` in `[50.0, 3000.0]` ms
+
+    Integrates the HH voltage + `(m, h, n, p)` gating ODEs over `t in [0, 120] ms` (`dt = 0.05 ms`,
+    step-current stimulus `[10, 110] ms`) using Rush-Larsen exponential updates for gating variables
+    and semi-implicit exponential stepping for membrane voltage, returning 7 canonical summary stats:
+    `[spike_count, rest_mean, rest_std, stim_mean, stim_std, stim_skew, stim_kurt_excess]`.
+    """
+    bounds = (
+        ParamBound("bounded", 0.5, 80.0),
+        ParamBound("bounded", 1e-4, 15.0),
+        ParamBound("bounded", 1e-4, 0.6),
+        ParamBound("bounded", 1e-4, 0.6),
+        ParamBound("bounded", -100.0, -35.0),
+        ParamBound("bounded", -90.0, -40.0),
+        ParamBound("bounded", 50.0, 3000.0),
+    )
+    lo = np.array([b.lo for b in bounds], dtype=np.float64)
+    hi = np.array([b.hi for b in bounds], dtype=np.float64)
+    log_prior_const = float(-np.sum(np.log(hi - lo)))
+
+    dt = 0.05
+    n_steps = 2400  # 120 ms
+    stim_start = 200  # 10 ms
+    stim_end = 2200  # 110 ms
+    i_stim = 1.5  # uA/cm^2 step current
+    sigma_v = 0.25  # mV / sqrt(ms)
+    sqrt_dt = math.sqrt(dt)
+    e_na = 53.0
+    e_k = -107.0
+
+    def _efun(z: np.ndarray) -> np.ndarray:
+        """Numerically stable `z / (exp(z) - 1)` avoiding 0/0 cancellation near `z = 0`."""
+        zc = np.clip(z, -50.0, 50.0)
+        small = np.abs(zc) < 1e-5
+        safe = np.where(small, 1.0, zc)
+        return np.where(small, 1.0 - 0.5 * zc + (zc * zc) / 12.0, safe / np.expm1(safe))
+
+    def prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return rng.uniform(lo, hi, size=(int(n), 7))
+
+    def log_prior(t: np.ndarray) -> float:
+        arr = np.asarray(t, dtype=np.float64)
+        if arr.shape != (7,) or not np.all((arr > lo) & (arr < hi)):
+            return -math.inf
+        return log_prior_const
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        raw = np.asarray(theta, dtype=np.float64)
+        single = raw.ndim == 1
+        arr = np.atleast_2d(raw)
+        if arr.shape[1] != 7:
+            raise ValueError(f"hodgkin_huxley_7d expects theta width 7, got {arr.shape[1]}")
+        b = arr.shape[0]
+        g_na = arr[:, 0]
+        g_k = arr[:, 1]
+        g_m = arr[:, 2]
+        g_l = arr[:, 3]
+        e_l = arr[:, 4]
+        v_t = arr[:, 5]
+        tau_max = np.maximum(arr[:, 6], 1.0)
+
+        v = np.full(b, -70.0, dtype=np.float64)
+        # Initialize gates at steady state for V = -70 mV
+        dv0 = v - v_t
+        am0 = 0.32 * 4.0 * _efun((13.0 - dv0) / 4.0)
+        bm0 = 0.28 * 5.0 * _efun((dv0 - 40.0) / 5.0)
+        ah0 = 0.128 * np.exp(np.clip((17.0 - dv0) / 18.0, -50.0, 50.0))
+        bh0 = 4.0 / (1.0 + np.exp(np.clip((40.0 - dv0) / 5.0, -50.0, 50.0)))
+        an0 = 0.032 * 5.0 * _efun((15.0 - dv0) / 5.0)
+        bn0 = 0.5 * np.exp(np.clip((10.0 - dv0) / 40.0, -50.0, 50.0))
+        m = am0 / np.maximum(am0 + bm0, 1e-12)
+        h = ah0 / np.maximum(ah0 + bh0, 1e-12)
+        n_gate = an0 / np.maximum(an0 + bn0, 1e-12)
+        p_gate = 1.0 / (1.0 + np.exp(np.clip(-(v + 35.0) / 10.0, -50.0, 50.0)))
+
+        # Online moment accumulators (rest [0, stim_start) and stimulus [stim_start, stim_end))
+        rest_sum = np.zeros(b, dtype=np.float64)
+        rest_sq = np.zeros(b, dtype=np.float64)
+        stim_sum = np.zeros(b, dtype=np.float64)
+        stim_sq = np.zeros(b, dtype=np.float64)
+        stim_cu = np.zeros(b, dtype=np.float64)
+        stim_qu = np.zeros(b, dtype=np.float64)
+        spikes = np.zeros(b, dtype=np.float64)
+        prev_above = np.zeros(b, dtype=bool)
+        noise = rng.standard_normal((n_steps, b)) * (sigma_v * sqrt_dt)
+
+        for step in range(n_steps):
+            dv = v - v_t
+            am = 0.32 * 4.0 * _efun((13.0 - dv) / 4.0)
+            bm = 0.28 * 5.0 * _efun((dv - 40.0) / 5.0)
+            ah = 0.128 * np.exp(np.clip((17.0 - dv) / 18.0, -50.0, 50.0))
+            bh = 4.0 / (1.0 + np.exp(np.clip((40.0 - dv) / 5.0, -50.0, 50.0)))
+            an = 0.032 * 5.0 * _efun((15.0 - dv) / 5.0)
+            bn = 0.5 * np.exp(np.clip((10.0 - dv) / 40.0, -50.0, 50.0))
+            p_inf = 1.0 / (1.0 + np.exp(np.clip(-(v + 35.0) / 10.0, -50.0, 50.0)))
+            tau_p = tau_max / (
+                3.3 * np.exp(np.clip((v + 35.0) / 20.0, -50.0, 50.0))
+                + np.exp(np.clip(-(v + 35.0) / 20.0, -50.0, 50.0))
+            )
+
+            # Unconditionally stable Rush-Larsen exponential updates
+            rm = np.maximum(am + bm, 1e-12)
+            rh = np.maximum(ah + bh, 1e-12)
+            rn = np.maximum(an + bn, 1e-12)
+            m = (am / rm) + (m - am / rm) * np.exp(-dt * rm)
+            h = (ah / rh) + (h - ah / rh) * np.exp(-dt * rh)
+            n_gate = (an / rn) + (n_gate - an / rn) * np.exp(-dt * rn)
+            p_gate = p_inf + (p_gate - p_inf) * np.exp(-dt / np.maximum(tau_p, 1e-6))
+
+            # Semi-implicit exponential voltage step
+            gna_eff = g_na * (m * m * m) * h
+            gk_eff = g_k * (n_gate * n_gate * n_gate * n_gate) + g_m * p_gate
+            g_tot = np.maximum(gna_eff + gk_eff + g_l, 1e-9)
+            i_ext = i_stim if (stim_start <= step < stim_end) else 0.0
+            v_inf = (gna_eff * e_na + gk_eff * e_k + g_l * e_l + i_ext) / g_tot
+            v = v_inf + (v - v_inf) * np.exp(-dt * g_tot) + noise[step]
+            v = np.clip(v, -150.0, 100.0)
+
+            if step < stim_start:
+                rest_sum += v
+                rest_sq += v * v
+            elif step < stim_end:
+                above = v > -10.0
+                spikes += (above & ~prev_above).astype(np.float64)
+                prev_above = above
+                # Shift by -60 mV for numerical stability of 3rd/4th central moments
+                vs = v + 60.0
+                vs2 = vs * vs
+                stim_sum += vs
+                stim_sq += vs2
+                stim_cu += vs2 * vs
+                stim_qu += vs2 * vs2
+
+        n_rest = float(stim_start)
+        n_stim = float(stim_end - stim_start)
+        rest_mean = rest_sum / n_rest
+        rest_var = np.maximum(rest_sq / n_rest - rest_mean * rest_mean, 0.0)
+        rest_std = np.sqrt(rest_var)
+
+        stim_mu_s = stim_sum / n_stim
+        stim_mean = stim_mu_s - 60.0
+        m2 = np.maximum(stim_sq / n_stim - stim_mu_s * stim_mu_s, 0.0)
+        stim_std = np.sqrt(m2)
+        m3 = (stim_cu / n_stim) - 3.0 * stim_mu_s * (stim_sq / n_stim) + 2.0 * (stim_mu_s ** 3)
+        m4 = (
+            (stim_qu / n_stim)
+            - 4.0 * stim_mu_s * (stim_cu / n_stim)
+            + 6.0 * (stim_mu_s ** 2) * (stim_sq / n_stim)
+            - 3.0 * (stim_mu_s ** 4)
+        )
+        safe_sd = np.where(stim_std > 1e-4, stim_std, 1.0)
+        skew = np.where(stim_std > 1e-4, np.clip(m3 / (safe_sd ** 3), -20.0, 20.0), 0.0)
+        kurt = np.where(stim_std > 1e-4, np.clip(m4 / (safe_sd ** 4) - 3.0, -20.0, 50.0), 0.0)
+
+        out = np.column_stack([spikes, rest_mean, rest_std, stim_mean, stim_std, skew, kurt])
+        return out[0] if single else out
+
+    base = GenerativeFamily(
+        family_id="hodgkin_huxley_7d",
+        theta_dim=7,
+        obs_dim=7,
+        access="simulator",
+        sample_prior=prior,
+        simulate=simulate,
+        prior_log_density=log_prior,
+        description="Canonical 7-parameter single-compartment Hodgkin-Huxley neuroscience simulator.",
+    )
+    return StructuredFamily(
+        base=base,
+        param_bounds=bounds,
+        obs_kind="dense",
+        item_dim=7,
+        split="dev",
+        reference_posterior=None,
+        ref_tier="none",
+    )
+
+
+def hmm_chain_16d_joint_cov(
+    *, n_steps: int = 8, phi: float = 0.85, sigma_y: float = 0.45
+) -> np.ndarray:
+    """Return exact `(2*n_steps, 2*n_steps)` joint covariance of the linear-Gaussian HMM.
+
+    Latent AR(1) chain `x_0 ~ N(0, 1)`, `x_t = phi * x_{t-1} + sqrt(1 - phi^2) * eps_t`
+    (`t = 1..n_steps-1`) and emissions `y_t = x_t + sigma_y * eta_t` (`t = 0..n_steps-1`).
+    Joint vector is ordered `z = [x_0, ..., x_{T-1}, y_0, ..., y_{T-1}]`.
+    """
+    t = int(n_steps)
+    idx = np.arange(t)
+    sig_xx = float(phi) ** np.abs(idx[:, None] - idx[None, :])
+    sig_yy = sig_xx + (float(sigma_y) ** 2) * np.eye(t, dtype=np.float64)
+    return np.block([[sig_xx, sig_xx], [sig_xx, sig_yy]])
+
+
+def make_hmm_chain_16d_structured() -> StructuredFamily:
+    """16D linear-Gaussian HMM (`theta_dim = 8` latent AR(1) states, `obs_dim = 8` noisy emissions).
+
+    Exact analytical Kalman smoother / Gaussian Schur-complement reference posterior (`ref_tier="analytical"`),
+    and exact closed-form conditional Gaussian for arbitrary conditioning masks over all 16 joint variables.
+    """
+    t = 8
+    phi = 0.85
+    sigma_p = math.sqrt(1.0 - phi * phi)
+    sigma_y = 0.45
+    joint_cov = hmm_chain_16d_joint_cov(n_steps=t, phi=phi, sigma_y=sigma_y)
+    sig_xx = joint_cov[:t, :t]
+    sig_xy = joint_cov[:t, t:]
+    sig_yy = joint_cov[t:, t:]
+    # Exact Kalman smoother gain and conditional covariance via Cholesky solve
+    l_yy = np.linalg.cholesky(sig_yy)
+    # Solve sig_yy @ K^T = sig_yx  =>  K = sig_xy @ sig_yy^{-1}
+    k_gain = np.linalg.solve(l_yy.T, np.linalg.solve(l_yy, sig_xy.T)).T
+    post_cov = sig_xx - k_gain @ sig_xy.T
+    post_cov = 0.5 * (post_cov + post_cov.T)
+    post_chol = np.linalg.cholesky(post_cov)
+
+    def prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        n = int(n)
+        x = np.empty((n, t), dtype=np.float64)
+        x[:, 0] = rng.standard_normal(n)
+        eps = rng.standard_normal((n, t - 1)) * sigma_p
+        for step in range(1, t):
+            x[:, step] = phi * x[:, step - 1] + eps[:, step - 1]
+        return x
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        arr = np.asarray(theta, dtype=np.float64)
+        return arr + rng.normal(0.0, sigma_y, size=arr.shape)
+
+    def reference(y: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
+        y_vec = np.asarray(y, dtype=np.float64).reshape(t)
+        mean = k_gain @ y_vec
+        return mean[None, :] + rng.standard_normal((int(n), t)) @ post_chol.T
+
+    def log_prior(theta: np.ndarray) -> float:
+        x = np.asarray(theta, dtype=np.float64).reshape(t)
+        lp = float(norm.logpdf(x[0], 0.0, 1.0))
+        resid = x[1:] - phi * x[:-1]
+        lp += float(np.sum(norm.logpdf(resid, 0.0, sigma_p)))
+        return lp
+
+    return _unbounded_task(
+        "hmm_chain_16d",
+        t,
+        t,
+        prior,
+        simulate,
+        reference,
+        "16D linear-Gaussian HMM (8 latent AR(1) states + 8 emissions) with exact Kalman smoother reference.",
+        "dev",
+        log_prior=log_prior,
+        ref_tier="analytical",
+    )
+
+
 def make_bernoulli_glm_raw_structured():
     """sbibm stimulus and smooth filter precision, retaining all 100 binary trials."""
     stimulus = np.random.RandomState(42).randn(100).astype(np.float32)
@@ -1919,6 +2184,15 @@ def build_sbibm_parity_panel() -> tuple[StructuredFamily, ...]:
         dev_by_id["bernoulli_glm_raw"],
         hold_by_id["holdout_gaussian_mixture_2d"],
         dev_by_id["lotka_volterra_ts"],
+    )
+
+
+def build_sbi_field_parity_panel() -> tuple[StructuredFamily, ...]:
+    """Return expanded field-standard SBI tasks (`sbibm` + Hodgkin-Huxley 7D + 16D HMM chain)."""
+    return (
+        *build_sbibm_parity_panel(),
+        make_hodgkin_huxley_7d_structured(),
+        make_hmm_chain_16d_structured(),
     )
 
 
