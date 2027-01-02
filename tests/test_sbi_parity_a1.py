@@ -103,6 +103,13 @@ def test_ddm_varn_navarro_fuss_reference_recovers_parameters_and_respects_suppor
     lp_bad = _ddm_log_posterior_batch(np.array([[0.5, 1.2, 0.5, 0.2]]), cens_choices, cens_rts)
     assert lp_bad[0] == -math.inf
 
+    # Narrow feasible t0 interval (0.4999, 0.5) must use interval-relative init margins (never high < low)
+    narrow_y = np.array([[1.0, 5.4999], [-1.0, 0.85], [1.0, 1.15]], dtype=np.float64)
+    narrow_draws = sf.reference_posterior(narrow_y, 32, np.random.default_rng(19))
+    assert narrow_draws.shape == (32, 4)
+    assert np.all(np.isfinite(narrow_draws))
+    assert np.all((narrow_draws[:, 3] > 0.4999) & (narrow_draws[:, 3] < 0.5))
+
 
 def test_gaussian_linear_uniform_exact_truncated_normal_reference() -> None:
     sf = make_gaussian_linear_uniform_structured()
