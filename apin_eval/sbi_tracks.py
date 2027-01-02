@@ -1219,6 +1219,148 @@ def make_mc_ar1_vs_ar2() -> ModelComparisonTask:
     )
 
 
+def make_mc_sir_vs_seir() -> ModelComparisonTask:
+    """Mechanistic Track-E model comparison: deterministic SIR ODE (`M0`) vs SEIR ODE (`M1`).
+
+    Both models share the same 2D log-normal prior over `(beta, gamma)`:
+      `log beta ~ Normal(log(0.45), 0.35^2)`, `log gamma ~ Normal(log(0.14), 0.20^2)`,
+    with `M1` adding an exposed compartment (`sigma_E = 0.25 day^-1`, mean 4-day incubation).
+    Observations are 10 evenly spaced prevalence measurements `1000 * I(t_k)/N + Normal(0, 12^2)`
+    over `t in [0, 80]` (`I0 / N = 0.01`). Marginal likelihoods are evaluated via 64x64 2D
+    midpoint quadrature in prior `z`-space (`[-4.5, 4.5]^2`).
+    """
+    mu_b, sd_b = math.log(0.45), 0.35
+    mu_g, sd_g = math.log(0.14), 0.20
+    sigma_e = 0.25
+    obs_scale = 1000.0
+    obs_sd = 12.0
+    n_obs = 10
+    dt = 0.5
+    n_steps = 160  # t_max = 80 days
+    obs_steps = np.linspace(n_steps // n_obs, n_steps, n_obs, dtype=np.int64)
+    obs_map = {int(s): k for k, s in enumerate(obs_steps)}
+
+    def _ode_trajectories(beta: np.ndarray, gamma: np.ndarray, *, with_exposed: bool) -> np.ndarray:
+        b = np.asarray(beta, dtype=np.float64).reshape(-1)
+        g = np.asarray(gamma, dtype=np.float64).reshape(-1)
+        m = b.shape[0]
+        s = np.full(m, 0.99, dtype=np.float64)
+        e = np.zeros(m, dtype=np.float64)
+        inf = np.full(m, 0.01, dtype=np.float64)
+        out = np.empty((m, n_obs), dtype=np.float64)
+
+        def _deriv(sv: np.ndarray, ev: np.ndarray, iv: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            flow = b * sv * iv
+            if with_exposed:
+                inc = sigma_e * ev
+                return -flow, flow - inc, inc - g * iv
+            return -flow, np.zeros_like(ev), flow - g * iv
+
+        for step in range(1, n_steps + 1):
+            ds1, de1, di1 = _deriv(s, e, inf)
+            ds2, de2, di2 = _deriv(
+                np.clip(s + 0.5 * dt * ds1, 0.0, 1.0),
+                np.clip(e + 0.5 * dt * de1, 0.0, 1.0),
+                np.clip(inf + 0.5 * dt * di1, 0.0, 1.0),
+            )
+            ds3, de3, di3 = _deriv(
+                np.clip(s + 0.5 * dt * ds2, 0.0, 1.0),
+                np.clip(e + 0.5 * dt * de2, 0.0, 1.0),
+                np.clip(inf + 0.5 * dt * di2, 0.0, 1.0),
+            )
+            ds4, de4, di4 = _deriv(
+                np.clip(s + dt * ds3, 0.0, 1.0),
+                np.clip(e + dt * de3, 0.0, 1.0),
+                np.clip(inf + dt * di3, 0.0, 1.0),
+            )
+            s = np.clip(s + (dt / 6.0) * (ds1 + 2.0 * ds2 + 2.0 * ds3 + ds4), 0.0, 1.0)
+            e = np.clip(e + (dt / 6.0) * (de1 + 2.0 * de2 + 2.0 * de3 + de4), 0.0, 1.0)
+            inf = np.clip(inf + (dt / 6.0) * (di1 + 2.0 * di2 + 2.0 * di3 + di4), 0.0, 1.0)
+            tot = np.maximum(s + e + inf, 1.0)
+            s, e, inf = s / tot, e / tot, inf / tot
+            col = obs_map.get(step)
+            if col is not None:
+                out[:, col] = obs_scale * inf
+        return out
+
+    # Precompute 64x64 coarse prior scan + local adaptive 49x49 zoomed Riemann refinement per obs
+    n_grid = 64
+    z_lim = 4.5
+    dz = (2.0 * z_lim) / n_grid
+    z_1d = -z_lim + (np.arange(n_grid, dtype=np.float64) + 0.5) * dz
+    Z0, Z1 = np.meshgrid(z_1d, z_1d, indexing="ij")
+    z0_f, z1_f = Z0.ravel(), Z1.ravel()
+    beta_g = np.exp(mu_b + sd_b * z0_f)
+    gamma_g = np.exp(mu_g + sd_g * z1_f)
+    # Exact 2D Gaussian Riemann cell measure log(dz^2 / (2*pi)) - 0.5 ||z||^2
+    log_cell_coarse = 2.0 * math.log(dz) - _LOG_2PI - 0.5 * (z0_f * z0_f + z1_f * z1_f)
+    traj_sir = _ode_trajectories(beta_g, gamma_g, with_exposed=False)
+    traj_seir = _ode_trajectories(beta_g, gamma_g, with_exposed=True)
+    c_lik = -0.5 * n_obs * math.log(2.0 * math.pi * obs_sd * obs_sd)
+    inv_2v = 0.5 / (obs_sd * obs_sd)
+
+    def _adaptive_log_evidence(y_vec: np.ndarray, traj_coarse: np.ndarray, *, with_exposed: bool) -> float:
+        d_c = traj_coarse - y_vec[None, :]
+        ll_c = c_lik - inv_2v * np.sum(d_c * d_c, axis=1)
+        log_post_c = log_cell_coarse + ll_c
+        log_z_coarse = float(logsumexp(log_post_c))
+        # Estimate local posterior box around coarse weights (or MAP if single-cell peaked)
+        w_c = np.exp(log_post_c - log_z_coarse)
+        m0 = float(np.sum(w_c * z0_f))
+        m1 = float(np.sum(w_c * z1_f))
+        s0 = max(math.sqrt(max(float(np.sum(w_c * (z0_f - m0) ** 2)), 0.0)), 0.75 * dz)
+        s1 = max(math.sqrt(max(float(np.sum(w_c * (z1_f - m1) ** 2)), 0.0)), 0.75 * dz)
+        # Zoom a fine 33x33 midpoint grid over [m - 5*s, m + 5*s] capped to [-5.5, 5.5]
+        lo0, hi0 = max(-5.5, m0 - 5.0 * s0), min(5.5, m0 + 5.0 * s0)
+        lo1, hi1 = max(-5.5, m1 - 5.0 * s1), min(5.5, m1 + 5.0 * s1)
+        n_fine = 33
+        dz0 = (hi0 - lo0) / n_fine
+        dz1 = (hi1 - lo1) / n_fine
+        zf0 = lo0 + (np.arange(n_fine, dtype=np.float64) + 0.5) * dz0
+        zf1 = lo1 + (np.arange(n_fine, dtype=np.float64) + 0.5) * dz1
+        ZF0, ZF1 = np.meshgrid(zf0, zf1, indexing="ij")
+        f0, f1 = ZF0.ravel(), ZF1.ravel()
+        traj_f = _ode_trajectories(
+            np.exp(mu_b + sd_b * f0), np.exp(mu_g + sd_g * f1), with_exposed=with_exposed
+        )
+        d_f = traj_f - y_vec[None, :]
+        ll_f = c_lik - inv_2v * np.sum(d_f * d_f, axis=1)
+        log_cell_f = math.log(dz0 * dz1) - _LOG_2PI - 0.5 * (f0 * f0 + f1 * f1)
+        log_z_in = float(logsumexp(log_cell_f + ll_f))
+        # Combine exact fine inner integral with coarse integral strictly outside the zoomed box
+        outside = (z0_f < lo0) | (z0_f > hi0) | (z1_f < lo1) | (z1_f > hi1)
+        if np.any(outside):
+            log_z_out = float(logsumexp(log_post_c[outside]))
+            return float(np.logaddexp(log_z_in, log_z_out))
+        return log_z_in
+
+    def simulate_model(model_idx: int, n: int, rng: np.random.Generator) -> np.ndarray:
+        n = int(n)
+        b_draw = np.exp(rng.normal(mu_b, sd_b, size=n))
+        g_draw = np.exp(rng.normal(mu_g, sd_g, size=n))
+        mu_y = _ode_trajectories(b_draw, g_draw, with_exposed=(int(model_idx) == 1))
+        return mu_y + rng.normal(0.0, obs_sd, size=mu_y.shape)
+
+    def exact_log_marginal_liks(ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        y = np.atleast_2d(np.asarray(ys, dtype=np.float64))
+        lm0 = np.empty(y.shape[0], dtype=np.float64)
+        lm1 = np.empty(y.shape[0], dtype=np.float64)
+        for i in range(y.shape[0]):
+            lm0[i] = _adaptive_log_evidence(y[i], traj_sir, with_exposed=False)
+            lm1[i] = _adaptive_log_evidence(y[i], traj_seir, with_exposed=True)
+        return lm0, lm1
+
+    return ModelComparisonTask(
+        task_id="mc_sir_vs_seir",
+        obs_dim=n_obs,
+        model_names=("sir", "seir"),
+        prior_prob_m1=0.5,
+        simulate_model=simulate_model,
+        exact_log_marginal_liks=exact_log_marginal_liks,
+        description="Mechanistic epidemiological model comparison: SIR vs SEIR ODE with adaptive 2D quadrature marginal likelihoods.",
+    )
+
+
 class PriorModelControl:
     """Negative control that always predicts the empirical training class prior `P(M1)`."""
 
@@ -2635,6 +2777,7 @@ __all__ = [
     "make_discrete_xor_interaction_structured",
     "make_mc_ar1_vs_ar2",
     "make_mc_gauss_vs_student_t",
+    "make_mc_sir_vs_seir",
     "make_nested_hierarchical_normal_structured",
     "measure_track6_deployment_telemetry",
     "run_track2_online_sim",

@@ -1459,6 +1459,362 @@ def make_hmm_chain_16d_structured() -> StructuredFamily:
     )
 
 
+def _simulate_sir_ode_fractions(
+    beta: np.ndarray,
+    gamma: np.ndarray,
+    *,
+    n_pop: float = 1_000_000.0,
+    i0: float = 1.0,
+    t_max: float = 160.0,
+    dt: float = 0.5,
+    n_obs_times: int = 10,
+) -> np.ndarray:
+    """Vectorized RK4 integration of deterministic SIR ODE returning `I(t_k)/N` at `n_obs_times` evenly spaced times."""
+    b_arr = np.asarray(beta, dtype=np.float64).reshape(-1)
+    g_arr = np.asarray(gamma, dtype=np.float64).reshape(-1)
+    n_batch = b_arr.shape[0]
+    n_steps = int(round(t_max / dt))
+    obs_steps = np.linspace(n_steps // n_obs_times, n_steps, n_obs_times, dtype=np.int64)
+    obs_map = {int(s): k for k, s in enumerate(obs_steps)}
+
+    s = np.full(n_batch, (n_pop - i0) / n_pop, dtype=np.float64)
+    inf = np.full(n_batch, i0 / n_pop, dtype=np.float64)
+    out = np.empty((n_batch, n_obs_times), dtype=np.float64)
+
+    def _deriv(sv: np.ndarray, iv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        si = b_arr * sv * iv
+        return -si, si - g_arr * iv
+
+    for step in range(1, n_steps + 1):
+        ds1, di1 = _deriv(s, inf)
+        s2 = np.clip(s + 0.5 * dt * ds1, 0.0, 1.0)
+        i2 = np.clip(inf + 0.5 * dt * di1, 0.0, 1.0)
+        ds2, di2 = _deriv(s2, i2)
+        s3 = np.clip(s + 0.5 * dt * ds2, 0.0, 1.0)
+        i3 = np.clip(inf + 0.5 * dt * di2, 0.0, 1.0)
+        ds3, di3 = _deriv(s3, i3)
+        s4 = np.clip(s + dt * ds3, 0.0, 1.0)
+        i4 = np.clip(inf + dt * di3, 0.0, 1.0)
+        ds4, di4 = _deriv(s4, i4)
+        s = np.clip(s + (dt / 6.0) * (ds1 + 2.0 * ds2 + 2.0 * ds3 + ds4), 0.0, 1.0)
+        inf = np.clip(inf + (dt / 6.0) * (di1 + 2.0 * di2 + 2.0 * di3 + di4), 0.0, 1.0)
+        # Preserve simplex S + I <= 1
+        tot = np.maximum(s + inf, 1.0)
+        s = s / tot
+        inf = inf / tot
+        col = obs_map.get(step)
+        if col is not None:
+            out[:, col] = inf
+    return out
+
+
+def make_bernoulli_glm_structured() -> StructuredFamily:
+    """Classic sbibm `bernoulli_glm` 10D exponential-family sufficient-statistic parity wrapper.
+
+    Uses the identical lagged-stimulus design matrix (`RandomState(42)`), smooth 2nd-order filter
+    prior precision, and MALA reference kernel as `bernoulli_glm_raw`, emitting the canonical 10D
+    sufficient statistic `s = X^T y` (`s[0] = sum(spikes)`, `s[1:] = X[:, 1:]^T spikes`).
+    """
+    stimulus = np.random.RandomState(42).randn(100).astype(np.float32)
+    design = np.ones((100, 10), dtype=np.float64)
+    for j in range(9):
+        design[:j, j + 1] = 0.0
+        design[j:, j + 1] = stimulus[: 100 - j]
+    diff = np.eye(9) - np.eye(9, k=-1)
+    filt = diff @ diff + np.diag(np.sqrt(np.arange(9) / 9))
+    precision = np.eye(10) * 0.5
+    precision[1:, 1:] = filt.T @ filt
+    chol = np.linalg.cholesky(np.linalg.inv(precision))
+
+    def prior(n, rng):
+        return rng.normal(size=(int(n), 10)) @ chol.T
+
+    def simulate(theta, rng):
+        arr = np.asarray(theta, dtype=np.float64)
+        single = arr.ndim == 1
+        th2 = np.atleast_2d(arr)
+        spikes = rng.binomial(1, expit(th2 @ design.T)).astype(np.float64)
+        suff = spikes @ design
+        return suff[0] if single else suff
+
+    def reference(y_suff, n, rng):
+        s_vec = np.asarray(y_suff, dtype=np.float64).reshape(10)
+        mode = np.zeros(10)
+        for _ in range(30):
+            p = expit(design @ mode)
+            h = precision + (design.T * (p * (1.0 - p))) @ design
+            step = np.linalg.solve(h, s_vec - design.T @ p - precision @ mode)
+            mode += step
+            if np.linalg.norm(step) < 1e-8:
+                break
+        p_final = expit(design @ mode)
+        h = precision + (design.T * (p_final * (1.0 - p_final))) @ design
+        L = np.linalg.cholesky(np.linalg.inv(h))
+
+        def target(z):
+            theta = mode + z @ L.T
+            eta = theta @ design.T
+            lp = theta @ s_vec - np.logaddexp(0.0, eta).sum(1) - 0.5 * ((theta @ precision) * theta).sum(1)
+            grad = (s_vec[None, :] - expit(eta) @ design - theta @ precision) @ L
+            return lp, z + 0.5 * 0.7**2 * grad
+
+        z = rng.normal(size=(int(n), 10))
+        lp, mu = target(z)
+        for _ in range(96):
+            prop = mu + 0.7 * rng.normal(size=z.shape)
+            val, back = target(prop)
+            ratio = val - lp + (((prop - mu) ** 2 - (z - back) ** 2).sum(1)) / (2.0 * 0.7**2)
+            ok = np.log(rng.random(int(n))) < ratio
+            z[ok], lp[ok], mu[ok] = prop[ok], val[ok], back[ok]
+        return mode + z @ L.T
+
+    return _unbounded_task(
+        "bernoulli_glm",
+        10,
+        10,
+        prior,
+        simulate,
+        reference,
+        "Classic sbibm Bernoulli GLM with canonical 10D sufficient statistics s = X^T y.",
+        log_prior=lambda t: float(
+            -5.0 * math.log(2.0 * math.pi) - np.log(chol.diagonal()).sum() - 0.5 * t @ precision @ t
+        ),
+        ref_tier="numerical",
+    )
+
+
+def make_sbibm_sir_ode_structured() -> StructuredFamily:
+    """Classic sbibm deterministic SIR ODE (`N=1e6, I0=1`, 10 Binomial count observations) with 2D grid ref."""
+    from scipy.special import gammaln as _gammaln
+
+    mu_b, sd_b = math.log(0.4), 0.5
+    mu_g, sd_g = math.log(0.125), 0.2
+    n_trials = 1000
+    bounds = (ParamBound("lower", lo=0.0), ParamBound("lower", lo=0.0))
+
+    def prior(n, rng):
+        n = int(n)
+        return np.column_stack(
+            [
+                np.exp(rng.normal(mu_b, sd_b, size=n)),
+                np.exp(rng.normal(mu_g, sd_g, size=n)),
+            ]
+        )
+
+    def log_prior(t):
+        arr = np.asarray(t, dtype=np.float64)
+        if arr.shape != (2,) or arr[0] <= 0.0 or arr[1] <= 0.0:
+            return -math.inf
+        lb, lg = math.log(float(arr[0])), math.log(float(arr[1]))
+        return float(
+            norm.logpdf(lb, mu_b, sd_b) - lb + norm.logpdf(lg, mu_g, sd_g) - lg
+        )
+
+    def simulate(theta, rng):
+        raw = np.asarray(theta, dtype=np.float64)
+        single = raw.ndim == 1
+        arr = np.atleast_2d(raw)
+        probs = np.clip(_simulate_sir_ode_fractions(arr[:, 0], arr[:, 1]), 0.0, 1.0)
+        counts = rng.binomial(n_trials, probs).astype(np.float64)
+        return counts[0] if single else counts
+
+    # Stage 1 precomputed 75x75 coarse prior grid -> Stage 2 local Laplace mode + 2x2 Hessian ->
+    # Stage 3 rotated 65x65 principal-axis grid in whitened coordinates u in [-6, 6]^2 (>5 pts/SD)
+    zb_coarse = np.linspace(-4.0, 4.0, 75)
+    zg_coarse = np.linspace(-4.0, 4.0, 75)
+    ZB_c, ZG_c = np.meshgrid(zb_coarse, zg_coarse, indexing="ij")
+    zb_c_flat = ZB_c.ravel()
+    zg_c_flat = ZG_c.ravel()
+    lb_c = mu_b + sd_b * zb_c_flat
+    lg_c = mu_g + sd_g * zg_c_flat
+    probs_c = np.clip(_simulate_sir_ode_fractions(np.exp(lb_c), np.exp(lg_c)), 1e-12, 1.0 - 1e-12)
+    lp_prior_c = -0.5 * (zb_c_flat * zb_c_flat + zg_c_flat * zg_c_flat)
+
+    def _sir_ll(probs: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.sum(
+            _gammaln(n_trials + 1.0)
+            - _gammaln(y + 1.0)
+            - _gammaln(n_trials - y + 1.0)
+            + y[None, :] * np.log(probs)
+            + (n_trials - y)[None, :] * np.log1p(-probs),
+            axis=1,
+        )
+
+    def _eval_lp_z(z_pts: np.ndarray, y: np.ndarray) -> np.ndarray:
+        zb = z_pts[:, 0]
+        zg = z_pts[:, 1]
+        probs = np.clip(
+            _simulate_sir_ode_fractions(np.exp(mu_b + sd_b * zb), np.exp(mu_g + sd_g * zg)),
+            1e-12,
+            1.0 - 1e-12,
+        )
+        return -0.5 * (zb * zb + zg * zg) + _sir_ll(probs, y)
+
+    def reference(y_obs, n, rng):
+        from scipy.optimize import minimize as _minimize
+
+        y = np.asarray(y_obs, dtype=np.float64).reshape(10)
+        lp_c = lp_prior_c + _sir_ll(probs_c, y)
+        best_idx = int(np.argmax(lp_c))
+        z_init = np.array([zb_c_flat[best_idx], zg_c_flat[best_idx]], dtype=np.float64)
+
+        # Stage 2: local mode refinement + finite-difference 2x2 negative Hessian in z-space
+        opt = _minimize(
+            lambda z_v: float(-_eval_lp_z(np.asarray(z_v, dtype=np.float64).reshape(1, 2), y)[0]),
+            z_init,
+            method="Nelder-Mead",
+            options={"xatol": 1e-4, "fatol": 1e-5, "maxiter": 80},
+        )
+        z_hat = np.clip(np.asarray(opt.x, dtype=np.float64), -5.0, 5.0)
+        eps = 2e-3
+        stencil = np.array(
+            [
+                z_hat,
+                z_hat + [eps, 0.0],
+                z_hat + [-eps, 0.0],
+                z_hat + [0.0, eps],
+                z_hat + [0.0, -eps],
+                z_hat + [eps, eps],
+                z_hat + [eps, -eps],
+                z_hat + [-eps, eps],
+                z_hat + [-eps, -eps],
+            ],
+            dtype=np.float64,
+        )
+        f = _eval_lp_z(stencil, y)
+        h00 = -(f[1] - 2.0 * f[0] + f[2]) / (eps * eps)
+        h11 = -(f[3] - 2.0 * f[0] + f[4]) / (eps * eps)
+        h01 = -(f[5] - f[6] - f[7] + f[8]) / (4.0 * eps * eps)
+        hess = np.array([[h00, h01], [h01, h11]], dtype=np.float64)
+        eigvals, eigvecs = np.linalg.eigh(hess)
+        # Ensure strictly positive-definite local metric (floor curvature at prior precision 1.0)
+        eigvals_pd = np.maximum(eigvals, 1.0)
+        cov_z = (eigvecs * (1.0 / eigvals_pd)) @ eigvecs.T
+        cov_z = 0.5 * (cov_z + cov_z.T)
+        l_z = np.linalg.cholesky(cov_z)
+
+        # Stage 3: 65x65 rotated grid in whitened local coordinates u in [-6, 6]^2 (du = 0.1875 -> 5.3 pts/SD)
+        u_1d = np.linspace(-6.0, 6.0, 65)
+        du = float(u_1d[1] - u_1d[0])
+        U0, U1 = np.meshgrid(u_1d, u_1d, indexing="ij")
+        u_grid = np.column_stack([U0.ravel(), U1.ravel()])
+        z_grid = z_hat[None, :] + u_grid @ l_z.T
+        # Constant Jacobian |det l_z| cancels in normalized weights
+        lp_f = _eval_lp_z(z_grid, y)
+        w_f = np.exp(lp_f - float(logsumexp(lp_f)))
+        w_f /= float(np.sum(w_f))
+
+        u0 = rng.random() / int(n)
+        positions = u0 + np.arange(int(n), dtype=np.float64) / int(n)
+        cdf = np.cumsum(w_f)
+        cdf[-1] = 1.0
+        idx = np.clip(np.searchsorted(cdf, positions), 0, u_grid.shape[0] - 1)
+        rng.shuffle(idx)
+        # Uniform jitter within each rotated u-cell mapped back through l_z
+        u_jitter = u_grid[idx] + (rng.random((int(n), 2)) - 0.5) * du
+        z_draws = z_hat[None, :] + u_jitter @ l_z.T
+        return np.column_stack(
+            [np.exp(mu_b + sd_b * z_draws[:, 0]), np.exp(mu_g + sd_g * z_draws[:, 1])]
+        )
+
+    base = GenerativeFamily(
+        family_id="sbibm_sir_ode",
+        theta_dim=2,
+        obs_dim=10,
+        access="simulator",
+        sample_prior=prior,
+        simulate=simulate,
+        prior_log_density=log_prior,
+        description="Classic sbibm deterministic SIR ODE (N=1e6, I0=1) with 10 Binomial count observations.",
+    )
+    return StructuredFamily(
+        base=base,
+        param_bounds=bounds,
+        obs_kind="dense",
+        item_dim=10,
+        split="dev",
+        reference_posterior=reference,
+        ref_tier="numerical",
+    )
+
+
+def make_gw_chirp_lowsnr_structured() -> StructuredFamily:
+    """Compact low-SNR gravitational-wave inspiral chirp waveform task (`theta_dim=4, obs_dim=64`, `sequence_1d`).
+
+    Parameters (uniform box prior):
+      0. `chirp_mass` `M_c in [10.0, 40.0]`
+      1. `t_c in [0.65, 0.85]` (coalescence time inside `[0, 1]`)
+      2. `phi_c in [0.0, 2*pi]` (coalescence phase)
+      3. `log_amp in [-0.7, 0.7]` (log signal amplitude)
+
+    Evaluates a Newtonian inspiral chirp `h(t; theta)` with smooth merger cutoff on 64 uniform
+    time samples plus additive white Gaussian detector noise (`sigma = 1.6`, matched-filter SNR ~3-6).
+    Note: `phi_c` uses a box `[0, 2*pi]` representation and `ref_tier="none"` (evaluated via SBC/TARP/predictive checks).
+    """
+    bounds = (
+        ParamBound("bounded", 10.0, 40.0),
+        ParamBound("bounded", 0.65, 0.85),
+        ParamBound("bounded", 0.0, 2.0 * math.pi),
+        ParamBound("bounded", -0.7, 0.7),
+    )
+    lo = np.array([b.lo for b in bounds], dtype=np.float64)
+    hi = np.array([b.hi for b in bounds], dtype=np.float64)
+    log_prior_const = float(-np.sum(np.log(hi - lo)))
+    t_grid = np.linspace(0.0, 1.0, 64, dtype=np.float64)
+    noise_sd = 1.6
+
+    def prior(n, rng):
+        return rng.uniform(lo, hi, size=(int(n), 4))
+
+    def log_prior(t):
+        arr = np.asarray(t, dtype=np.float64)
+        if arr.shape != (4,) or not np.all((arr > lo) & (arr < hi)):
+            return -math.inf
+        return log_prior_const
+
+    def _waveform(th2: np.ndarray) -> np.ndarray:
+        mc = th2[:, 0:1] / 25.0  # normalized chirp mass
+        tc = th2[:, 1:2]
+        phi_c = th2[:, 2:3]
+        amp = np.exp(th2[:, 3:4])
+        tau = np.maximum(tc - t_grid[None, :], 0.0)
+        active = tau > 1e-4
+        tau_safe = np.where(active, tau, 1.0)
+        # Smooth merger taper over the final 0.04 time units before t_c
+        taper = np.where(active, np.minimum(tau_safe / 0.04, 1.0), 0.0)
+        taper = 0.5 * (1.0 - np.cos(math.pi * taper))
+        env = amp * taper * np.power(tau_safe + 0.05, -0.25)
+        phase = phi_c - 18.0 * np.power(mc, -5.0 / 8.0) * np.power(tau_safe, 5.0 / 8.0)
+        return np.where(active, env * np.cos(phase), 0.0)
+
+    def simulate(theta, rng):
+        raw = np.asarray(theta, dtype=np.float64)
+        single = raw.ndim == 1
+        th2 = np.atleast_2d(raw)
+        y = _waveform(th2) + rng.normal(0.0, noise_sd, size=(th2.shape[0], 64))
+        return y[0] if single else y
+
+    base = GenerativeFamily(
+        family_id="gw_chirp_lowsnr",
+        theta_dim=4,
+        obs_dim=64,
+        access="simulator",
+        sample_prior=prior,
+        simulate=simulate,
+        prior_log_density=log_prior,
+        description="Compact low-SNR gravitational-wave inspiral chirp waveform (4D params, 64-sample sequence).",
+    )
+    return StructuredFamily(
+        base=base,
+        param_bounds=bounds,
+        obs_kind="sequence_1d",
+        item_dim=1,
+        split="dev",
+        reference_posterior=None,
+        ref_tier="none",
+    )
+
+
 def make_bernoulli_glm_raw_structured():
     """sbibm stimulus and smooth filter precision, retaining all 100 binary trials."""
     stimulus = np.random.RandomState(42).randn(100).astype(np.float32)
@@ -2170,11 +2526,14 @@ def build_sbibm_parity_panel() -> tuple[StructuredFamily, ...]:
 
 
 def build_sbi_field_parity_panel() -> tuple[StructuredFamily, ...]:
-    """Return expanded field-standard SBI tasks (`sbibm` + Hodgkin-Huxley 7D + 16D HMM chain)."""
+    """Return expanded field-standard SBI v2 panel (`sbibm` + 5 Wave 2/3 tasks: `bernoulli_glm`, `sbibm_sir_ode`, `hodgkin_huxley_7d`, `hmm_chain_16d`, `gw_chirp_lowsnr`)."""
     return (
         *build_sbibm_parity_panel(),
+        make_bernoulli_glm_structured(),
+        make_sbibm_sir_ode_structured(),
         make_hodgkin_huxley_7d_structured(),
         make_hmm_chain_16d_structured(),
+        make_gw_chirp_lowsnr_structured(),
     )
 
 
@@ -2386,6 +2745,7 @@ class SharedTestBank:
     ref_posteriors: tuple[np.ndarray, ...]
     scenario: str = "in_distribution"
     family_id: str = ""
+    obs_mask: np.ndarray | None = None
 
 
 def build_shared_test_bank(
@@ -2405,6 +2765,7 @@ def build_shared_test_bank(
         y = sf.base.simulate(th, rng)
     if sf.variable_n_range:
         y = y.reshape(n_eval, -1, sf.item_dim)
+    obs_mask: np.ndarray | None = None
     if scenario == "contamination":
         if sf.obs_kind == "nested_set" and y.ndim == 3 and y.shape[-1] >= 2:
             # Preserve discrete group IDs in column 0; contaminate only observation value columns!
@@ -2414,12 +2775,59 @@ def build_shared_test_bank(
         else:
             mask = rng.random(y.shape) < 0.1
             y = y + mask * rng.standard_t(2, y.shape)
+    elif scenario == "missing_obs_mcar":
+        # Store explicit boolean `obs_mask` (`True=observed`, `False=missing`) and zero-impute
+        # masked values in `test_ys` so `_conditions` never conflates missing data with NaN padding.
+        y = y.copy()
+        obs_mask = np.ones(y.shape, dtype=bool)
+        if sf.obs_kind == "nested_set" and y.ndim == 3 and y.shape[-1] >= 2:
+            drop = rng.random(y[..., 1:].shape) < 0.25
+            for i in range(y.shape[0]):
+                if np.all(drop[i]):
+                    drop[i].ravel()[int(rng.integers(0, drop[i].size))] = False
+            obs_mask[..., 1:] = ~drop
+            y[..., 1:][drop] = 0.0
+        else:
+            drop = rng.random(y.shape) < 0.25
+            for i in range(y.shape[0]):
+                if np.all(drop[i]):
+                    drop[i].ravel()[int(rng.integers(0, drop[i].size))] = False
+            obs_mask = ~drop
+            y[drop] = 0.0
+        obs_mask = np.asarray(obs_mask, dtype=bool).copy()
+        obs_mask.setflags(write=False)
+    elif scenario == "missing_obs_block":
+        # Explicit contiguous 25% missing block in `obs_mask` with finite zero-imputation in `test_ys`
+        y = y.copy()
+        obs_mask = np.ones(y.shape, dtype=bool)
+        if y.ndim == 3:
+            n_seq = y.shape[1]
+            blk = max(1, min(n_seq - 1, n_seq // 4)) if n_seq > 1 else 0
+            for i in range(y.shape[0]):
+                if blk > 0:
+                    start = int(rng.integers(0, max(1, n_seq - blk + 1)))
+                    if sf.obs_kind == "nested_set" and y.shape[-1] >= 2:
+                        obs_mask[i, start : start + blk, 1:] = False
+                        y[i, start : start + blk, 1:] = 0.0
+                    else:
+                        obs_mask[i, start : start + blk, :] = False
+                        y[i, start : start + blk, :] = 0.0
+        else:
+            d_obs = y.shape[1]
+            blk = max(1, min(d_obs - 1, d_obs // 4)) if d_obs > 1 else 0
+            for i in range(y.shape[0]):
+                if blk > 0:
+                    start = int(rng.integers(0, max(1, d_obs - blk + 1)))
+                    obs_mask[i, start : start + blk] = False
+                    y[i, start : start + blk] = 0.0
+        obs_mask = np.asarray(obs_mask, dtype=bool).copy()
+        obs_mask.setflags(write=False)
     y = _freeze(y)
     # A clean reference would be invalid after changing the prior or noise law.
     refs = ()
     if scenario in ("in_distribution", "unseen_n_160") and sf.reference_posterior:
         refs = tuple(_freeze(sf.reference_posterior(row, n_draws, rng)) for row in y[: max(0, n_ref_cases)])
-    return SharedTestBank(th, y, refs, scenario, sf.family_id)
+    return SharedTestBank(th, y, refs, scenario, sf.family_id, obs_mask=obs_mask)
 
 
 class FrozenBankAbcBaseline:
@@ -3115,12 +3523,14 @@ def evaluate_robustness_panel(
     return evaluate_frozen_banks(sf, methods, bank, tests, n_draws, seed, on_error, on_result)[1]
 
 
-def build_robustness_test_banks(sf, n_eval, n_draws, n_ref_cases, seed):
+def build_robustness_test_banks(sf, n_eval, n_draws, n_ref_cases, seed, *, include_missing: bool = False):
     scenarios = ["contamination"]
     if sf.shifted_prior_sample:
         scenarios.append("prior_shift")
     if sf.variable_n_range:
         scenarios.append("unseen_n_160")
+    if include_missing:
+        scenarios.extend(["missing_obs_mcar", "missing_obs_block"])
     return tuple(build_shared_test_bank(sf, n_eval, n_draws, n_ref_cases, seed, s) for s in scenarios)
 
 
