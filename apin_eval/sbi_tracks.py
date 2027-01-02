@@ -164,28 +164,45 @@ def make_discrete_xor_interaction_structured() -> StructuredFamily:
     )
 
 
-def make_nested_hierarchical_normal_structured() -> StructuredFamily:
+def make_nested_hierarchical_normal_structured(
+    *,
+    default_n: int = 48,
+    n_min: int = 24,
+    n_max: int = 96,
+    min_groups: int = 4,
+    max_groups: int = 10,
+) -> StructuredFamily:
     """BayesFlow home-turf multilevel hierarchical model with variable `(J, N_j)` (`obs_kind="nested_set"`).
 
     Parameters (`theta_dim = 3`):
       - `mu ~ Normal(0, 1.5^2)` (population mean)
       - `log_tau ~ Normal(-0.3, 0.5^2)` (between-group log-SD)
       - `log_sigma ~ Normal(-0.5, 0.5^2)` (within-group log-SD)
-    Observations (`item_dim = 2`, `variable_n_range = (24, 96)`):
-      Variable `J in [4, 10]` groups with unequal group sizes `N_j >= 2` summing to `N`.
-      Each row is `[group_id / 9.0, x_{j,i}]`, compatible with both two-level hierarchical
-      encoders and set-based encoders (`SetTransformer`/`DeepSet`/SBI `PermutationInvariantEmbedding`).
+    Observations (`item_dim = 2`, default `variable_n_range = (24, 96)`):
+      Variable `J in [min_groups, max_groups]` groups with unequal group sizes `N_j >= 2` summing to `N`.
+      Each row is `[group_id / max(max_groups - 1, 1), x_{j,i}]`, compatible with both two-level
+      hierarchical encoders and set-based encoders (`SetTransformer`/`DeepSet`/SBI
+      `PermutationInvariantEmbedding`).
     Exact reference posterior:
       Analytically marginalizes group random effects `alpha_j` AND population mean `mu`,
       leaving an exact 2D posterior on `(log_tau, log_sigma)` + exact conditional Gaussian `mu`.
     """
     theta_dim = 3
     item_dim = 2
-    default_n = 48
+    default_n = int(default_n)
+    n_min = int(n_min)
+    n_max = int(n_max)
+    min_groups = max(int(min_groups), 2)
+    max_groups = max(int(max_groups), min_groups)
+    if n_min < 2 * min_groups or default_n < 2 * min_groups or n_max < n_min:
+        raise ValueError(
+            f"invalid nested hierarchical sizes: default_n={default_n}, n_min={n_min}, "
+            f"n_max={n_max}, min_groups={min_groups}, max_groups={max_groups}"
+        )
     mu_sd = 1.5
     lt_loc, lt_sd = -0.3, 0.5
     ls_loc, ls_sd = -0.5, 0.5
-    max_groups = 10
+    id_scale = float(max(max_groups - 1, 1))
 
     def sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
         n = int(n)
@@ -210,12 +227,12 @@ def make_nested_hierarchical_normal_structured() -> StructuredFamily:
         b = arr.shape[0]
         n = int(n)
         out = np.empty((b, n, item_dim), dtype=np.float64)
-        j_max = min(max_groups, max(4, n // 2))
+        j_hi = min(max_groups, max(min_groups, n // 2))
         for i in range(b):
             mu_i = float(arr[i, 0])
             tau_i = math.exp(float(arr[i, 1]))
             sig_i = math.exp(float(arr[i, 2]))
-            j_cnt = int(rng.integers(4, j_max + 1)) if j_max > 4 else 4
+            j_cnt = int(rng.integers(min_groups, j_hi + 1)) if j_hi > min_groups else min_groups
             # Guarantee >= 2 observations per group + random uneven allocation of remainder
             counts = np.full(j_cnt, 2, dtype=np.int64)
             rem = n - 2 * j_cnt
@@ -226,7 +243,7 @@ def make_nested_hierarchical_normal_structured() -> StructuredFamily:
             g_ids = np.repeat(np.arange(j_cnt, dtype=np.float64), counts)
             x_vals = rng.normal(np.repeat(alphas, counts), sig_i)
             perm = rng.permutation(n)
-            out[i, :, 0] = g_ids[perm] / float(max_groups - 1)
+            out[i, :, 0] = g_ids[perm] / id_scale
             out[i, :, 1] = x_vals[perm]
         return out[0] if theta.ndim == 1 else out
 
@@ -234,31 +251,19 @@ def make_nested_hierarchical_normal_structured() -> StructuredFamily:
         s = simulate_set(theta, default_n, rng)
         return s.reshape(*np.asarray(theta).shape[:-1], default_n * item_dim)
 
-    def reference_posterior(y_obs: np.ndarray, n_draws: int, rng: np.random.Generator) -> np.ndarray:
-        """Exact marginalized 2D-grid `(log_tau, log_sigma)` + exact conditional Gaussian `mu`."""
-        mat = np.asarray(y_obs, dtype=np.float64).reshape(-1, item_dim)
-        g_ids = np.round(mat[:, 0] * float(max_groups - 1)).astype(np.int64)
-        vals = mat[:, 1]
-        uniq = np.unique(g_ids)
-        ns = np.array([int(np.sum(g_ids == g)) for g in uniq], dtype=np.float64)
-        xbars = np.array([float(np.mean(vals[g_ids == g])) for g in uniq], dtype=np.float64)
-        sss = np.array([float(np.sum((vals[g_ids == g] - xbars[k]) ** 2)) for k, g in enumerate(uniq)], dtype=np.float64)
-        df_within = float(np.sum(ns - 1.0))
-        ss_within = float(np.sum(sss))
-
-        lt_grid = np.linspace(lt_loc - 4.5 * lt_sd, lt_loc + 4.5 * lt_sd, 121)
-        ls_grid = np.linspace(ls_loc - 4.5 * ls_sd, ls_loc + 4.5 * ls_sd, 121)
-        d_lt = float(lt_grid[1] - lt_grid[0])
-        d_ls = float(ls_grid[1] - ls_grid[0])
+    def _eval_log_post_2d(
+        lt_grid: np.ndarray,
+        ls_grid: np.ndarray,
+        ns: np.ndarray,
+        xbars: np.ndarray,
+        df_within: float,
+        ss_within: float,
+    ) -> np.ndarray:
         LT, LS = np.meshgrid(lt_grid, ls_grid, indexing="ij")
-        tau2 = np.exp(2.0 * LT)[..., None]  # (81, 81, 1)
-        sig2 = np.exp(2.0 * LS)[..., None]  # (81, 81, 1)
-
-        # Within-group exact sufficient-statistic log-likelihood
+        tau2 = np.exp(2.0 * LT)[..., None]
+        sig2 = np.exp(2.0 * LS)[..., None]
         ll_within = -0.5 * df_within * (np.log(2.0 * math.pi) + 2.0 * LS) - 0.5 * ss_within * np.exp(-2.0 * LS)
-
-        # Between-group exact marginalization over `alpha_j` AND `mu ~ Normal(0, mu_sd^2)`
-        v_j = tau2 + sig2 / ns[None, None, :]  # (81, 81, J)
+        v_j = tau2 + sig2 / ns[None, None, :]
         inv_v = 1.0 / v_j
         prec_mu = (1.0 / (mu_sd * mu_sd)) + np.sum(inv_v, axis=-1)
         sum_x_inv_v = np.sum(xbars[None, None, :] * inv_v, axis=-1)
@@ -272,7 +277,45 @@ def make_nested_hierarchical_normal_structured() -> StructuredFamily:
             -0.5 * ((LT - lt_loc) / lt_sd) ** 2
             - 0.5 * ((LS - ls_loc) / ls_sd) ** 2
         )
-        log_post_2d = ll_within + ll_between + lp_prior_2d
+        return ll_within + ll_between + lp_prior_2d
+
+    def reference_posterior(y_obs: np.ndarray, n_draws: int, rng: np.random.Generator) -> np.ndarray:
+        """Two-stage adaptive-zoom 2D numerical grid `(log_tau, log_sigma)` + exact conditional Gaussian `mu`."""
+        mat = np.asarray(y_obs, dtype=np.float64).reshape(-1, item_dim)
+        g_ids = np.round(mat[:, 0] * id_scale).astype(np.int64)
+        vals = mat[:, 1]
+        uniq = np.unique(g_ids)
+        ns = np.array([int(np.sum(g_ids == g)) for g in uniq], dtype=np.float64)
+        xbars = np.array([float(np.mean(vals[g_ids == g])) for g in uniq], dtype=np.float64)
+        sss = np.array([float(np.sum((vals[g_ids == g] - xbars[k]) ** 2)) for k, g in enumerate(uniq)], dtype=np.float64)
+        df_within = float(np.sum(ns - 1.0))
+        ss_within = float(np.sum(sss))
+
+        # Stage 1: coarse prior scan to locate high-mass region even for tight J=500 posteriors
+        lt_coarse = np.linspace(lt_loc - 4.5 * lt_sd, lt_loc + 4.5 * lt_sd, 121)
+        ls_coarse = np.linspace(ls_loc - 4.5 * ls_sd, ls_loc + 4.5 * ls_sd, 121)
+        lp_c = _eval_log_post_2d(lt_coarse, ls_coarse, ns, xbars, df_within, ss_within)
+        w_c = np.exp(lp_c - float(logsumexp(lp_c)))
+        w_c /= np.sum(w_c)
+        w_lt = np.sum(w_c, axis=1)
+        w_ls = np.sum(w_c, axis=0)
+        lt_mean = float(np.sum(w_lt * lt_coarse))
+        ls_mean = float(np.sum(w_ls * ls_coarse))
+        lt_step_c = float(lt_coarse[1] - lt_coarse[0])
+        ls_step_c = float(ls_coarse[1] - ls_coarse[0])
+        lt_std = max(math.sqrt(max(float(np.sum(w_lt * (lt_coarse - lt_mean) ** 2)), 0.0)), 0.5 * lt_step_c)
+        ls_std = max(math.sqrt(max(float(np.sum(w_ls * (ls_coarse - ls_mean) ** 2)), 0.0)), 0.5 * ls_step_c)
+
+        # Stage 2: zoomed 121x121 grid spanning +/- 6 posterior SDs (step ~0.10 SD even at J=500)
+        lt_lo = max(lt_loc - 5.0 * lt_sd, lt_mean - 6.0 * lt_std)
+        lt_hi = min(lt_loc + 5.0 * lt_sd, lt_mean + 6.0 * lt_std)
+        ls_lo = max(ls_loc - 5.0 * ls_sd, ls_mean - 6.0 * ls_std)
+        ls_hi = min(ls_loc + 5.0 * ls_sd, ls_mean + 6.0 * ls_std)
+        lt_grid = np.linspace(lt_lo, lt_hi, 121)
+        ls_grid = np.linspace(ls_lo, ls_hi, 121)
+        d_lt = float(lt_grid[1] - lt_grid[0])
+        d_ls = float(ls_grid[1] - ls_grid[0])
+        log_post_2d = _eval_log_post_2d(lt_grid, ls_grid, ns, xbars, df_within, ss_within)
         flat_lp = log_post_2d.ravel()
         w = np.exp(flat_lp - float(logsumexp(flat_lp)))
         w /= np.sum(w)
@@ -282,7 +325,6 @@ def make_nested_hierarchical_normal_structured() -> StructuredFamily:
         i_lt, i_ls = np.unravel_index(idx, log_post_2d.shape)
         lt_s = lt_grid[i_lt] + rng.uniform(-0.5 * d_lt, 0.5 * d_lt, size=n_draws)
         ls_s = ls_grid[i_ls] + rng.uniform(-0.5 * d_ls, 0.5 * d_ls, size=n_draws)
-        # Recompute exact conditional Gaussian `mu | (lt_s, ls_s, x)` at jittered draws
         v_s = np.exp(2.0 * lt_s)[:, None] + np.exp(2.0 * ls_s)[:, None] / ns[None, :]
         inv_vs = 1.0 / v_s
         p_mu_s = (1.0 / (mu_sd * mu_sd)) + np.sum(inv_vs, axis=1)
@@ -307,9 +349,82 @@ def make_nested_hierarchical_normal_structured() -> StructuredFamily:
         obs_kind="nested_set",
         item_dim=item_dim,
         split="frontier",
-        variable_n_range=(24, 96),
+        variable_n_range=(n_min, n_max),
         simulate_set=simulate_set,
         reference_posterior=reference_posterior,
+        ref_tier="numerical",
+    )
+
+
+@dataclass(frozen=True)
+class CompositionalScalingSpec:
+    """Specification for multi-observation / multi-group compositional scaling benchmarks."""
+
+    family: StructuredFamily
+    n_obs_grid: tuple[int, ...]
+    axis_name: Literal["n_obs", "n_groups"]
+    description: str
+    simulate_at_scale: Callable[[np.ndarray, int, np.random.Generator], np.ndarray]
+
+
+def build_compositional_scaling_suite() -> tuple[CompositionalScalingSpec, ...]:
+    """Build the compositional `N_obs` and `J`-group scaling suite (including `exchangeable_normal_varn`)."""
+    from .prism_eval import make_ddm_varn_structured, make_exchangeable_normal_varn_structured
+
+    exch_fam = make_exchangeable_normal_varn_structured(default_n=25, n_min=1, n_max=100)
+    ddm_fam = make_ddm_varn_structured(default_n=48, n_min=10, n_max=96)
+    nested_max_j = 500
+    nested_fam = make_nested_hierarchical_normal_structured(
+        default_n=100, n_min=20, n_max=1500, min_groups=10, max_groups=nested_max_j
+    )
+
+    def simulate_exact_groups(
+        theta: np.ndarray, n_groups: int, rng: np.random.Generator
+    ) -> np.ndarray:
+        """Simulate exact `J = n_groups` distinct groups (3 obs/group) matching `nested_fam`."""
+        j_cnt = int(n_groups)
+        if j_cnt < 2 or j_cnt > nested_max_j:
+            raise ValueError(f"n_groups={j_cnt} outside supported range [2, {nested_max_j}]")
+        arr = np.atleast_2d(np.asarray(theta, dtype=np.float64))
+        b = arr.shape[0]
+        n_per = 3
+        n_tot = j_cnt * n_per
+        id_scale = float(nested_max_j - 1)
+        out = np.empty((b, n_tot, 2), dtype=np.float64)
+        g_base = np.repeat(np.arange(j_cnt, dtype=np.float64), n_per)
+        for i in range(b):
+            mu_i = float(arr[i, 0])
+            tau_i = math.exp(float(arr[i, 1]))
+            sig_i = math.exp(float(arr[i, 2]))
+            alphas = rng.normal(mu_i, tau_i, size=j_cnt)
+            x_vals = rng.normal(np.repeat(alphas, n_per), sig_i)
+            perm = rng.permutation(n_tot)
+            out[i, :, 0] = g_base[perm] / id_scale
+            out[i, :, 1] = x_vals[perm]
+        return out[0] if np.asarray(theta).ndim == 1 else out
+
+    return (
+        CompositionalScalingSpec(
+            family=exch_fam,
+            n_obs_grid=(1, 5, 10, 25, 50, 100),
+            axis_name="n_obs",
+            description="Exchangeable Normal(mu, sigma^2) compositional pooling across N_obs in {1..100} with numerical ref and prior shift.",
+            simulate_at_scale=exch_fam.simulate_set,
+        ),
+        CompositionalScalingSpec(
+            family=ddm_fam,
+            n_obs_grid=(10, 24, 48, 96),
+            axis_name="n_obs",
+            description="Drift diffusion compositional pooling across N_obs in {10..96} with approximate Navarro-Fuss reference posterior.",
+            simulate_at_scale=ddm_fam.simulate_set,
+        ),
+        CompositionalScalingSpec(
+            family=nested_fam,
+            n_obs_grid=(10, 25, 100, 500),
+            axis_name="n_groups",
+            description="Multilevel nested hierarchical Normal scaling across exact J in {10, 25, 100, 500} groups with two-stage adaptive numerical reference posterior.",
+            simulate_at_scale=simulate_exact_groups,
+        ),
     )
 
 
