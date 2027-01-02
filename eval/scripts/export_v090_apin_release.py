@@ -2,12 +2,13 @@
 """Deterministic schema-3 release exporter for Numenomics v0.9.0 (m0pad flat-2270 MHz 45-model suite).
 
 Builds ``eval/web/data/releases/v0.9.0.json`` plus its companion sidecars
-(``v0.9.0_cascade_versions.json``, ``v0.9.0_prism_sbi.json``, and
-``v0.9.0_pfn_ppd.json``) and verifies ``model_sources.json`` from the canonical
-``apin.run.v1`` v0.9.0 artifacts in ``flywheel/baselines/`` (7 Stan/BNN splits,
-32 models × 11 contenders, plus the 13-model ``v09_pymc_jax`` Cross-PPL split
-in the structured ``cross_ppl`` block) while keeping ``v0.8.1`` and all earlier
-releases untouched.
+(``v0.9.0_cascade_versions.json``, ``v0.9.0_prism_sbi.json``,
+``v0.9.0_pfn_ppd.json``, and ``v0.9.0_reactive_retry.json``) and verifies
+``model_sources.json`` from the canonical ``apin.run.v1`` v0.9.0 artifacts in
+``flywheel/baselines/`` (7 Stan/BNN splits, 32 models × 11 contenders, the
+13-model ``v09_pymc_jax`` Cross-PPL split in the structured ``cross_ppl`` block,
+and the 36-case / 141-pair / 564-cell Stage 4 ``reactive_retry`` companion
+bundle) while keeping ``v0.8.1`` and all earlier releases untouched.
 
 Pure Python standard library (safe under ``python3 -IS``).
 
@@ -20,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import statistics
@@ -47,6 +49,7 @@ MAX_BYTES = v05.MAX_BYTES
 MAX_SBI_BYTES = v05.MAX_SBI_BYTES
 MAX_PFN_BYTES = v05.MAX_PFN_BYTES
 MAX_CASCADE_VERSIONS_BYTES = v05.MAX_CASCADE_VERSIONS_BYTES
+MAX_REACTIVE_RETRY_BYTES = 750_000
 
 EVAL_ROOT = v05.EVAL_ROOT
 DEFAULT_APIN_DIR = v05.DEFAULT_APIN_DIR
@@ -56,7 +59,10 @@ DEFAULT_OUT = RELEASES_DIR / f"{REV}.json"
 PRISM_SBI_OUT_NAME = f"{REV}_prism_sbi.json"
 PFN_PPD_OUT_NAME = f"{REV}_pfn_ppd.json"
 CASCADE_VERSIONS_OUT_NAME = f"{REV}_cascade_versions.json"
+REACTIVE_RETRY_OUT_NAME = f"{REV}_reactive_retry.json"
 PREV_VERSIONS_FILE = RELEASES_DIR / "v0.8.1_cascade_versions.json"
+REACTIVE_RETRY_FILE = "sota_bakeoff_v090_reactive_retry.json"
+REACTIVE_RETRY_SCHEMA = "apin.reactive_retry_bundle.v1"
 
 V090_CPU_FILES: tuple[tuple[str, str], ...] = (
     ("v08_dev", "sota_bakeoff_v090_dev.json"),
@@ -94,6 +100,20 @@ METHODOLOGY_NOTE = (
     "(v08_posteriordb, v08_dev, v08_bnn, v09_pymc_jax); the remaining 4 splits (v08_orthogonal 3.13°C, "
     "v08_applied_v06 3.19°C, v08_applied 3.31°C, v08_posteriordb_holdout 5.19°C) exhibited benign "
     "load-induced 1-thread vs 4-thread package temperature deltas at locked 2270 MHz with 0 throttling."
+)
+REACTIVE_RETRY_METHODOLOGY_NOTE = (
+    "Stage 4 reactive practitioner retry companion (36/36 cases, 141 case-method pairs, 564/564 cells, "
+    "0 missing cells, 0 quarantined shards, 0 thermal throttle events) executed on m0pad under boost=0, "
+    "governor=performance, and flat 2270 MHz active sampling, published as a separate companion layer so "
+    "primary default-method v0.9.0 standings and historical paired denominators remain untouched. "
+    "14/36 cases passed the strict thermal/clock heuristic directly; 6 pre-reboot cases exhibited benign "
+    "cross-backend thermal dissipation deltas of 3.18–4.50°C at locked 2270 MHz (0.02%–0.57% clock spread, "
+    "0 throttling: pdb_diamonds 3.19°C, friends_hmm_regime 3.25°C, friends_ordinal_j5_k4 3.38°C, "
+    "pdb_lotka_volterra 3.88°C, exact_funnel_10d 4.06°C, pdb_stochastic_volatility 4.50°C); "
+    "post-reboot cases 19..36 ran with scaling_min_freq=1111720 causing idle compile-gap frequency dips "
+    "across 15 cases while active sampling remained locked at 2270 MHz with 0 throttling; and "
+    "pdb_bym2_offset_only (cmdstan_dense_e_retry) timed out at 600s on all 4 seeds without emitting a "
+    "standalone thermal audit file (0 throttling)."
 )
 
 # Canonical split/holdout sets inherited verbatim from v0.8.0 (single source of truth).
@@ -372,6 +392,10 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
         if penv.get("worker_sha256"):
             engine_meta["pfn_worker_sha256"] = penv["worker_sha256"]
 
+    has_reactive_retry = (apin_dir / REACTIVE_RETRY_FILE).is_file()
+    if has_reactive_retry:
+        load_v090_reactive_retry(apin_dir / REACTIVE_RETRY_FILE)
+
     release_seeds = max(detected_seeds) if detected_seeds else 4
     present = {m: sum(1 for t in targets if m in t["methods"]) for m in methods}
     rel_summary: dict[str, Any] = {}
@@ -410,6 +434,7 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
             "iid_sizes": v05.iid_sizes_for(release_n_draws),
             "n_rel": "Capped at the run length. seeds.n_rel is included when a cap applies.",
             "methodology_note": METHODOLOGY_NOTE,
+            **({"reactive_retry_note": REACTIVE_RETRY_METHODOLOGY_NOTE} if has_reactive_retry else {}),
             "sources": sources,
             "excluded": [],
             "method_canonical": raw_aliases,
@@ -434,6 +459,7 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
         **({"prism_sbi_file": PRISM_SBI_OUT_NAME} if has_prism_sbi else {}),
         **({"pfn_ppd_file": PFN_PPD_OUT_NAME} if has_pfn_ppd else {}),
         **({"cascade_versions_file": CASCADE_VERSIONS_OUT_NAME} if PREV_VERSIONS_FILE.is_file() else {}),
+        **({"reactive_retry_file": REACTIVE_RETRY_OUT_NAME} if has_reactive_retry else {}),
         "paper_evals": {
             "present": present,
             "rel_summary": rel_summary,
@@ -582,6 +608,438 @@ def build_cascade_versions(release_payload: dict[str, Any]) -> dict[str, Any] | 
     }
 
 
+def load_v090_reactive_retry(path: pathlib.Path) -> dict[str, Any]:
+    """Read and validate the consolidated Stage 4 reactive-retry companion bundle."""
+    bundle = _read(path)
+    if bundle.get("schema") != REACTIVE_RETRY_SCHEMA:
+        raise ValueError(f"{path.name}: schema {bundle.get('schema')!r}, expected {REACTIVE_RETRY_SCHEMA!r}")
+    if bundle.get("release") != REV:
+        raise ValueError(f"{path.name}: release {bundle.get('release')!r}, expected {REV!r}")
+    if bundle.get("n_missing"):
+        raise ValueError(f"{path.name}: non-zero n_missing {bundle.get('n_missing')!r}")
+    if bundle.get("throttle_events") != 0:
+        raise ValueError(f"{path.name}: non-zero throttle_events {bundle.get('throttle_events')!r}")
+    cases = bundle.get("cases")
+    if not isinstance(cases, dict) or not cases:
+        raise ValueError(f"{path.name}: missing cases map")
+    total_pairs = 0
+    total_cells = 0
+    for cid, entry in cases.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("run"), dict):
+            raise ValueError(f"{path.name}: {cid}: missing run payload")
+        doc = entry["run"]
+        if doc.get("schema") != v05.RUN_SCHEMA:
+            raise ValueError(f"{path.name}: {cid}: schema {doc.get('schema')!r}, expected {v05.RUN_SCHEMA!r}")
+        if doc.get("hardware_profile") != "cpu-4":
+            raise ValueError(f"{path.name}: {cid}: hardware_profile {doc.get('hardware_profile')!r}, expected 'cpu-4'")
+        if doc.get("case_ids") != [cid]:
+            raise ValueError(f"{path.name}: {cid}: case_ids {doc.get('case_ids')!r} != [{cid!r}]")
+        if doc.get("n_missing") or doc.get("missing_cells"):
+            raise ValueError(f"{path.name}: {cid}: missing cells {doc.get('n_missing')!r}")
+        if doc.get("quarantined_shards") or doc.get("quarantine_policy") != "excluded":
+            raise ValueError(f"{path.name}: {cid}: quarantined shards {doc.get('quarantined_shards')!r}")
+        for raw_m in doc.get("methods") or ():
+            if not str(raw_m).endswith("_retry"):
+                raise ValueError(f"{path.name}: {cid}: non-retry method {raw_m!r} in Stage 4 bundle")
+        ta = entry.get("thermal_audit")
+        if ta is not None and ta.get("throttle_events") != 0:
+            raise ValueError(f"{path.name}: {cid}: non-zero throttle_events {ta.get('throttle_events')!r}")
+        cells = v05.decode_cells(doc, f"{path.name}:{cid}")
+        v05.cross_check(doc, cells, f"{path.name}:{cid}")
+        total_pairs += len(doc["methods"])
+        total_cells += len(doc["cells"])
+    if bundle.get("n_cases") != len(cases):
+        raise ValueError(f"{path.name}: n_cases {bundle.get('n_cases')!r} != {len(cases)}")
+    if bundle.get("n_case_method_pairs") != total_pairs:
+        raise ValueError(f"{path.name}: n_case_method_pairs {bundle.get('n_case_method_pairs')!r} != {total_pairs}")
+    if bundle.get("n_cells") != total_cells:
+        raise ValueError(f"{path.name}: n_cells {bundle.get('n_cells')!r} != {total_cells}")
+    return bundle
+
+
+def _cell_is_clean(cell: dict[str, Any] | None) -> bool:
+    if not isinstance(cell, dict):
+        return False
+    seeds = cell.get("seeds") or {}
+    statuses = seeds.get("status") or []
+    clean = seeds.get("diag_clean") or []
+    return bool(statuses) and all(st == "ok" for st in statuses) and len(clean) == len(statuses) and all(x is True for x in clean)
+
+
+def _cell_clean_seeds(cell: dict[str, Any] | None) -> int:
+    if not isinstance(cell, dict):
+        return 0
+    return sum(1 for x in ((cell.get("seeds") or {}).get("diag_clean") or ()) if x is True)
+
+
+def _cell_is_accurate(cell: dict[str, Any] | None) -> bool:
+    if not isinstance(cell, dict):
+        return False
+    seeds = cell.get("seeds") or {}
+    statuses = seeds.get("status") or []
+    rungs = seeds.get("rung") or []
+    return bool(statuses) and all(st == "ok" for st in statuses) and len(rungs) == len(statuses) and all(r in ("Standard", "Precision") for r in rungs)
+
+
+def _cell_is_reliable_ok(cell: dict[str, Any] | None) -> bool:
+    if not isinstance(cell, dict):
+        return False
+    statuses = (cell.get("seeds") or {}).get("status") or []
+    return bool(statuses) and all(st == "ok" for st in statuses) and (cell.get("apin") or {}).get("reliability") == "ok"
+
+
+def _cell_bias_ess(cell: dict[str, Any] | None) -> float | None:
+    if not isinstance(cell, dict):
+        return None
+    return v05.finite((cell.get("apin") or {}).get("bias_ess"))
+
+
+def _cell_bias_ess_per_s(cell: dict[str, Any] | None) -> float | None:
+    if not isinstance(cell, dict):
+        return None
+    apin = cell.get("apin") or {}
+    rate = v05.finite(apin.get("bias_ess_per_s"))
+    if rate is not None:
+        return rate
+    bess = v05.finite(apin.get("bias_ess"))
+    wall = v05.finite(apin.get("wall_s"))
+    return (bess / wall) if (bess is not None and wall and wall > 0) else None
+
+
+def build_reactive_retry(apin_dir: pathlib.Path, release_payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Build the ``v0.9.0_reactive_retry.json`` companion sidecar preserving default denominators."""
+    path = pathlib.Path(apin_dir) / REACTIVE_RETRY_FILE
+    if not path.is_file():
+        return None
+    bundle = load_v090_reactive_retry(path)
+
+    # Index primary v0.9.0 targets (32 Stan/BNN CPU + 13 Cross-PPL) by target id.
+    stan_targets: dict[str, dict[str, Any]] = {}
+    for t in release_payload.get("paper_evals", {}).get("targets", []):
+        if str(t.get("suite") or "").startswith("cpu-"):
+            stan_targets[str(t["target"])] = t
+    cross_ppl_targets: dict[str, dict[str, Any]] = {
+        str(t["target"]): t
+        for t in (release_payload.get("cross_ppl") or {}).get("targets", [])
+    }
+    all_base_targets = {**stan_targets, **cross_ppl_targets}
+
+    targets: list[dict[str, Any]] = []
+    methods_seen: list[str] = []
+    per_method_records: dict[str, list[tuple[dict[str, Any] | None, dict[str, Any]]]] = {}
+    retry_overlay: dict[tuple[str, str], dict[str, Any]] = {}
+    passed_count = 0
+    pre_temp_vals: list[float] = []
+    pre_freq_vals: list[float] = []
+    post_freq_vals: list[float] = []
+    no_sensor_count = 0
+    split_rollup: dict[str, dict[str, Any]] = {}
+    n_seeds_max = 4
+    n_draws_val = 4000
+    stan_case_count = 0
+    stan_pair_count = 0
+    xp_case_count = 0
+    xp_pair_count = 0
+
+    for cid, entry in bundle["cases"].items():
+        if cid not in all_base_targets:
+            raise ValueError(f"{REACTIVE_RETRY_FILE}: case {cid!r} not found in v0.9.0 primary targets")
+        canonical_split = str(entry["canonical_split"])
+        doc = entry["run"]
+        n_draws_val = int(doc.get("n_draws") or 4000)
+        n_seeds = v05.doc_seeds(doc)
+        n_seeds_max = max(n_seeds_max, n_seeds)
+        sizes = v05.iid_sizes_for(n_draws_val)
+        cells = v05.decode_cells(doc, f"{REACTIVE_RETRY_FILE}:{cid}")
+        suite = f"{doc['hardware_profile']}/{canonical_split}"
+
+        out_methods: dict[str, Any] = {}
+        base_methods_map = all_base_targets[cid].get("methods") or {}
+        for raw_m in doc["methods"]:
+            method = str(raw_m)
+            base_m = method.removesuffix("_retry")
+            if method not in methods_seen:
+                methods_seen.append(method)
+            agg = doc["per_case"][cid][raw_m]
+            cell, _ = v05.cpu_cell(agg, cells[(cid, raw_m)], sizes=sizes)
+            cell["seeds"].update(v08._seed_details(agg, len(cells[(cid, raw_m)])))
+            pred = agg.get("predictive_summary")
+            if isinstance(pred, dict) and pred:
+                cell["apin"]["predictive"] = {
+                    k: v05.r6(pred[k])
+                    for k in ("elpd", "mean_nll", "accuracy", "ece", "brier", "rmse", "coverage90")
+                    if k in pred and v05.finite(pred[k]) is not None
+                }
+            out_methods[method] = cell
+            per_method_records.setdefault(method, []).append((base_methods_map.get(base_m), cell))
+            retry_overlay[(cid, base_m)] = cell
+
+        if canonical_split == "v09_pymc_jax":
+            xp_case_count += 1
+            xp_pair_count += len(out_methods)
+        else:
+            stan_case_count += 1
+            stan_pair_count += len(out_methods)
+
+        raw_ta = entry.get("thermal_audit")
+        ta = v081._canonicalize_thermal_audit(raw_ta) if isinstance(raw_ta, dict) else None
+        fs = v05.finite(ta.get("max_freq_spread_pct")) if ta is not None else None
+        ts = v05.finite(ta.get("max_temp_spread_c")) if ta is not None else None
+        if ta is None:
+            no_sensor_count += 1
+        elif ta.get("passed") is True:
+            passed_count += 1
+        elif (fs or 0.0) > 1.0:
+            if fs is not None:
+                post_freq_vals.append(fs)
+        else:
+            if ts is not None:
+                pre_temp_vals.append(ts)
+            if fs is not None:
+                pre_freq_vals.append(fs)
+
+        sr = split_rollup.setdefault(suite, {
+            "n_cases": 0,
+            "n_pairs": 0,
+            "n_cells": 0,
+            "n_missing": 0,
+            "throttle_events": 0,
+            "n_thermal_passed": 0,
+            "max_freq_spread_pct": None,
+            "max_temp_spread_c": None,
+        })
+        sr["n_cases"] += 1
+        sr["n_pairs"] += len(out_methods)
+        sr["n_cells"] += len(doc["cells"])
+        if ta is not None and ta.get("passed") is True:
+            sr["n_thermal_passed"] += 1
+        if fs is not None:
+            sr["max_freq_spread_pct"] = v05.r6(max(sr["max_freq_spread_pct"] or 0.0, fs))
+        if ts is not None:
+            sr["max_temp_spread_c"] = v05.r6(max(sr["max_temp_spread_c"] or 0.0, ts))
+
+        targets.append({
+            "suite": suite,
+            "split": canonical_split,
+            "target": cid,
+            "dim": V09_PYMC_JAX_DIMS.get(cid, v05.dim_of(cid)),
+            "locked_ood": canonical_split in V08_TRANSFER_OOD_SPLITS,
+            "transfer_ood": canonical_split in V08_TRANSFER_OOD_SPLITS,
+            "sealed_holdout": cid in V08_SEALED_HOLDOUT_CASE_IDS,
+            "methods": out_methods,
+        })
+
+    methods_sorted = sorted(methods_seen)
+    method_base = {m: m.removesuffix("_retry") for m in methods_sorted}
+
+    per_method_summary: dict[str, Any] = {}
+    tot_base_rel = tot_retry_rel = tot_rescued_rel = tot_still_fail_rel = 0
+    tot_base_clean = tot_retry_clean = tot_rescued_clean = 0
+    tot_base_acc = tot_retry_acc = tot_rescued_acc = 0
+    for m in methods_sorted:
+        recs = per_method_records.get(m, [])
+        b_rel = sum(1 for b, _ in recs if _cell_is_reliable_ok(b))
+        r_rel = sum(1 for _, r in recs if _cell_is_reliable_ok(r))
+        res_rel = sum(1 for b, r in recs if not _cell_is_reliable_ok(b) and _cell_is_reliable_ok(r))
+        sf_rel = sum(1 for b, r in recs if not _cell_is_reliable_ok(b) and not _cell_is_reliable_ok(r))
+        b_cln = sum(1 for b, _ in recs if _cell_is_clean(b))
+        r_cln = sum(1 for _, r in recs if _cell_is_clean(r))
+        res_cln = sum(1 for b, r in recs if not _cell_is_clean(b) and _cell_is_clean(r))
+        b_acc = sum(1 for b, _ in recs if _cell_is_accurate(b))
+        r_acc = sum(1 for _, r in recs if _cell_is_accurate(r))
+        res_acc = sum(1 for b, r in recs if not _cell_is_accurate(b) and _cell_is_accurate(r))
+        wall_ratios = [
+            v05.finite((r.get("apin") or {}).get("wall_s")) / v05.finite((b.get("apin") or {}).get("wall_s"))
+            for b, r in recs
+            if b is not None
+            and (v05.finite((b.get("apin") or {}).get("wall_s")) or 0.0) > 0
+            and v05.finite((r.get("apin") or {}).get("wall_s")) is not None
+        ]
+        per_method_summary[m] = {
+            "base_method": method_base[m],
+            "n_pairs": len(recs),
+            "base_reliable_ok": b_rel,
+            "retry_reliable_ok": r_rel,
+            "rescued_reliable": res_rel,
+            "still_failing_reliable": sf_rel,
+            "base_clean_4of4": b_cln,
+            "retry_clean_4of4": r_cln,
+            "rescued_clean": res_cln,
+            "base_accurate_4of4": b_acc,
+            "retry_accurate_4of4": r_acc,
+            "rescued_accurate": res_acc,
+            "median_wall_ratio_vs_base": v05.r6(statistics.median(wall_ratios)) if wall_ratios else None,
+        }
+        tot_base_rel += b_rel
+        tot_retry_rel += r_rel
+        tot_rescued_rel += res_rel
+        tot_still_fail_rel += sf_rel
+        tot_base_clean += b_cln
+        tot_retry_clean += r_cln
+        tot_rescued_clean += res_cln
+        tot_base_acc += b_acc
+        tot_retry_acc += r_acc
+        tot_rescued_acc += res_acc
+
+    def _cascade_suite_comparison(
+        suite_targets: dict[str, dict[str, Any]], peer_list: tuple[str, ...]
+    ) -> dict[str, Any]:
+        cids = list(suite_targets.keys())
+        wb_cells = [suite_targets[c]["methods"].get(v05.CPU_HERO) for c in cids]
+        peers_out: dict[str, Any] = {}
+        for pm in peer_list:
+            def_bess: list[float] = []
+            ret_bess: list[float] = []
+            def_rate: list[float] = []
+            ret_rate: list[float] = []
+            def_rel = ret_rel = def_clean = ret_clean = def_seeds = ret_seeds = n_retried = 0
+            for c in cids:
+                methods_map = suite_targets[c]["methods"]
+                wb = methods_map.get(v05.CPU_HERO)
+                base_c = methods_map.get(pm)
+                if base_c is None:
+                    continue
+                if (c, pm) in retry_overlay:
+                    n_retried += 1
+                    ret_c = retry_overlay[(c, pm)]
+                else:
+                    ret_c = base_c
+                if _cell_is_reliable_ok(base_c):
+                    def_rel += 1
+                if _cell_is_reliable_ok(ret_c):
+                    ret_rel += 1
+                if _cell_is_clean(base_c):
+                    def_clean += 1
+                if _cell_is_clean(ret_c):
+                    ret_clean += 1
+                def_seeds += _cell_clean_seeds(base_c)
+                ret_seeds += _cell_clean_seeds(ret_c)
+                wb_b, b_b, r_b = _cell_bias_ess(wb), _cell_bias_ess(base_c), _cell_bias_ess(ret_c)
+                wb_r, b_r, r_r = _cell_bias_ess_per_s(wb), _cell_bias_ess_per_s(base_c), _cell_bias_ess_per_s(ret_c)
+                if wb_b is not None and b_b and b_b > 0:
+                    def_bess.append(wb_b / b_b)
+                if wb_b is not None and r_b and r_b > 0:
+                    ret_bess.append(wb_b / r_b)
+                if wb_r is not None and b_r and b_r > 0:
+                    def_rate.append(wb_r / b_r)
+                if wb_r is not None and r_r and r_r > 0:
+                    ret_rate.append(wb_r / r_r)
+            peers_out[pm] = {
+                "n_retried": n_retried,
+                "default_reliable_ok": def_rel,
+                "retry_overlay_reliable_ok": ret_rel,
+                "default_clean_4of4": def_clean,
+                "retry_overlay_clean_4of4": ret_clean,
+                "default_clean_seeds": def_seeds,
+                "retry_overlay_clean_seeds": ret_seeds,
+                "total_seeds": len(cids) * n_seeds_max,
+                "cascade_vs_default": {
+                    "bias_ess_median_ratio": v05.r6(statistics.median(def_bess)) if def_bess else None,
+                    "bias_ess_wins": sum(1 for v in def_bess if v >= 1.0),
+                    "bias_ess_n": len(def_bess),
+                    "bias_ess_per_s_median_ratio": v05.r6(statistics.median(def_rate)) if def_rate else None,
+                    "bias_ess_per_s_wins": sum(1 for v in def_rate if v >= 1.0),
+                    "bias_ess_per_s_n": len(def_rate),
+                },
+                "cascade_vs_retry_overlay": {
+                    "bias_ess_median_ratio": v05.r6(statistics.median(ret_bess)) if ret_bess else None,
+                    "bias_ess_wins": sum(1 for v in ret_bess if v >= 1.0),
+                    "bias_ess_n": len(ret_bess),
+                    "bias_ess_per_s_median_ratio": v05.r6(statistics.median(ret_rate)) if ret_rate else None,
+                    "bias_ess_per_s_wins": sum(1 for v in ret_rate if v >= 1.0),
+                    "bias_ess_per_s_n": len(ret_rate),
+                },
+            }
+        return {
+            "n_models": len(cids),
+            "cascade_default": {
+                "reliable_ok": sum(1 for c in wb_cells if _cell_is_reliable_ok(c)),
+                "clean_4of4": sum(1 for c in wb_cells if _cell_is_clean(c)),
+                "clean_seeds": sum(_cell_clean_seeds(c) for c in wb_cells),
+                "total_seeds": len(cids) * n_seeds_max,
+            },
+            "peers": peers_out,
+        }
+
+    bundle_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {
+        "schema": 1,
+        "rev": REV,
+        "source": REACTIVE_RETRY_FILE,
+        "source_format": "apin_reactive_retry_companion",
+        "n_cases": len(targets),
+        "n_case_method_pairs": int(bundle["n_case_method_pairs"]),
+        "n_cells": int(bundle["n_cells"]),
+        "n_missing": 0,
+        "n_seeds": n_seeds_max,
+        "n_draws": n_draws_val,
+        "throttle_events": 0,
+        "methods": methods_sorted,
+        "method_base": method_base,
+        "provenance": {
+            "host": bundle["host"],
+            "batch_id": bundle["batch_id"],
+            "apin_sha": bundle["apin_sha"],
+            "numenomics_sha": bundle["numenomics_sha"],
+            "bundle_sha256": bundle_sha256,
+            "clock_policy": "boost=0, governor=performance, flat 2270 MHz active sampling",
+            "clock_lock": bundle["clock_lock"],
+            "throttle_events": 0,
+            "quarantined_shards": [],
+            "methodology_note": REACTIVE_RETRY_METHODOLOGY_NOTE,
+            "archive_note": bundle["archive_note"],
+            "thermal_audit_summary": {
+                "n_cases": len(targets),
+                "n_passed": passed_count,
+                "n_pre_reboot_temp_delta": len(pre_temp_vals),
+                "pre_reboot_temp_delta_range_c": (
+                    [v05.r6(min(pre_temp_vals)), v05.r6(max(pre_temp_vals))] if pre_temp_vals else None
+                ),
+                "pre_reboot_freq_spread_max_pct": v05.r6(max(pre_freq_vals)) if pre_freq_vals else None,
+                "n_post_reboot_idle_freq_dip": len(post_freq_vals),
+                "post_reboot_freq_spread_range_pct": (
+                    [v05.r6(min(post_freq_vals)), v05.r6(max(post_freq_vals))] if post_freq_vals else None
+                ),
+                "n_no_sensor_file": no_sensor_count,
+                "throttle_events": 0,
+            },
+            "by_split": split_rollup,
+        },
+        "summary": {
+            "n_cases": len(targets),
+            "n_case_method_pairs": int(bundle["n_case_method_pairs"]),
+            "n_cells": int(bundle["n_cells"]),
+            "stan_bnn": {"n_cases": stan_case_count, "n_pairs": stan_pair_count, "n_cells": stan_pair_count * n_seeds_max},
+            "cross_ppl": {"n_cases": xp_case_count, "n_pairs": xp_pair_count, "n_cells": xp_pair_count * n_seeds_max},
+            "retried_pairs": {
+                "n_pairs": int(bundle["n_case_method_pairs"]),
+                "base_reliable_ok": tot_base_rel,
+                "retry_reliable_ok": tot_retry_rel,
+                "rescued_reliable": tot_rescued_rel,
+                "still_failing_reliable": tot_still_fail_rel,
+                "base_clean_4of4": tot_base_clean,
+                "retry_clean_4of4": tot_retry_clean,
+                "rescued_clean": tot_rescued_clean,
+                "base_accurate_4of4": tot_base_acc,
+                "retry_accurate_4of4": tot_retry_acc,
+                "rescued_accurate": tot_rescued_acc,
+            },
+            "per_method": per_method_summary,
+            "cascade_comparison": {
+                "stan_bnn": _cascade_suite_comparison(
+                    stan_targets,
+                    ("nutpie", "nutpie_low_rank", "cmdstan_diag_e", "cmdstan_dense_e", "numpyro", "blackjax_nuts"),
+                ),
+                "cross_ppl": _cascade_suite_comparison(
+                    cross_ppl_targets,
+                    ("pymc_nutpie", "pymc_nutpie_low_rank", "numpyro", "blackjax_nuts"),
+                ),
+            },
+        },
+        "targets": targets,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"Export the v0.9.0 flat-2270 MHz m0pad apin suite as release {REV}.")
     parser.add_argument("--apin-dir", type=pathlib.Path, default=DEFAULT_APIN_DIR)
@@ -589,6 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sbi-out", type=pathlib.Path, default=None)
     parser.add_argument("--pfn-out", type=pathlib.Path, default=None)
     parser.add_argument("--versions-out", type=pathlib.Path, default=None)
+    parser.add_argument("--retry-out", type=pathlib.Path, default=None)
     parser.add_argument("--update-manifest", action="store_true")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)
@@ -597,6 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
     sbi_out = args.sbi_out or (args.out.parent / PRISM_SBI_OUT_NAME)
     pfn_out = args.pfn_out or (args.out.parent / PFN_PPD_OUT_NAME)
     versions_out = args.versions_out or (args.out.parent / CASCADE_VERSIONS_OUT_NAME)
+    retry_out = args.retry_out or (args.out.parent / REACTIVE_RETRY_OUT_NAME)
     published = args.out.resolve() == DEFAULT_OUT.resolve()
     sources_out = model_sources.DEFAULT_OUT if published else args.out.parent / model_sources.DEFAULT_OUT.name
     try:
@@ -620,6 +1080,12 @@ def main(argv: list[str] | None = None) -> int:
             if versions_payload is not None
             else None
         )
+        retry_payload = build_reactive_retry(args.apin_dir, release_payload)
+        retry_data = (
+            v05.serialize(retry_payload, max_bytes=MAX_REACTIVE_RETRY_BYTES, label=REACTIVE_RETRY_OUT_NAME)
+            if retry_payload is not None
+            else None
+        )
         sources_data = model_sources.build_bytes()
         v08.assert_sources_cover(release_payload, sources_data)
     except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
@@ -632,6 +1098,7 @@ def main(argv: list[str] | None = None) -> int:
         (sbi_out, sbi_data),
         (pfn_out, pfn_data),
         (versions_out, versions_data),
+        (retry_out, retry_data),
         (sources_out, sources_data),
     )
     files = {path: raw for path, raw in outputs if raw is not None}
@@ -658,6 +1125,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Wrote {args.out} ({size}) from {args.apin_dir}")
     if versions_data is not None:
         print(f"Wrote {versions_out} ({len(versions_data):,} bytes < {MAX_CASCADE_VERSIONS_BYTES:,})")
+    if retry_data is not None:
+        print(f"Wrote {retry_out} ({len(retry_data):,} bytes < {MAX_REACTIVE_RETRY_BYTES:,})")
     print(f"Wrote {sources_out} ({len(sources_data):,} bytes, no held-out sources)")
     return 0
 

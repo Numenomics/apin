@@ -453,6 +453,74 @@ test("v0.9.0 exports all 32 m0pad flat-2270 MHz CPU + 3 GPU + 13 Cross-PPL targe
   assert.match(v090.cross_ppl.timing_note, /seed medians/);
 });
 
+test("v0.9.0 Stage 4 reactive_retry companion exports 36/36 cases, 141 pairs, 564 cells without altering default denominators", async () => {
+  const v090Retry = require("../web/data/releases/v0.9.0_reactive_retry.json");
+  assert.equal(v090.reactive_retry_file, "v0.9.0_reactive_retry.json");
+  assert.match(v090.provenance.reactive_retry_note, /36\/36 cases/);
+  assert.match(v090.provenance.reactive_retry_note, /564\/564 cells/);
+  assert.equal(v090Retry.n_cases, 36);
+  assert.equal(v090Retry.n_case_method_pairs, 141);
+  assert.equal(v090Retry.n_cells, 564);
+  assert.equal(v090Retry.n_missing, 0);
+  assert.equal(v090Retry.throttle_events, 0);
+  assert.deepEqual(v090Retry.summary.stan_bnn, { n_cases: 25, n_pairs: 110, n_cells: 440 });
+  assert.deepEqual(v090Retry.summary.cross_ppl, { n_cases: 11, n_pairs: 31, n_cells: 124 });
+  assert.deepEqual(v090Retry.methods, [
+    "blackjax_nuts_retry",
+    "cmdstan_dense_e_retry",
+    "cmdstan_diag_e_retry",
+    "numpyro_retry",
+    "nutpie_low_rank_retry",
+    "nutpie_retry",
+    "pymc_nutpie_low_rank_retry",
+    "pymc_nutpie_retry",
+  ]);
+  for (const id of v090Retry.methods) {
+    assert.match(engineName(id), /\(retry\)$/);
+  }
+  const taSum = v090Retry.provenance.thermal_audit_summary;
+  assert.equal(taSum.n_cases, 36);
+  assert.equal(taSum.n_passed, 14);
+  assert.equal(taSum.n_pre_reboot_temp_delta, 6);
+  assert.equal(taSum.n_post_reboot_idle_freq_dip, 15);
+  assert.equal(taSum.n_no_sensor_file, 1);
+  assert.equal(taSum.throttle_events, 0);
+
+  // Loading reactive_retry companion attaches .retry on the 25 retried Stan/BNN CPU rows
+  // while leaving primary default row.methods, winners, and coverage denominators identical.
+  const bundledV090 = bundle("v0.9.0");
+  const withoutRetry = benchmarkRows({ ...bundledV090, reactive_retry: undefined });
+  const withRetry = benchmarkRows(bundledV090);
+  const retriedRows = withRetry.filter((r) => r.retry && Object.keys(r.retry.methods).length > 0);
+  assert.equal(retriedRows.length, 25);
+  for (const r of withRetry) {
+    assert.ok(Object.keys(r.methods).every((m) => !m.endsWith("_retry")));
+  }
+  assert.deepEqual(
+    withRetry.map((r) => ({ target: r.target, suite: r.suite, methods: r.methods })),
+    withoutRetry.map((r) => ({ target: r.target, suite: r.suite, methods: r.methods })),
+  );
+
+  // Drawer renders companion retry table for retried models and omits it for non-retried models.
+  const render = viewer(bundledV090);
+  const funnelDrawer = render("synthetic", { open: "exact_funnel_10d" });
+  assert.match(funnelDrawer, /Reactive practitioner retry \(companion\)/);
+  assert.match(funnelDrawer, /nutpie \(retry\)/);
+  assert.match(funnelDrawer, /CmdStan diag \(retry\)/);
+  const garchDrawer = render("posteriordb", { open: "pdb_garch11" });
+  assert.doesNotMatch(garchDrawer, /Reactive practitioner retry \(companion\)/);
+  const overviewHtml = render("overview");
+  assert.match(overviewHtml, /Reactive practitioner retry companion \(25 models\)/);
+
+  // readRelease + serializeBundle round-trip keeps reactive_retry inline and removes reactive_retry_file.
+  const read = (file) => readFileSync(join(__dirname, "../web/data/releases", file), "utf8");
+  const published = await readRelease(read("v0.9.0.json"), read);
+  assert.equal(published.reactive_retry.n_cells, 564);
+  const rehydrated = await readRelease(serializeBundle(published), () => assert.fail("Bundle must not fetch"));
+  assert.equal(rehydrated.reactive_retry.n_cells, 564);
+  assert.ok(!("reactive_retry_file" in rehydrated));
+});
+
 test("v0.8.1 exports all 32 m0pad flat-2270 MHz CPU + 3 GPU targets, thermal audit, forensic notes, and cascade versions", () => {
   assert.equal(v081.rev, "v0.8.1");
   assert.equal(v081.date, "2026-12-30");
@@ -1565,7 +1633,8 @@ test("ordinary ESS appears only when the run recorded it", () => {
 
 const bundle = (rev) => {
   const data = { ...require(`../web/data/releases/${rev}.json`) };
-  for (const key of ["prism_sbi", "pfn_ppd", "cascade_versions"]) data[key] = require(`../web/data/releases/${data[key + "_file"]}`);
+  for (const key of ["prism_sbi", "pfn_ppd", "cascade_versions", "reactive_retry"])
+    if (data[key + "_file"]) data[key] = require(`../web/data/releases/${data[key + "_file"]}`);
   return data;
 };
 test("every tab of every release renders the same controls first and no broken value", () => {

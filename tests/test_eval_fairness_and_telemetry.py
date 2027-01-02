@@ -1058,3 +1058,58 @@ def test_collect_preserves_per_row_provenance_and_blocks_quarantine_wiping(tmp_p
     wiped = {**doc, "quarantined_shards": []}
     with pytest.raises(ValueError, match="calibration drift exceeds limit"):
         co.verify_quarantine_integrity(wiped)
+
+
+# ---------------------------------------------------------------------------
+# 8. v0.9.0 Stage 4 reactive_retry companion exporter invariants
+# ---------------------------------------------------------------------------
+
+
+def test_v090_reactive_retry_companion_invariants_and_fail_closed(tmp_path: Path) -> None:
+    import sys
+
+    sys.path.insert(0, str(ROOT / "eval" / "scripts"))
+    import export_v090_apin_release as v090
+
+    baselines = ROOT / "flywheel" / "baselines"
+    release_payload = v090.build_release(baselines)
+    retry_payload = v090.build_reactive_retry(baselines, release_payload)
+    assert retry_payload is not None
+    assert retry_payload["n_cases"] == 36
+    assert retry_payload["n_case_method_pairs"] == 141
+    assert retry_payload["n_cells"] == 564
+    assert retry_payload["n_missing"] == 0
+    assert retry_payload["throttle_events"] == 0
+    assert retry_payload["summary"]["stan_bnn"] == {"n_cases": 25, "n_pairs": 110, "n_cells": 440}
+    assert retry_payload["summary"]["cross_ppl"] == {"n_cases": 11, "n_pairs": 31, "n_cells": 124}
+    assert len(retry_payload["targets"]) == 36
+    assert sum(len(t["methods"]) for t in retry_payload["targets"]) == 141
+
+    # Primary paper_evals and cross_ppl remain strictly default-method (zero *_retry pollution).
+    for t in release_payload["paper_evals"]["targets"]:
+        assert all(not m.endswith("_retry") for m in t["methods"])
+    for t in release_payload["cross_ppl"]["targets"]:
+        assert all(not m.endswith("_retry") for m in t["methods"])
+
+    # Fail closed on non-zero missing cells, non-zero throttles, or non-retry method names.
+    src_bundle = json.loads((baselines / v090.REACTIVE_RETRY_FILE).read_text(encoding="utf-8"))
+    bad_missing = {**src_bundle, "n_missing": 1}
+    p_missing = tmp_path / "bad_missing.json"
+    p_missing.write_text(json.dumps(bad_missing), encoding="utf-8")
+    with pytest.raises(ValueError, match="n_missing"):
+        v090.load_v090_reactive_retry(p_missing)
+
+    bad_throttle = {**src_bundle, "throttle_events": 1}
+    p_throttle = tmp_path / "bad_throttle.json"
+    p_throttle.write_text(json.dumps(bad_throttle), encoding="utf-8")
+    with pytest.raises(ValueError, match="throttle_events"):
+        v090.load_v090_reactive_retry(p_throttle)
+
+    first_cid = next(iter(src_bundle["cases"]))
+    bad_method_case = json.loads(json.dumps(src_bundle["cases"][first_cid]))
+    bad_method_case["run"]["methods"][0] = "nutpie"
+    bad_methods = {**src_bundle, "cases": {**src_bundle["cases"], first_cid: bad_method_case}}
+    p_method = tmp_path / "bad_method.json"
+    p_method.write_text(json.dumps(bad_methods), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-retry method"):
+        v090.load_v090_reactive_retry(p_method)

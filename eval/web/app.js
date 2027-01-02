@@ -499,6 +499,24 @@ function modelHealth(v) {
     scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}<tbody>${v.rows.map((r) =>
       `<tr><th scope="row">${esc(label(r))}</th>${ids.map((id, i) => healthCell(v, r, id, i)).join("")}</tr>`).join("")}</tbody></table>`);
 }
+function reactiveRetrySummary(v) {
+  const withRetry = v.rows.filter((r) => r.retry?.methods && Object.keys(r.retry.methods).length);
+  if (!withRetry.length) return "";
+  const ids = [...new Set(withRetry.flatMap((r) => Object.keys(r.retry.methods)))];
+  const cell = ({ k, n }, title, word = "") => n ? `<td ${tint((k / n) ** 2)} title="${k} of ${n} runs ${title}">${word ? fraction({ k, n, word }) : `${k}/${n}`}<small>${Math.round(100 * k / n)}%</small></td>` : `<td class="absent" title="Not recorded">–</td>`;
+  const body = ids.map((id) => {
+    const cells = withRetry.map((r) => r.retry.methods[id]).filter(Boolean);
+    const b = EvalResults.breakdown(cells);
+    if (!b.runs) return "";
+    const silent = b.silent;
+    return `<tr><th scope="row">${esc(engineName(id))}</th><td>${cells.length}</td>${cell(b.clean, "are clean", "clean")}${cell(b.completed, "finished")}${cell(b.converged, "have R̂ ≤ 1.05")}${cell(b.strict, "have R̂ ≤ 1.01")}${cell(b.divergenceFree, "had no divergences")}${cell(b.accurate, "passed the Standard size of the referee")}<td class="flat silent">${silent ? `<b class="${silent.k ? "alert" : "good"}">${plural(silent.k, "silent failure")}</b><small>among ${plural(silent.n, "clean run")}</small>` : "–"}</td></tr>`;
+  }).join("");
+  if (!body) return "";
+  const columns = ["Models retried", "Clean<small>converged, 0 divergences</small>", "Finished", "Converged<small>R̂ ≤ 1.05</small>", "Strict<small>R̂ ≤ 1.01</small>", "Divergence-free<small>0 divergences</small>", "Accurate<small>RefereeV2</small>", "Silent failures<small>clean but wrong</small>"];
+  return fold("reactive-retry", `Reactive practitioner retry companion (${plural(withRetry.length, "model")})`,
+    `<p>Companion reactive practitioner retry runs executed only on default-failing or treedepth-saturated peers. Kept separate so primary default-method standings and denominators stay unchanged. Open a model row to inspect per-method retry metrics.</p>` +
+    scroller(`<table class="shaded health"><thead><tr><th scope="col">Sampler</th>${columns.map((t) => `<th scope="col">${t}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>`));
+}
 function diagnostics(v) {
   const terms = [
     ["Clean", "The run converged without a divergence. A run that is not clean can still be accurate. Finished counts crashes and timeouts."],
@@ -509,7 +527,7 @@ function diagnostics(v) {
   ];
   return section("Diagnostics", "Did the samplers work? Each column answers one question, counted over runs.",
     `<dl class="terms">${terms.map(([name, text]) => `<div><dt>${name}</dt><dd>${text}</dd></div>`).join("")}</dl>` +
-    samplerHealth(v) + (v.tab === "overview" ? "" : modelHealth(v)) + footnotes(v) + walltimeSummary(v) + unwarned(v));
+    samplerHealth(v) + (v.tab === "overview" ? "" : modelHealth(v)) + footnotes(v) + reactiveRetrySummary(v) + walltimeSummary(v) + unwarned(v));
 }
 
 /* ---------- one line per model ---------- */
@@ -793,6 +811,18 @@ function runPane(v, entries) {
   return `<h3>Every run</h3>${segment("run", "Sampler", listed.map(([x]) => ({ id: x, text: nameOf(x), pressed: x === id, on: true })))}
     ${table(columns)}${tests}`;
 }
+function retryCompanionBlock(v, r) {
+  const methods = r.retry?.methods;
+  if (!methods || !Object.keys(methods).length) return "";
+  const rank = (m) => { const x = valueOf(m, v.key); return x == null ? Infinity : ascending(v.key) ? x : -x; };
+  const retryEntries = Object.entries(methods).sort((a, b) => {
+    const x = rank(a[1]), y = rank(b[1]);
+    return x === y ? a[0].localeCompare(b[0]) : x - y;
+  });
+  return `<h3>Reactive practitioner retry (companion)</h3>
+    <p class="caption">Self-diagnostic retry ladder run only on default-failing or treedepth-saturated peers for this model. Excluded from primary default-method rankings and denominators.</p>
+    ${metricTable(v, retryEntries)}`;
+}
 function diagnosticsPane(v, r, scale) {
   const entries = ranked(v, r);
   const complete = entries.filter(([, m]) => outcome(m) === "ok");
@@ -801,6 +831,7 @@ function diagnosticsPane(v, r, scale) {
     <p class="caption">R̂ shows the worst run and divergences are summed. All other numbers are the median run.${native}</p>${footnotes({ ...v, rows: [r] })}
     <h3>${costs.includes(v.key) ? v.options[v.key][1] : "Accuracy beside chain ESS"}</h3>${methodLines(v, r, entries, scale)}
     ${runPane(v, entries)}
+    ${retryCompanionBlock(v, r)}
     ${fold("cost", "More on cost and error estimates", fieldTable(v, complete, costFields) + fieldTable(v, complete, accuracyFields))}
     ${fold("risk", "Paired differences in risk, Cascade minus the other sampler", charts.riskForest(r))}
     ${runCard(r)}`;
@@ -1284,7 +1315,7 @@ $("download").onclick = async () => {
   const { file, data, rev, text } = current;
   $("error").hidden = true;
   try {
-    let source = !file && (data.prism_sbi || data.pfn_ppd || data.cascade_versions) ? EvalResults.serializeBundle(data) : text;
+    let source = !file && (data.prism_sbi || data.pfn_ppd || data.cascade_versions || data.reactive_retry) ? EvalResults.serializeBundle(data) : text;
     if (!file && data.atlas?.cell_files) {
       const parts = await Promise.all(data.atlas.cell_files.map((path) => fetchText("releases/" + path)));
       source = EvalResults.restoreArchive(text, parts);
