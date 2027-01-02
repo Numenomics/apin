@@ -117,6 +117,8 @@ class StructuredFamily:
     shifted_prior_log_density: Callable[[np.ndarray], float] | None = None
     mode_labeller: Callable[[np.ndarray], np.ndarray] | None = None
     ref_tier: RefTier | None = None
+    misspecified_simulate: Callable[[np.ndarray, np.random.Generator], np.ndarray] | None = None
+    robust_pseudo_true: Callable[[np.ndarray], np.ndarray] | None = None
 
     def __post_init__(self) -> None:
         if len(self.param_bounds) != self.base.theta_dim:
@@ -2764,6 +2766,10 @@ def build_shared_test_bank(
     th = _freeze(prior(n_eval, rng))
     if scenario == "unseen_n_160":
         y = sf.simulate_set(th, 160, rng)
+    elif scenario == "structural_misspec":
+        if sf.misspecified_simulate is None:
+            raise ValueError(f"family {sf.family_id!r} does not define misspecified_simulate")
+        y = sf.misspecified_simulate(th, rng)
     else:
         y = sf.base.simulate(th, rng)
     if sf.variable_n_range:
@@ -2827,8 +2833,10 @@ def build_shared_test_bank(
         obs_mask.setflags(write=False)
     y = _freeze(y)
     # A clean reference would be invalid after changing the prior or noise law.
+    # For `structural_misspec`, attach the exact working-model posterior p_model(theta | y_misspec)
+    # so evaluators can separate working-model fidelity from misspecified pseudo-true recovery.
     refs = ()
-    if scenario in ("in_distribution", "unseen_n_160") and sf.reference_posterior:
+    if scenario in ("in_distribution", "unseen_n_160", "structural_misspec") and sf.reference_posterior:
         refs = tuple(_freeze(sf.reference_posterior(row, n_draws, rng)) for row in y[: max(0, n_ref_cases)])
     return SharedTestBank(th, y, refs, scenario, sf.family_id, obs_mask=obs_mask)
 
@@ -2995,7 +3003,8 @@ def _reference_scores(ref, draws, w, rng):
     cdf[-1] = 1.0
     idx = np.searchsorted(cdf, (np.arange(len(r)) + rng.random()) / len(r))
     c = draws[idx]
-    return classifier_c2st_accuracy(ref, c, rng), mmd, sliced_wasserstein_w1(ref, c, rng)
+    n_proj = 256 if ref.shape[1] >= 128 else 64
+    return classifier_c2st_accuracy(ref, c, rng), mmd, sliced_wasserstein_w1(ref, c, rng, n_projections=n_proj)
 
 
 def _score(
@@ -3532,6 +3541,8 @@ def build_robustness_test_banks(sf, n_eval, n_draws, n_ref_cases, seed, *, inclu
         scenarios.append("prior_shift")
     if sf.variable_n_range:
         scenarios.append("unseen_n_160")
+    if sf.misspecified_simulate is not None:
+        scenarios.append("structural_misspec")
     if include_missing:
         scenarios.extend(["missing_obs_mcar", "missing_obs_block"])
     return tuple(build_shared_test_bank(sf, n_eval, n_draws, n_ref_cases, seed, s) for s in scenarios)
@@ -3927,6 +3938,23 @@ def _build_early_stopping(keras: Any, *, patience: int, start_from_epoch: int = 
     return keras.callbacks.EarlyStopping(**kwargs)
 
 
+class ScalingSkipError(RuntimeError):
+    """Raised when a peer exceeds its explicit token/memory scaling cap (never silently dropped)."""
+
+    status: str = "skipped_oom_scaling"
+
+
+def _filter_accepted_kwargs(callable_obj: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter keyword arguments to those accepted by `callable_obj` across library minor versions."""
+    try:
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
 class BayesFlowPeerMethod(_UnconstrainedPeer):
     """BayesFlow 2.1 offline workflow with JIT isolation, architecture-fair early stopping,
     and strict `NormalizedPosterior` vs `PosteriorSampler` capability separation."""
@@ -4009,7 +4037,23 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
         )
         keras.utils.set_random_seed(int(rng.integers(1, 2**30)))
         cls = self._resolve_network_cls(bf)
-        net = cls(transform="spline") if self.architecture == "coupling_spline" else cls()
+        net_kwargs: dict[str, Any] = {}
+        if self.architecture == "coupling_spline":
+            net_kwargs["transform"] = "spline"
+            if bank.theta_dim >= 256:
+                net_kwargs.update(
+                    depth=4,
+                    bins=6,
+                    subnet_kwargs={"widths": (256, 256), "dropout": 0.1},
+                )
+        elif self.architecture == "coupling_affine" and bank.theta_dim >= 256:
+            net_kwargs.update(
+                depth=6,
+                subnet_kwargs={"widths": (256, 256), "dropout": 0.05},
+            )
+        elif self.architecture not in self.normalized_architectures and bank.theta_dim >= 256:
+            net_kwargs.update(subnet_kwargs={"widths": (512, 512)})
+        net = cls(**_filter_accepted_kwargs(cls, net_kwargs)) if net_kwargs else cls()
         opts = {"inference_network": net, "inference_variables": ["theta"]}
         kind = "ragged" if bank.variable_n else bank.obs_kind
         if self.summary_kind == "none":
@@ -4018,11 +4062,16 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
             opts.update(inference_conditions=["y"])
         else:
             if kind == "sequence_1d":
-                summary = bf.networks.TimeSeriesNetwork()
+                sum_cls = bf.networks.TimeSeriesNetwork
+                summary = sum_cls(**_filter_accepted_kwargs(sum_cls, {"summary_dim": 64}))
             elif self.summary_kind == "deepset":
-                summary = bf.networks.DeepSet()
+                sum_cls = bf.networks.DeepSet
+                s_dim = max(32, min(160, bank.theta_dim))
+                summary = sum_cls(**_filter_accepted_kwargs(sum_cls, {"summary_dim": s_dim}))
             else:
-                summary = bf.networks.SetTransformer()
+                sum_cls = bf.networks.SetTransformer
+                s_dim = max(32, min(160, bank.theta_dim))
+                summary = sum_cls(**_filter_accepted_kwargs(sum_cls, {"summary_dim": s_dim}))
             opts.update(summary_network=summary, summary_variables=["y"])
             if kind == "ragged":
                 # Attention pooling normalizes by count. Supply the same N observable
@@ -4061,6 +4110,8 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
         return {
             "workflow": workflow,
             "kind": kind,
+            "theta_dim": bank.theta_dim,
+            "obs_chunk": 8 if bank.theta_dim >= 256 else None,
             "density": self.capability == "normalized_posterior",
             "hardware_used": self.hardware_used,
             "hardware_profile": hw_profile,
@@ -4069,6 +4120,14 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
         }
 
     def _sample(self, p, ys, n, rng):
+        chunk = p.get("obs_chunk")
+        if chunk is not None and len(ys) > chunk:
+            parts = []
+            for start in range(0, len(ys), chunk):
+                cond = self._conditions(p["kind"], p["item_dim"], ys[start : start + chunk])
+                raw = p["workflow"].sample(conditions=cond, num_samples=n)
+                parts.append(np.asarray(raw["theta"] if isinstance(raw, dict) else raw, dtype=np.float64))
+            return np.concatenate(parts, axis=0)
         cond = self._conditions(p["kind"], p["item_dim"], ys)
         raw = p["workflow"].sample(conditions=cond, num_samples=n)
         return np.asarray(raw["theta"] if isinstance(raw, dict) else raw, dtype=np.float64)
@@ -4111,12 +4170,14 @@ class SbiPeerMethod(_UnconstrainedPeer):
         method_id=None,
         cpu_cores_pinned: int = 1,
         hardware_profile: str | None = None,
+        max_simformer_tokens: int = 768,
     ):
         self.method_kind = method_kind
         self.device = device
         self.method_id = method_id or ("sbi_npe_nsf" if method_kind == "npe" else f"sbi_{method_kind}")
         self.cpu_cores_pinned = max(1, int(cpu_cores_pinned))
         self.hardware_profile = hardware_profile
+        self.max_simformer_tokens = max(1, int(max_simformer_tokens))
         self.capability: PosteriorCapability = (
             "normalized_posterior" if method_kind == "npe" else "posterior_sampler"
         )
@@ -4140,6 +4201,10 @@ class SbiPeerMethod(_UnconstrainedPeer):
         width = 0
         sequence_cnn = False
         if simformer:
+            if tokens > self.max_simformer_tokens:
+                raise ScalingSkipError(
+                    f"sbi_simformer skipped_oom_scaling: tokens={tokens} exceeds max_simformer_tokens={self.max_simformer_tokens}"
+                )
             cls = getattr(inf, "FlowMatchingSimformer", None) or inf.Simformer
             d = bank.theta_dim
             opts.update(
@@ -4154,14 +4219,23 @@ class SbiPeerMethod(_UnconstrainedPeer):
                 config = getattr(nets, "FlowMatchingConfig", None)
             elif self.method_kind == "npse":
                 config = getattr(nets, "VEScoreConfig", None)
-            config_opts = {}
+            config_opts: dict[str, Any] = {}
+            if self.method_kind == "npe" and config is not None and bank.theta_dim >= 256:
+                config_opts.update(
+                    _filter_accepted_kwargs(
+                        config,
+                        {"hidden_features": 256, "num_transforms": 5, "bins": 6, "num_bins": 6},
+                    )
+                )
             if bank.obs_kind in {"exchangeable_set", "nested_set"}:
                 embedding = importlib.import_module("sbi.neural_nets.embedding_nets")
                 params = inspect.signature(config).parameters
                 if "embedding_net" not in params:
                     raise TypeError(f"{config.__name__} does not expose a set embedding")
+                trial_out = max(20, min(256, bank.theta_dim))
                 config_opts["embedding_net"] = embedding.PermutationInvariantEmbedding(
-                    trial_net=embedding.FCEmbedding(input_dim=bank.item_dim), trial_net_output_dim=20
+                    trial_net=embedding.FCEmbedding(input_dim=bank.item_dim),
+                    trial_net_output_dim=trial_out,
                 )
                 # Independent per-position standardization breaks exchangeability
                 # and is undefined for the NaN-only padding columns.
@@ -4219,7 +4293,9 @@ class SbiPeerMethod(_UnconstrainedPeer):
         # Bound quadratic attention memory against sbi's 200-sample default batch.
         train_options = {}
         if simformer and tokens > 48:
-            train_options["training_batch_size"] = min(bank.n_sim // 2, max(64, int(200 * (48 / tokens) ** 2)))
+            train_options["training_batch_size"] = max(
+                1, min(bank.n_sim // 2, max(16, int(200 * (48 / tokens) ** 2)))
+            )
         estimator = inference.train(**train_options)
         posterior = inference.build_posterior(estimator)
         val_dl = getattr(inference, "_val_dataloader", None)
@@ -4242,7 +4318,7 @@ class SbiPeerMethod(_UnconstrainedPeer):
             "cpu_cores_pinned": self.cpu_cores_pinned,
             "budget_ledger": ledger.to_dict(),
             "observation_chunk": (
-                (2 if tokens > 128 else (8 if tokens > 48 else 16))
+                (1 if tokens > 384 else (2 if tokens > 128 else (8 if tokens > 48 else 16)))
                 if simformer
                 else max(1, 256 // max(1, bank.theta_dim))
             ),
