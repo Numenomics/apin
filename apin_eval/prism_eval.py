@@ -3426,16 +3426,14 @@ def evaluate_frozen_banks(
         )
 
     def failure(method, test, exc, phase, elapsed, hardware):
-        # Older library clients take just (method_id, scenario, exception).
+        # Older library clients take (method_id, scenario, exception) or (..., phase, elapsed_s, hardware_used).
         params = inspect.signature(on_error).parameters
-        details = {}
-        if "phase" in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
-            details = {
-                "phase": phase,
-                "elapsed_s": elapsed,
-                "hardware_used": hardware,
-                "status": getattr(exc, "status", "error"),
-            }
+        has_varkw = any(p.kind == p.VAR_KEYWORD for p in params.values())
+        details: dict[str, Any] = {}
+        if "phase" in params or has_varkw:
+            details.update(phase=phase, elapsed_s=elapsed, hardware_used=hardware)
+        if "status" in params or has_varkw:
+            details["status"] = getattr(exc, "status", "error")
         on_error(method.method_id, test.scenario, exc, **details)
 
     results = []

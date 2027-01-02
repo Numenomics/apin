@@ -380,3 +380,12 @@ def test_evaluate_frozen_banks_propagates_skipped_oom_scaling_status() -> None:
     assert len(captured) == 1
     assert captured[0]["status"] == "skipped_oom_scaling"
     assert captured[0]["phase"] == "fit"
+
+    # Legacy callbacks accepting phase/elapsed_s/hardware_used without `status` or `**kwargs` still work
+    legacy_captured: list[tuple[str, str, str]] = []
+
+    def legacy_on_err(mid, scen, exc, *, phase, elapsed_s, hardware_used):
+        legacy_captured.append((mid, scen, phase))
+
+    evaluate_frozen_banks(sf, [AlwaysSkipPeer()], bank, [test], n_draws=4, seed=1, on_error=legacy_on_err)
+    assert legacy_captured == [("sbi_simformer", "in_distribution", "fit")]
