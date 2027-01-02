@@ -1283,7 +1283,7 @@ def make_mc_sir_vs_seir() -> ModelComparisonTask:
                 out[:, col] = obs_scale * inf
         return out
 
-    # Precompute 64x64 2D prior midpoint quadrature trajectories for both SIR and SEIR
+    # Precompute 64x64 coarse prior scan + local adaptive 49x49 zoomed Riemann refinement per obs
     n_grid = 64
     z_lim = 4.5
     dz = (2.0 * z_lim) / n_grid
@@ -1292,12 +1292,47 @@ def make_mc_sir_vs_seir() -> ModelComparisonTask:
     z0_f, z1_f = Z0.ravel(), Z1.ravel()
     beta_g = np.exp(mu_b + sd_b * z0_f)
     gamma_g = np.exp(mu_g + sd_g * z1_f)
-    log_w_raw = -0.5 * (z0_f * z0_f + z1_f * z1_f)
-    log_w = log_w_raw - float(logsumexp(log_w_raw))
+    # Exact 2D Gaussian Riemann cell measure log(dz^2 / (2*pi)) - 0.5 ||z||^2
+    log_cell_coarse = 2.0 * math.log(dz) - _LOG_2PI - 0.5 * (z0_f * z0_f + z1_f * z1_f)
     traj_sir = _ode_trajectories(beta_g, gamma_g, with_exposed=False)
     traj_seir = _ode_trajectories(beta_g, gamma_g, with_exposed=True)
     c_lik = -0.5 * n_obs * math.log(2.0 * math.pi * obs_sd * obs_sd)
     inv_2v = 0.5 / (obs_sd * obs_sd)
+
+    def _adaptive_log_evidence(y_vec: np.ndarray, traj_coarse: np.ndarray, *, with_exposed: bool) -> float:
+        d_c = traj_coarse - y_vec[None, :]
+        ll_c = c_lik - inv_2v * np.sum(d_c * d_c, axis=1)
+        log_post_c = log_cell_coarse + ll_c
+        log_z_coarse = float(logsumexp(log_post_c))
+        # Estimate local posterior box around coarse weights (or MAP if single-cell peaked)
+        w_c = np.exp(log_post_c - log_z_coarse)
+        m0 = float(np.sum(w_c * z0_f))
+        m1 = float(np.sum(w_c * z1_f))
+        s0 = max(math.sqrt(max(float(np.sum(w_c * (z0_f - m0) ** 2)), 0.0)), 0.75 * dz)
+        s1 = max(math.sqrt(max(float(np.sum(w_c * (z1_f - m1) ** 2)), 0.0)), 0.75 * dz)
+        # Zoom a fine 33x33 midpoint grid over [m - 5*s, m + 5*s] capped to [-5.5, 5.5]
+        lo0, hi0 = max(-5.5, m0 - 5.0 * s0), min(5.5, m0 + 5.0 * s0)
+        lo1, hi1 = max(-5.5, m1 - 5.0 * s1), min(5.5, m1 + 5.0 * s1)
+        n_fine = 33
+        dz0 = (hi0 - lo0) / n_fine
+        dz1 = (hi1 - lo1) / n_fine
+        zf0 = lo0 + (np.arange(n_fine, dtype=np.float64) + 0.5) * dz0
+        zf1 = lo1 + (np.arange(n_fine, dtype=np.float64) + 0.5) * dz1
+        ZF0, ZF1 = np.meshgrid(zf0, zf1, indexing="ij")
+        f0, f1 = ZF0.ravel(), ZF1.ravel()
+        traj_f = _ode_trajectories(
+            np.exp(mu_b + sd_b * f0), np.exp(mu_g + sd_g * f1), with_exposed=with_exposed
+        )
+        d_f = traj_f - y_vec[None, :]
+        ll_f = c_lik - inv_2v * np.sum(d_f * d_f, axis=1)
+        log_cell_f = math.log(dz0 * dz1) - _LOG_2PI - 0.5 * (f0 * f0 + f1 * f1)
+        log_z_in = float(logsumexp(log_cell_f + ll_f))
+        # Combine exact fine inner integral with coarse integral strictly outside the zoomed box
+        outside = (z0_f < lo0) | (z0_f > hi0) | (z1_f < lo1) | (z1_f > hi1)
+        if np.any(outside):
+            log_z_out = float(logsumexp(log_post_c[outside]))
+            return float(np.logaddexp(log_z_in, log_z_out))
+        return log_z_in
 
     def simulate_model(model_idx: int, n: int, rng: np.random.Generator) -> np.ndarray:
         n = int(n)
@@ -1311,12 +1346,8 @@ def make_mc_sir_vs_seir() -> ModelComparisonTask:
         lm0 = np.empty(y.shape[0], dtype=np.float64)
         lm1 = np.empty(y.shape[0], dtype=np.float64)
         for i in range(y.shape[0]):
-            d0 = traj_sir - y[i][None, :]
-            d1 = traj_seir - y[i][None, :]
-            ll0 = c_lik - inv_2v * np.sum(d0 * d0, axis=1)
-            ll1 = c_lik - inv_2v * np.sum(d1 * d1, axis=1)
-            lm0[i] = float(logsumexp(log_w + ll0))
-            lm1[i] = float(logsumexp(log_w + ll1))
+            lm0[i] = _adaptive_log_evidence(y[i], traj_sir, with_exposed=False)
+            lm1[i] = _adaptive_log_evidence(y[i], traj_seir, with_exposed=True)
         return lm0, lm1
 
     return ModelComparisonTask(
@@ -1326,7 +1357,7 @@ def make_mc_sir_vs_seir() -> ModelComparisonTask:
         prior_prob_m1=0.5,
         simulate_model=simulate_model,
         exact_log_marginal_liks=exact_log_marginal_liks,
-        description="Mechanistic epidemiological model comparison: SIR vs SEIR ODE with 2D quadrature marginal likelihoods.",
+        description="Mechanistic epidemiological model comparison: SIR vs SEIR ODE with adaptive 2D quadrature marginal likelihoods.",
     )
 
 

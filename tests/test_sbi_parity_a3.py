@@ -69,6 +69,8 @@ def test_sbibm_sir_ode_and_gw_chirp_lowsnr_properties():
     ref_draws = sir.reference_posterior(y_sir[0], 512, rng)
     assert ref_draws.shape == (512, 2)
     assert np.all(np.isfinite(ref_draws)) and np.all(ref_draws > 0.0)
+    # Rotated principal-axis Stage-3 grid must yield well-resolved non-collapsed posterior draws
+    assert np.unique(np.round(ref_draws[:, 0], 6)).size > 200
 
     gw = make_gw_chirp_lowsnr_structured()
     assert gw.family_id == "gw_chirp_lowsnr"
@@ -102,23 +104,32 @@ def test_missing_obs_mcar_and_block_robustness_banks():
         "missing_obs_mcar",
         "missing_obs_block",
     ]
-    mcar_y = banks_all[1].test_ys
-    block_y = banks_all[2].test_ys
-    assert np.isnan(mcar_y).any() and not np.isnan(mcar_y).all()
-    # Every row in missing_obs_block has a contiguous block of length max(1, 10 // 4) == 2 NaNs
-    for row in block_y:
-        nan_idx = np.flatnonzero(np.isnan(row))
-        assert nan_idx.size == 2
-        assert nan_idx[1] - nan_idx[0] == 1
+    mcar_bank = banks_all[1]
+    block_bank = banks_all[2]
+    assert mcar_bank.obs_mask is not None and block_bank.obs_mask is not None
+    # test_ys stays strictly finite (zero-imputed) so _conditions never conflates missingness with NaN padding
+    assert np.all(np.isfinite(mcar_bank.test_ys))
+    assert np.all(np.isfinite(block_bank.test_ys))
+    assert (~mcar_bank.obs_mask).any() and mcar_bank.obs_mask.any()
+    assert np.all(np.any(mcar_bank.obs_mask, axis=1))
+    assert np.all(mcar_bank.test_ys[~mcar_bank.obs_mask] == 0.0)
+    # Every row in missing_obs_block has a contiguous block of length max(1, 10 // 4) == 2 False entries
+    for row_mask, row_y in zip(block_bank.obs_mask, block_bank.test_ys):
+        miss_idx = np.flatnonzero(~row_mask)
+        assert miss_idx.size == 2
+        assert miss_idx[1] - miss_idx[0] == 1
+        assert np.all(row_y[miss_idx] == 0.0)
 
     # Nested set preserves discrete group IDs in column 0 under both MCAR and block masking
     nested = make_nested_hierarchical_normal_structured()
     b_mcar = build_shared_test_bank(nested, 6, 32, 0, seed=7, scenario="missing_obs_mcar")
     b_block = build_shared_test_bank(nested, 6, 32, 0, seed=7, scenario="missing_obs_block")
-    assert not np.isnan(b_mcar.test_ys[..., 0]).any()
-    assert np.isnan(b_mcar.test_ys[..., 1:]).any()
-    assert not np.isnan(b_block.test_ys[..., 0]).any()
-    assert np.isnan(b_block.test_ys[..., 1:]).any()
+    assert b_mcar.obs_mask is not None and b_block.obs_mask is not None
+    assert np.all(np.isfinite(b_mcar.test_ys)) and np.all(np.isfinite(b_block.test_ys))
+    assert np.all(b_mcar.obs_mask[..., 0])
+    assert (~b_mcar.obs_mask[..., 1:]).any()
+    assert np.all(b_block.obs_mask[..., 0])
+    assert (~b_block.obs_mask[..., 1:]).any()
 
 
 def test_mc_sir_vs_seir_mechanistic_track_e():
