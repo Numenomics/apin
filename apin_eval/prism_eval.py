@@ -2208,12 +2208,15 @@ def _ddm_reference_posterior(
 
     n_chains = 8
     n_init = 512
+    a_margin = min(1e-4, 0.1 * (a_hi - a_lo))
+    w_margin = min(1e-4, 0.1 * (w_hi - w_lo))
+    t0_margin = min(1e-4, 0.1 * (t0_hi - t0_lo))
     init_th = np.column_stack(
         (
             rng.normal(0.0, 1.5, n_init),
-            rng.uniform(a_lo + 1e-4, a_hi - 1e-4, n_init),
-            rng.uniform(w_lo + 1e-4, w_hi - 1e-4, n_init),
-            rng.uniform(t0_lo + 1e-4, t0_hi - 1e-4, n_init),
+            rng.uniform(a_lo + a_margin, a_hi - a_margin, n_init),
+            rng.uniform(w_lo + w_margin, w_hi - w_margin, n_init),
+            rng.uniform(t0_lo + t0_margin, t0_hi - t0_margin, n_init),
         )
     )
     init_lp = _ddm_log_posterior_batch(init_th, choices, rts)
