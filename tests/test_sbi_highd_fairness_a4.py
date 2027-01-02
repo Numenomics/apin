@@ -113,6 +113,15 @@ def test_structural_misspec_scenario_uses_misspecified_simulator_and_attaches_wo
     with pytest.raises(ValueError, match="misspecified_simulate"):
         build_shared_test_bank(sf_no_misspec, 4, 8, 2, 42, scenario="structural_misspec")
 
+    # Shape mismatch from misspecified_simulate must fail closed instead of silently reshaping
+    sf_bad_shape = StructuredFamily(
+        base=gf,
+        param_bounds=(ParamBound(), ParamBound()),
+        misspecified_simulate=lambda th, rng: np.zeros((len(th), 5)),
+    )
+    with pytest.raises(ValueError, match="expected"):
+        build_shared_test_bank(sf_bad_shape, 4, 8, 0, 42, scenario="structural_misspec")
+
 
 def test_sbi_peer_high_d_trial_net_npe_cap_and_simformer_scaling_guards() -> None:
     recorded: dict[str, object] = {}
@@ -137,13 +146,25 @@ def test_sbi_peer_high_d_trial_net_npe_cap_and_simformer_scaling_guards() -> Non
     fake_torch.as_tensor = lambda arr, dtype=None, device=None: FakeTensor(arr)
 
     class FakeZukoNSFConfig:
-        def __init__(self, *, embedding_net=None, z_score_condition="independent", hidden_features=50, num_transforms=5, bins=8):
+        def __init__(
+            self,
+            *,
+            embedding_net=None,
+            z_score_condition="independent",
+            hidden_features=50,
+            num_transforms=5,
+            num_bins=8,
+            **kwargs,
+        ):
+            if "bins" in kwargs:
+                raise TypeError("got multiple values for keyword argument 'bins'")
             recorded["zuko_cfg"] = {
                 "embedding_net": embedding_net,
                 "z_score_condition": z_score_condition,
                 "hidden_features": hidden_features,
                 "num_transforms": num_transforms,
-                "bins": bins,
+                "num_bins": num_bins,
+                "extra_kwargs": dict(kwargs),
             }
 
     class FakePermInv:
@@ -200,11 +221,12 @@ def test_sbi_peer_high_d_trial_net_npe_cap_and_simformer_scaling_guards() -> Non
         SbiPeerMethod(method_kind="npe")._fit(bank_128, w128, np.random.default_rng(1))
         assert recorded["trial_net_output_dim"] == 128
 
-        # 2. Dense 256D caps NPE spline bins=6 and hidden_features=256
+        # 2. Dense 256D caps NPE spline num_bins=6 (never passes duplicate bins) and hidden_features=256
         bank_256 = _make_dummy_bank(256, 128, obs_kind="dense")
         w256 = np.zeros((bank_256.n_sim, 256), dtype=np.float32)
         SbiPeerMethod(method_kind="npe")._fit(bank_256, w256, np.random.default_rng(2))
-        assert recorded["zuko_cfg"]["bins"] == 6  # type: ignore[index]
+        assert recorded["zuko_cfg"]["num_bins"] == 6  # type: ignore[index]
+        assert recorded["zuko_cfg"]["extra_kwargs"] == {}  # type: ignore[index]
         assert recorded["zuko_cfg"]["hidden_features"] == 256  # type: ignore[index]
 
         # 3. Simformer at T=512 uses batch floor 16 and observation_chunk=1
@@ -230,12 +252,23 @@ def test_bayesflow_peer_high_d_summary_dim_caps_and_chunked_sampling() -> None:
     recorded: dict[str, object] = {"sample_chunks": []}
 
     class FakeCouplingFlow:
-        def __init__(self, *, transform="affine", depth=6, bins=8, subnet_kwargs=None):
+        def __init__(
+            self,
+            *,
+            transform="affine",
+            depth=6,
+            subnet_kwargs=None,
+            transform_kwargs=None,
+            **kwargs,
+        ):
+            if "bins" in kwargs:
+                raise ValueError("Unrecognized keyword argument: 'bins'")
             recorded["net"] = {
                 "transform": transform,
                 "depth": depth,
-                "bins": bins,
+                "transform_kwargs": transform_kwargs,
                 "subnet_kwargs": subnet_kwargs,
+                "extra_kwargs": dict(kwargs),
             }
 
     class FakeSetTransformer:
@@ -292,14 +325,58 @@ def test_bayesflow_peer_high_d_summary_dim_caps_and_chunked_sampling() -> None:
         BayesFlowPeerMethod(architecture="coupling_affine")._fit(bank_seq, w15, np.random.default_rng(2))
         assert recorded["seq_summary_dim"] == 64
 
-        # 3. Spline 256D caps depth=4, bins=6 and chunks sample() into <= 8 observations
+        # 3. Spline 256D caps depth=4, transform_kwargs={"bins": 6} (not top-level bins) and chunks sample() <= 8
         bank_256 = _make_dummy_bank(256, 128, obs_kind="dense")
         w256 = np.zeros((bank_256.n_sim, 256), dtype=np.float32)
         method = BayesFlowPeerMethod(architecture="coupling_spline")
         payload = method._fit(bank_256, w256, np.random.default_rng(3))
         assert recorded["net"]["depth"] == 4  # type: ignore[index]
-        assert recorded["net"]["bins"] == 6  # type: ignore[index]
+        assert recorded["net"]["transform_kwargs"] == {"bins": 6}  # type: ignore[index]
+        assert recorded["net"]["extra_kwargs"] == {}  # type: ignore[index]
         payload["item_dim"] = 1
         draws = method._sample(payload, np.zeros((20, 128), dtype=np.float64), 4, np.random.default_rng(4))
         assert draws.shape == (20, 4, 256)
         assert recorded["sample_chunks"] == [8, 8, 4]
+
+
+def test_evaluate_frozen_banks_propagates_skipped_oom_scaling_status() -> None:
+    from apin_eval.prism_eval import evaluate_frozen_banks
+
+    gf = GenerativeFamily(
+        family_id="skip_demo",
+        access="simulator",
+        theta_dim=2,
+        obs_dim=2,
+        sample_prior=lambda n, rng: rng.normal(size=(n, 2)),
+        simulate=lambda th, rng: th + 0.1 * rng.normal(size=th.shape),
+    )
+    sf = StructuredFamily(base=gf, param_bounds=(ParamBound(), ParamBound()))
+    bank = _make_dummy_bank(2, 2, n_sim=16)
+    bank = SharedSimulationBank(
+        family_id="skip_demo",
+        param_bounds=sf.param_bounds,
+        obs_kind="dense",
+        item_dim=1,
+        thetas=bank.thetas,
+        ys_dense=bank.ys_dense,
+        ys_fixed=bank.ys_fixed,
+    )
+    test = build_shared_test_bank(sf, n_eval=2, n_draws=4, n_ref_cases=0, seed=1)
+
+    class AlwaysSkipPeer:
+        method_id = "sbi_simformer"
+        capability = "posterior_sampler"
+
+        def fit_from_bank(self, b, rng):
+            raise ScalingSkipError("tokens=1024 > 768")
+
+    captured: list[dict[str, object]] = []
+
+    def on_err(mid, scen, exc, **details):
+        captured.append({"method_id": mid, "scenario": scen, "exc": exc, **details})
+
+    reports, rows = evaluate_frozen_banks(sf, [AlwaysSkipPeer()], bank, [test], n_draws=4, seed=1, on_error=on_err)
+    assert reports == () and rows == ()
+    assert len(captured) == 1
+    assert captured[0]["status"] == "skipped_oom_scaling"
+    assert captured[0]["phase"] == "fit"

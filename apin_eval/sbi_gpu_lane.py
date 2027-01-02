@@ -708,17 +708,20 @@ def run_gpu_sbi_benchmark(
                     method_errs: list[dict[str, Any]] = []
 
                     def _capture_err(mid: str, scen: str, exc: Exception, **details: Any) -> None:
+                        custom_status = getattr(exc, "status", None)
                         err_rec = {
                             "method_id": mid,
                             "family_id": sf.family_id,
                             "scenario": scen,
                             "seed": seed,
                             "n_sim": budget,
-                            "status": f"error:{type(exc).__name__}: {exc}",
+                            "status": custom_status if custom_status is not None else f"error:{type(exc).__name__}: {exc}",
                             "phase": details.get("phase"),
                             "elapsed_s": details.get("elapsed_s"),
                             "hardware_used": details.get("hardware_used", "unknown"),
                         }
+                        if custom_status is not None:
+                            err_rec["error_detail"] = str(exc)
                         method_errs.append(err_rec)
 
                     with GpuMemoryMonitor(enable_nvidia_smi_poll=enable_nvidia_smi_poll) as mem:

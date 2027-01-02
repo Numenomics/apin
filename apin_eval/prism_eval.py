@@ -13,6 +13,7 @@ import math
 import os
 import sys
 import time
+import warnings
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -2769,7 +2770,20 @@ def build_shared_test_bank(
     elif scenario == "structural_misspec":
         if sf.misspecified_simulate is None:
             raise ValueError(f"family {sf.family_id!r} does not define misspecified_simulate")
-        y = sf.misspecified_simulate(th, rng)
+        y = np.asarray(sf.misspecified_simulate(th, rng), dtype=np.float64)
+        if y.ndim < 2 or y.shape[0] != n_eval:
+            raise ValueError(
+                f"misspecified_simulate returned shape {y.shape}; expected leading dimension {n_eval}"
+            )
+        if sf.variable_n_range:
+            if y.size % (n_eval * sf.item_dim) != 0:
+                raise ValueError(
+                    f"misspecified_simulate returned shape {y.shape} not divisible by n_eval*item_dim ({n_eval}*{sf.item_dim})"
+                )
+        elif y.shape != (n_eval, sf.obs_dim):
+            raise ValueError(
+                f"misspecified_simulate returned shape {y.shape}; expected {(n_eval, sf.obs_dim)}"
+            )
     else:
         y = sf.base.simulate(th, rng)
     if sf.variable_n_range:
@@ -3416,7 +3430,12 @@ def evaluate_frozen_banks(
         params = inspect.signature(on_error).parameters
         details = {}
         if "phase" in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
-            details = {"phase": phase, "elapsed_s": elapsed, "hardware_used": hardware}
+            details = {
+                "phase": phase,
+                "elapsed_s": elapsed,
+                "hardware_used": hardware,
+                "status": getattr(exc, "status", "error"),
+            }
         on_error(method.method_id, test.scenario, exc, **details)
 
     results = []
@@ -3939,20 +3958,39 @@ def _build_early_stopping(keras: Any, *, patience: int, start_from_epoch: int = 
 
 
 class ScalingSkipError(RuntimeError):
-    """Raised when a peer exceeds its explicit token/memory scaling cap (never silently dropped)."""
+    """Raised when a peer exceeds its explicit token/memory scaling cap (never silently dropped).
+
+    Propagated through `evaluate_frozen_banks(..., on_error=...)` with `status="skipped_oom_scaling"`
+    so runners such as `sbi_gpu_lane` record an explicit skip status instead of crashing or dropping.
+    """
 
     status: str = "skipped_oom_scaling"
 
 
-def _filter_accepted_kwargs(callable_obj: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Filter keyword arguments to those accepted by `callable_obj` across library minor versions."""
+def _named_keyword_params(callable_obj: Any) -> set[str] | None:
+    """Return explicit keyword-accepting parameter names (excluding `POSITIONAL_ONLY` / `*args` / `**kwargs`)."""
     try:
         params = inspect.signature(callable_obj).parameters
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        warnings.warn(
+            f"Could not inspect signature of {callable_obj!r} ({exc}); skipping optional kwargs",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return None
+    return {
+        name
+        for name, p in params.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
+def _filter_accepted_kwargs(callable_obj: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter keyword arguments strictly to explicit named keyword parameters of `callable_obj`."""
+    named = _named_keyword_params(callable_obj)
+    if named is None:
         return {}
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return dict(kwargs)
-    return {k: v for k, v in kwargs.items() if k in params}
+    return {k: v for k, v in kwargs.items() if k in named}
 
 
 class BayesFlowPeerMethod(_UnconstrainedPeer):
@@ -4043,7 +4081,7 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
             if bank.theta_dim >= 256:
                 net_kwargs.update(
                     depth=4,
-                    bins=6,
+                    transform_kwargs={"bins": 6},
                     subnet_kwargs={"widths": (256, 256), "dropout": 0.1},
                 )
         elif self.architecture == "coupling_affine" and bank.theta_dim >= 256:
@@ -4110,7 +4148,6 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
         return {
             "workflow": workflow,
             "kind": kind,
-            "theta_dim": bank.theta_dim,
             "obs_chunk": 8 if bank.theta_dim >= 256 else None,
             "density": self.capability == "normalized_posterior",
             "hardware_used": self.hardware_used,
@@ -4221,12 +4258,13 @@ class SbiPeerMethod(_UnconstrainedPeer):
                 config = getattr(nets, "VEScoreConfig", None)
             config_opts: dict[str, Any] = {}
             if self.method_kind == "npe" and config is not None and bank.theta_dim >= 256:
-                config_opts.update(
-                    _filter_accepted_kwargs(
-                        config,
-                        {"hidden_features": 256, "num_transforms": 5, "bins": 6, "num_bins": 6},
-                    )
-                )
+                named_cfg = _named_keyword_params(config) or set()
+                npe_cap: dict[str, Any] = {"hidden_features": 256, "num_transforms": 5}
+                if "num_bins" in named_cfg:
+                    npe_cap["num_bins"] = 6
+                elif "bins" in named_cfg:
+                    npe_cap["bins"] = 6
+                config_opts.update(_filter_accepted_kwargs(config, npe_cap))
             if bank.obs_kind in {"exchangeable_set", "nested_set"}:
                 embedding = importlib.import_module("sbi.neural_nets.embedding_nets")
                 params = inspect.signature(config).parameters
