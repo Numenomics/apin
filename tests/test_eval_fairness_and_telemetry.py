@@ -1132,8 +1132,16 @@ def test_v010_delta_sweep_exporter_invariants_and_fail_closed(tmp_path: Path) ->
     assert payload["provenance"]["engine"]["numenomics_git_sha"] == v010.EXPECTED_NUMENOMICS_GIT_SHA
     assert payload["provenance"]["engine"]["worker_sha256"] == v010.EXPECTED_WORKER_SHA256
     assert payload["provenance"]["delta_sweep"]["competitor_archive_rev"] == "v0.9.0"
+    assert payload["provenance"]["delta_sweep"]["calibration_probe"]["v010_n_shards"] == 45
+    assert payload["provenance"]["carried_over"]["gpu_t4"]["carried_over_from_rev"] == "v0.9.0"
+    assert payload["provenance"]["carried_over"]["prism_sbi"]["carried_over_from_rev"] == "v0.9.0"
+    assert payload["provenance"]["carried_over"]["pfn_ppd"]["carried_over_from_rev"] == "v0.9.0"
     assert payload["paper_evals"]["n_targets"] == 35
     assert payload["cross_ppl"]["n_targets"] == 13
+    sbi_payload = v010.build_prism_sbi(baselines)
+    pfn_payload = v010.build_pfn_ppd(baselines)
+    assert sbi_payload is not None and sbi_payload["provenance"]["carried_over_from_rev"] == "v0.9.0"
+    assert pfn_payload is not None and pfn_payload["provenance"]["carried_over_from_rev"] == "v0.9.0"
 
     # Fail closed on missing cells, quarantined shard, wrong SHA, wrong worker SHA-256,
     # non-zero throttles, host path leak, private target id, or budget mismatch.
@@ -1195,8 +1203,17 @@ def test_v010_delta_sweep_exporter_invariants_and_fail_closed(tmp_path: Path) ->
             for cid, m_map in src_dev["per_case"].items()
         },
     }
-    with pytest.raises(ValueError, match="private target id"):
+    with pytest.raises(ValueError, match="private"):
         v010.load_v010_delta_run(_write_case("bad_priv.json", bad_priv), "v08_dev", expected_methods)
+
+    for marker_name, marker_val in (
+        ("bad_hyphen_marker.json", "priv" + "-secret-pack"),
+        ("bad_holdout_marker.json", "private" + "_holdout_suite"),
+        ("bad_pack_marker.json", "apin" + "-private/pack"),
+    ):
+        bad_marker = {**src_dev, "session_id": marker_val}
+        with pytest.raises(ValueError, match="private"):
+            v010.load_v010_delta_run(_write_case(marker_name, bad_marker), "v08_dev", expected_methods)
 
     bad_budget = {**src_dev, "budget": {**src_dev["budget"], "max_seconds": 999}}
     with pytest.raises(ValueError, match="budget mismatch"):

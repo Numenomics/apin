@@ -406,9 +406,31 @@ test("v0.10.0 exports all 32 m0pad CPU + 3 GPU + 13 Cross-PPL targets, delta-swe
   assert.equal(v0100.provenance.delta_sweep.competitor_archive_rev, "v0.9.0");
   assert.equal(v0100.provenance.delta_sweep.competitor_archive_numenomics_sha.slice(0, 8), "ca804b87");
   assert.equal(v0100.provenance.delta_sweep.competitor_archive_splits.length, 8);
+  assert.deepEqual(v0100.provenance.delta_sweep.carried_over_companions, [
+    "competitor_baselines",
+    "gpu_t4",
+    "pfn_ppd",
+    "prism_sbi",
+    "reactive_retry",
+  ]);
+  assert.equal(v0100.provenance.delta_sweep.calibration_probe.v010_n_shards, 45);
+  assert.equal(v0100.provenance.carried_over.gpu_t4.carried_over_from_rev, "v0.9.0");
+  assert.equal(v0100.provenance.carried_over.gpu_t4.n_targets, 3);
+  assert.equal(v0100.provenance.carried_over.prism_sbi.carried_over_from_rev, "v0.9.0");
+  assert.equal(v0100.provenance.carried_over.pfn_ppd.carried_over_from_rev, "v0.9.0");
+  assert.equal(v0100.provenance.carried_over.reactive_retry.carried_over_from_rev, "v0.9.0");
   assert.match(v0100.provenance.methodology_note, /84a2f833/);
   assert.match(v0100.provenance.methodology_note, /ca804b87/);
   assert.match(v0100.provenance.methodology_note, /2270 MHz/);
+  assert.match(v0100.provenance.methodology_note, /0\.0031%–0\.971%/);
+  assert.match(v0100.provenance.methodology_note, /0\.04535–0\.04684s/);
+  assert.match(v0100.provenance.methodology_note, /GPU T4 targets/);
+  const v010Prism = require("../web/data/releases/v0.10.0_prism_sbi.json");
+  const v010Pfn = require("../web/data/releases/v0.10.0_pfn_ppd.json");
+  assert.equal(v010Prism.provenance.carried_over_from_rev, "v0.9.0");
+  assert.match(v010Prism.provenance.carried_over_note, /9b07f01d8681979262bc6e2a34755d9411e8df62/);
+  assert.equal(v010Pfn.provenance.carried_over_from_rev, "v0.9.0");
+  assert.match(v010Pfn.provenance.carried_over_note, /9b07f01d8681979262bc6e2a34755d9411e8df62/);
   const rawText = readFileSync(join(__dirname, "../web/data/releases/v0.10.0.json"), "utf8");
   assert.doesNotMatch(rawText, /\/home\//);
   assert.doesNotMatch(rawText, /\b(?:pdb_)?priv_/i);

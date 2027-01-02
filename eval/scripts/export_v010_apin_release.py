@@ -26,7 +26,6 @@ import argparse
 import copy
 import json
 import pathlib
-import re
 import statistics
 import sys
 from typing import Any
@@ -51,6 +50,12 @@ EXPECTED_NUMENOMICS_GIT_SHA = "84a2f833a6b73b6f2cff53282ca3377a635b1a3c"
 EXPECTED_WORKER_SHA256 = "cc713056f362bd6868ef2b6721d7796f9fa25c985638fbfb881ac887eb27ea18"
 COMPETITOR_ARCHIVE_REV = "v0.9.0"
 COMPETITOR_ARCHIVE_NUMENOMICS_SHA = "ca804b871679f018e234b1ff95971fa4ddea9764"
+CARRIED_OVER_BASELINE_SHA = "9b07f01d8681979262bc6e2a34755d9411e8df62"
+CARRIED_OVER_NOTE = (
+    "Carried over unchanged from locked baseline "
+    f"(numenomics_git_sha {CARRIED_OVER_BASELINE_SHA}); "
+    "not re-run in the v0.10.0 m0pad CPU delta sweep."
+)
 
 SOURCE_FORMAT = v05.SOURCE_FORMAT
 SCHEMA = v05.SCHEMA
@@ -91,21 +96,37 @@ V010_CROSS_PPL_FILE: tuple[str, str, str] = (
     "sota_bakeoff_v090_pymc_jax.json",
 )
 NUMENOMICS_CANONICAL_METHODS = frozenset({v05.CPU_HERO, v05.CPU_BLACKBOX})
-_PRIVATE_ID_RE = re.compile(r"(?<![a-z0-9])(?:pdb_)?priv_[a-z0-9_]+\b", re.IGNORECASE)
+_PRIVATE_ID_RE = model_sources._PRIVATE
 
-METHODOLOGY_NOTE = (
-    "Same-host m0pad (AMD Ryzen 5 PRO 5650U, boost=0, governor=performance, cpus=0,2,4,6, 0 thermal throttle "
-    "events) delta sweep at single-SHA numenomics@84a2f833 (--profile dist fat-LTO, worker SHA-256 cc713056) "
-    "and apin@af8629ad, reusing the locked canonical v0.9.0 flat-2270 MHz competitor baselines (ca804b87 "
-    "archive) for zero-drift apples-to-apples comparison: 0 missing cells (308/308 v0.10.0 Numenomics delta "
-    "cells + 1,412/1,412 locked v0.9.0 competitor cells = 1,720/1,720 public cells across all 8 splits), "
-    "0 quarantined shards, 0 thermal throttle events, and 0.18%–0.97% shard calibration probe drift across "
-    "all 45 v0.10.0 shards (before_s 0.0458–0.0464s matching v0.9.0's 0.0457–0.0468s active sampling speed). "
-    "As on post-reboot m0pad (scaling_min_freq=1111720), idle compile-gap frequency dips widened reported "
-    "max_freq_spread_pct on 6/8 splits (2.52%–20.81%; max_temp_spread_c 0.06–1.63°C, 0 throttling) while "
-    "v08_dev (0.04%) and v09_pymc_jax (0.00%) passed thermal_audit directly and active sampling stayed locked "
-    "at 2270 MHz. Stale v0.9.0-paired risk contrasts are stripped from carried-over competitor cells."
-)
+
+def _format_methodology_note(
+    v010_drifts: list[float],
+    v010_befores: list[float],
+    v090_befores: list[float],
+) -> str:
+    v10_d_lo = f"{min(v010_drifts) * 100:.4f}%"
+    v10_d_hi = f"{max(v010_drifts) * 100:.3f}%"
+    v10_b_lo = f"{min(v010_befores):.5f}"
+    v10_b_hi = f"{max(v010_befores):.5f}"
+    v09_b_lo = f"{min(v090_befores):.5f}"
+    v09_b_hi = f"{max(v090_befores):.5f}"
+    return (
+        "Same-host m0pad (AMD Ryzen 5 PRO 5650U, boost=0, governor=performance, cpus=0,2,4,6, 0 thermal throttle "
+        "events) delta sweep at single-SHA numenomics@84a2f833 (--profile dist fat-LTO, worker SHA-256 cc713056) "
+        "and apin@af8629ad, reusing the locked canonical v0.9.0 flat-2270 MHz competitor baselines (ca804b87 "
+        "archive) for zero-drift apples-to-apples comparison: 0 missing cells (308/308 v0.10.0 Numenomics delta "
+        "cells + 1,412/1,412 locked v0.9.0 competitor cells = 1,720/1,720 public cells across all 8 splits), "
+        f"0 quarantined shards, 0 thermal throttle events, and {v10_d_lo}–{v10_d_hi} shard calibration probe drift "
+        f"across all {len(v010_drifts)} v0.10.0 shards (before_s {v10_b_lo}–{v10_b_hi}s matching v0.9.0's "
+        f"{v09_b_lo}–{v09_b_hi}s active sampling speed). As on post-reboot m0pad (scaling_min_freq=1111720), idle "
+        "compile-gap frequency dips widened reported max_freq_spread_pct on 6/8 splits (2.52%–20.81%; "
+        "max_temp_spread_c 0.06–1.63°C, 0 throttling) while v08_dev (0.04%) and v09_pymc_jax (0.00%) passed "
+        "thermal_audit directly and active sampling stayed locked at 2270 MHz. Stale v0.9.0-paired risk contrasts "
+        "are stripped from carried-over competitor cells. The 3 GPU T4 targets "
+        "(sota_bakeoff_gput4_{dev,val,holdout}.json, 2026-12-15), Prism SBI (9b07f01d), Epistemic PFN (9b07f01d), "
+        "and Stage 4 reactive-retry competitor cells (ca804b87) are carried over unchanged from the locked v0.9.0 "
+        "baseline and were not re-run in this m0pad CPU delta sweep."
+    )
 REACTIVE_RETRY_METHODOLOGY_NOTE = (
     "Locked v0.9.0 Stage 4 reactive practitioner retry competitor archive (36/36 cases, 141 case-method pairs, "
     "564/564 cells, 0 missing cells, 0 quarantined shards, 0 thermal throttle events on m0pad under boost=0, "
@@ -155,6 +176,9 @@ def load_v010_delta_run(
         raise ValueError(
             f"{path.name}: worker_sha256 {doc.get('worker_sha256')!r} != {EXPECTED_WORKER_SHA256!r}"
         )
+    raw_text = path.read_text(encoding="utf-8")
+    if _PRIVATE_ID_RE.search(raw_text):
+        raise ValueError(f"{path.name}: private holdout marker leaked into public split")
     for cid in doc.get("case_ids") or ():
         if _PRIVATE_ID_RE.search(str(cid)):
             raise ValueError(f"{path.name}: private target id {cid!r} leaked into public split")
@@ -420,6 +444,24 @@ def build_release(
     }
     detected_seeds: list[int] = []
     thermal: dict[str, Any] = {}
+    v010_shard_drifts: list[float] = []
+    v010_shard_befores: list[float] = []
+    v090_shard_befores: list[float] = []
+
+    def _record_shard_cal(delta_doc: dict[str, Any], archive_doc: dict[str, Any]) -> None:
+        for sh in delta_doc.get("shards") or ():
+            cal = sh.get("calibration") or {}
+            drift = v05.finite(cal.get("drift"))
+            before_s = v05.finite(cal.get("before_s"))
+            if drift is not None:
+                v010_shard_drifts.append(drift)
+            if before_s is not None:
+                v010_shard_befores.append(before_s)
+        for sh in archive_doc.get("shards") or ():
+            cal = sh.get("calibration") or {}
+            before_s = v05.finite(cal.get("before_s"))
+            if before_s is not None:
+                v090_shard_befores.append(before_s)
 
     def add(built: list[dict[str, Any]]) -> None:
         for target in built:
@@ -444,6 +486,7 @@ def build_release(
         if archive_suite != suite:
             raise ValueError(f"{delta_name}/{archive_name}: suite mismatch {suite!r} != {archive_suite!r}")
         merged_doc = merge_v010_with_v090_archive(delta_doc, archive_doc, expected_split, delta_name, archive_name)
+        _record_shard_cal(delta_doc, archive_doc)
         detected_seeds.append(v05.doc_seeds(merged_doc))
         if delta_doc.get("thermal_audit"):
             thermal[suite] = v081._canonicalize_thermal_audit(delta_doc["thermal_audit"])
@@ -508,6 +551,7 @@ def build_release(
         xp_delta_name,
         xp_archive_name,
     )
+    _record_shard_cal(xp_delta_doc, xp_archive_doc)
     if xp_delta_doc.get("thermal_audit"):
         thermal[xp_suite] = v081._canonicalize_thermal_audit(xp_delta_doc["thermal_audit"])
     sources.append({
@@ -533,6 +577,7 @@ def build_release(
 
     gpu: dict[str, Any] | None = None
     gpu_protocols: dict[str, Any] = {}
+    gpu_carried_sources: list[dict[str, Any]] = []
     for suite, name in v05.GPU_FILES:
         doc = _read(apin_dir / name)
         gpu = gpu if gpu is not None else doc.get("gpu")
@@ -544,6 +589,13 @@ def build_release(
             "file": name,
             "suite": suite,
             "schema": v05.GPU_SCHEMA,
+            "generated_at": doc.get("generated_at"),
+            "n_runs": len(doc.get("runs") or []),
+            "carried_over_from_rev": COMPETITOR_ARCHIVE_REV,
+        })
+        gpu_carried_sources.append({
+            "file": name,
+            "suite": suite,
             "generated_at": doc.get("generated_at"),
             "n_runs": len(doc.get("runs") or []),
         })
@@ -609,6 +661,76 @@ def build_release(
         f"{host_meta.get('gpu_model', 'GPU').replace('NVIDIA GeForce ', '')}"
     )
 
+    methodology_note = _format_methodology_note(
+        v010_shard_drifts,
+        v010_shard_befores,
+        v090_shard_befores,
+    )
+    carried_over: dict[str, Any] = {
+        "competitor_baselines": {
+            "carried_over_from_rev": COMPETITOR_ARCHIVE_REV,
+            "numenomics_git_sha": COMPETITOR_ARCHIVE_NUMENOMICS_SHA,
+            "n_splits": len(competitor_archive_sources),
+            "n_competitor_cells": sum(int(s["n_competitor_cells"]) for s in competitor_archive_sources),
+            "note": (
+                "Locked canonical v0.9.0 flat-2270 MHz m0pad competitor cells reused unchanged across all "
+                "7 Stan/BNN splits and v09_pymc_jax; stale v0.9.0-paired risk contrasts stripped."
+            ),
+        },
+        "gpu_t4": {
+            "carried_over_from_rev": COMPETITOR_ARCHIVE_REV,
+            "n_targets": len(gpu_carried_sources),
+            "files": [s["file"] for s in gpu_carried_sources],
+            "generated_at": [s["generated_at"] for s in gpu_carried_sources],
+            "note": (
+                "3 GPU T4 targets (sota_bakeoff_gput4_{dev,val,holdout}.json, 2026-12-15) carried over "
+                "unchanged from locked v0.9.0 baseline; not re-run in the v0.10.0 m0pad CPU delta sweep."
+            ),
+        },
+        **(
+            {
+                "prism_sbi": {
+                    "carried_over_from_rev": COMPETITOR_ARCHIVE_REV,
+                    "file": PRISM_SBI_OUT_NAME,
+                    "source": v05.PRISM_SBI_FILE,
+                    "numenomics_git_sha": CARRIED_OVER_BASELINE_SHA,
+                    "carried_over_note": CARRIED_OVER_NOTE,
+                }
+            }
+            if has_prism_sbi
+            else {}
+        ),
+        **(
+            {
+                "pfn_ppd": {
+                    "carried_over_from_rev": COMPETITOR_ARCHIVE_REV,
+                    "file": PFN_PPD_OUT_NAME,
+                    "source": v05.PFN_PPD_FILE,
+                    "numenomics_git_sha": CARRIED_OVER_BASELINE_SHA,
+                    "carried_over_note": CARRIED_OVER_NOTE,
+                }
+            }
+            if has_pfn_ppd
+            else {}
+        ),
+        **(
+            {
+                "reactive_retry": {
+                    "carried_over_from_rev": COMPETITOR_ARCHIVE_REV,
+                    "file": REACTIVE_RETRY_OUT_NAME,
+                    "source": v090.REACTIVE_RETRY_FILE,
+                    "competitor_archive_numenomics_sha": COMPETITOR_ARCHIVE_NUMENOMICS_SHA,
+                    "note": (
+                        "Stage 4 reactive practitioner retry competitor cells carried over unchanged from "
+                        "locked v0.9.0 archive and compared against v0.10.0 Cascade defaults."
+                    ),
+                }
+            }
+            if has_reactive_retry
+            else {}
+        ),
+    }
+
     payload: dict[str, Any] = {
         "schema": SCHEMA,
         "rev": REV,
@@ -622,7 +744,7 @@ def build_release(
             "scoring": "apin Referee v2: per-run iid@n and cross-replicate Bias-ESS",
             "iid_sizes": v05.iid_sizes_for(release_n_draws),
             "n_rel": "Capped at the run length. seeds.n_rel is included when a cap applies.",
-            "methodology_note": METHODOLOGY_NOTE,
+            "methodology_note": methodology_note,
             **({"reactive_retry_note": REACTIVE_RETRY_METHODOLOGY_NOTE} if has_reactive_retry else {}),
             "delta_sweep": {
                 "mode": "same_host_delta_sweep_reusing_locked_competitor_archive",
@@ -633,10 +755,27 @@ def build_release(
                 "numenomics_git_sha": EXPECTED_NUMENOMICS_GIT_SHA,
                 "worker_sha256": EXPECTED_WORKER_SHA256,
                 "apin_git_sha": APIN_GIT_SHA,
+                "calibration_probe": {
+                    "v010_n_shards": len(v010_shard_drifts),
+                    "v010_drift_pct_range": [
+                        round(min(v010_shard_drifts) * 100, 6),
+                        round(max(v010_shard_drifts) * 100, 6),
+                    ],
+                    "v010_before_s_range": [
+                        round(min(v010_shard_befores), 6),
+                        round(max(v010_shard_befores), 6),
+                    ],
+                    "v090_before_s_range": [
+                        round(min(v090_shard_befores), 6),
+                        round(max(v090_shard_befores), 6),
+                    ],
+                },
                 "competitor_archive_rev": COMPETITOR_ARCHIVE_REV,
                 "competitor_archive_numenomics_sha": COMPETITOR_ARCHIVE_NUMENOMICS_SHA,
                 "competitor_archive_splits": competitor_archive_sources,
+                "carried_over_companions": sorted(carried_over.keys()),
             },
+            "carried_over": carried_over,
             "sources": sources,
             "excluded": [],
             "method_canonical": raw_aliases,
@@ -812,6 +951,28 @@ def build_cascade_versions(release_payload: dict[str, Any]) -> dict[str, Any] | 
     }
 
 
+def build_prism_sbi(apin_dir: pathlib.Path) -> dict[str, Any] | None:
+    """Build ``v0.10.0_prism_sbi.json`` with explicit carry-over provenance."""
+    payload = v05.build_prism_sbi(apin_dir)
+    if payload is None:
+        return None
+    prov = dict(payload.get("provenance") or {})
+    prov["carried_over_from_rev"] = COMPETITOR_ARCHIVE_REV
+    prov["carried_over_note"] = CARRIED_OVER_NOTE
+    return {**payload, "provenance": prov}
+
+
+def build_pfn_ppd(apin_dir: pathlib.Path) -> dict[str, Any] | None:
+    """Build ``v0.10.0_pfn_ppd.json`` with explicit carry-over provenance."""
+    payload = v05.build_pfn_ppd(apin_dir)
+    if payload is None:
+        return None
+    prov = dict(payload.get("provenance") or {})
+    prov["carried_over_from_rev"] = COMPETITOR_ARCHIVE_REV
+    prov["carried_over_note"] = CARRIED_OVER_NOTE
+    return {**payload, "provenance": prov}
+
+
 def build_reactive_retry(apin_dir: pathlib.Path, release_payload: dict[str, Any]) -> dict[str, Any] | None:
     """Build ``v0.10.0_reactive_retry.json`` comparing v0.10.0 Cascade against locked v0.9.0 Stage 4 retries."""
     retry_payload = v090.build_reactive_retry(apin_dir, release_payload)
@@ -851,13 +1012,13 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"{REV}.json contains a local host path")
         if _PRIVATE_ID_RE.search(data.decode("utf-8")):
             raise ValueError(f"{REV}.json contains a private holdout identifier")
-        sbi_payload = v05.build_prism_sbi(args.apin_dir)
+        sbi_payload = build_prism_sbi(args.apin_dir)
         sbi_data = (
             v05.serialize(sbi_payload, max_bytes=MAX_SBI_BYTES, label=PRISM_SBI_OUT_NAME)
             if sbi_payload is not None
             else None
         )
-        pfn_payload = v05.build_pfn_ppd(args.apin_dir)
+        pfn_payload = build_pfn_ppd(args.apin_dir)
         pfn_data = (
             v05.serialize(pfn_payload, max_bytes=MAX_PFN_BYTES, label=PFN_PPD_OUT_NAME)
             if pfn_payload is not None
