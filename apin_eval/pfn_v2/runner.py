@@ -281,7 +281,9 @@ def _spot_check_density_norm(
         d = mu.shape[0]
         cov = 0.5 * (cov + cov.T)
         eigvals, eigvecs = np.linalg.eigh(cov)
-        cov_psd = (eigvecs * np.maximum(eigvals, 1e-4)) @ eigvecs.T
+        max_eig = float(np.max(eigvals)) if eigvals.size else 1.0
+        eig_floor = max(1e-10, 1e-5 * max(max_eig, 1e-10))
+        cov_psd = (eigvecs * np.maximum(eigvals, eig_floor)) @ eigvecs.T
         L = 1.05 * np.linalg.cholesky(cov_psd)
         df = 12.0
         L_inv = np.linalg.inv(L)
@@ -595,10 +597,16 @@ def evaluate_track_b(
                         and est.capability == "normalized_posterior"
                         and est.joint_log_prob_fn is not None
                     ):
-                        jfn = est.joint_log_prob_fn
+                        if est.joint_log_prob_batch_fn is not None:
+                            batch_fn = est.joint_log_prob_batch_fn
+                        else:
+                            jfn = est.joint_log_prob_fn
+                            batch_fn = lambda pts, fn=jfn: np.array(
+                                [float(fn(p)) for p in pts], dtype=np.float64
+                            )
                         density_norm = _spot_check_density_norm(
                             est.draws,
-                            lambda pts, fn=jfn: np.array([float(fn(p)) for p in pts], dtype=np.float64),
+                            batch_fn,
                             np.random.default_rng(seed * 263 + idx),
                             n_mc=1024,
                         )

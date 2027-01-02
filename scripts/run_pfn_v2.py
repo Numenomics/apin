@@ -21,6 +21,10 @@ from apin_eval.pfn_v2 import (
     LaplaceBaseline,
     LegacyNumenomicsPFNAutoBaseline,
     PriorOnlyControl,
+    RustPFNV2MartingaleSolver,
+    RustPFNV2TrackASolver,
+    RustPFNV2TrackBSolver,
+    RustPFNV2WorkerClient,
     SimpleSetFlowBaseline,
     TabICLBaseline,
     TabPFNV2Baseline,
@@ -39,6 +43,9 @@ def main() -> None:
     parser.add_argument("--include-tabpfn", action="store_true")
     parser.add_argument("--include-tabicl", action="store_true")
     parser.add_argument("--include-bayesflow", action="store_true")
+    parser.add_argument("--include-rust-pfn-v2", action="store_true")
+    parser.add_argument("--rust-pfn-v2-bin", type=Path, default=None)
+    parser.add_argument("--rust-pfn-v2-weights-dir", type=Path, default=None)
     parser.add_argument("--no-cascade-tasks", action="store_true")
     parser.add_argument("--setflow-epochs", type=int, default=50)
     args = parser.parse_args()
@@ -63,14 +70,31 @@ def main() -> None:
     if args.include_bayesflow:
         solvers.append(BayesFlowBaseline())
 
-    report = run_suite(
-        solvers,
-        preset_name=args.preset,
-        seed=args.seed,
-        out_json=args.out,
-        include_cascade_tasks=(False if args.no_cascade_tasks else None),
-    )
-    print(format_leaderboard(report))
+    rust_client: RustPFNV2WorkerClient | None = None
+    if args.include_rust_pfn_v2:
+        rust_client = RustPFNV2WorkerClient(args.rust_pfn_v2_bin)
+        if args.rust_pfn_v2_weights_dir is not None:
+            solvers.append(
+                RustPFNV2TrackASolver(
+                    weights_dir=args.rust_pfn_v2_weights_dir,
+                    client=rust_client,
+                )
+            )
+        solvers.append(RustPFNV2TrackBSolver(client=rust_client))
+        solvers.append(RustPFNV2MartingaleSolver(client=rust_client))
+
+    try:
+        report = run_suite(
+            solvers,
+            preset_name=args.preset,
+            seed=args.seed,
+            out_json=args.out,
+            include_cascade_tasks=(False if args.no_cascade_tasks else None),
+        )
+        print(format_leaderboard(report))
+    finally:
+        if rust_client is not None:
+            rust_client.close()
 
 
 if __name__ == "__main__":
