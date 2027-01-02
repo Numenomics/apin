@@ -210,8 +210,7 @@ class RustPFNV2WorkerClient:
         io_thread.start()
         io_thread.join(timeout=self._timeout_s)
         if io_thread.is_alive():
-            self._close_locked()
-            io_thread.join(timeout=1.0)
+            self._close_locked(io_thread=io_thread)
             tail = self._stderr_tail()
             raise RuntimeError(
                 f"pfn_v2_worker timed out after {self._timeout_s:.1f}s on op={payload.get('op')!r}"
@@ -264,7 +263,7 @@ class RustPFNV2WorkerClient:
             self._loaded_weights[family_id] = resolved
             return resp
 
-    def _close_locked(self) -> None:
+    def _close_locked(self, *, io_thread: threading.Thread | None = None) -> None:
         proc = self._proc
         stderr_thread = self._stderr_thread
         self._proc = None
@@ -272,28 +271,33 @@ class RustPFNV2WorkerClient:
         self._loaded_weights.clear()
         if proc is None:
             return
-        for pipe in (proc.stdin, proc.stdout):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except Exception:
-                    pass
+        # Terminate and reap the child process BEFORE closing pipes so any blocked
+        # reader/writer thread immediately receives EOF/EPIPE instead of deadlocking
+        # on CPython's TextIOWrapper buffer lock.
         try:
-            proc.terminate()
-            proc.wait(timeout=2.0)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
         except Exception:
             try:
                 proc.kill()
                 proc.wait(timeout=2.0)
             except Exception:
                 pass
+        if io_thread is not None and io_thread.is_alive():
+            io_thread.join(timeout=1.0)
         if stderr_thread is not None and stderr_thread.is_alive():
             stderr_thread.join(timeout=1.0)
-        if proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except Exception:
-                pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
     def close(self) -> None:
         with self._lock:
@@ -387,7 +391,7 @@ class RustPFNV2TrackASolver(BasePFNSolver):
                 "session_id": sid,
             }
         )
-        resp_cap = resp.get("capability", self.capability)
+        resp_cap = resp.get("capability")
         if resp_cap != self.capability:
             raise ValueError(f"worker capability {resp_cap!r} != expected {self.capability!r}")
         draws = _parse_draws_2d(resp["draws"])
@@ -469,7 +473,7 @@ class RustPFNV2TrackBSolver(BasePFNSolver):
                 "session_id": sid,
             }
         )
-        resp_cap = resp.get("capability", self.capability)
+        resp_cap = resp.get("capability")
         if resp_cap != self.capability:
             raise ValueError(f"worker capability {resp_cap!r} != expected {self.capability!r}")
         draws = _parse_draws_2d(resp["draws"])
@@ -589,7 +593,7 @@ class RustPFNV2MartingaleSolver(BasePFNSolver):
                 "session_id": self._client.next_session_id("ma"),
             }
         )
-        resp_cap = resp.get("capability", self.capability)
+        resp_cap = resp.get("capability")
         if resp_cap != self.capability:
             raise ValueError(f"worker capability {resp_cap!r} != expected {self.capability!r}")
         draws = _parse_draws_2d(resp["draws"])
@@ -624,7 +628,7 @@ class RustPFNV2MartingaleSolver(BasePFNSolver):
                 "session_id": self._client.next_session_id("mb"),
             }
         )
-        resp_cap = resp.get("capability", self.capability)
+        resp_cap = resp.get("capability")
         if resp_cap != self.capability:
             raise ValueError(f"worker capability {resp_cap!r} != expected {self.capability!r}")
         draws = _parse_draws_2d(resp["draws"])

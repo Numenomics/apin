@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -247,10 +248,13 @@ def test_worker_timeout_nonfinite_markers_and_sampler_batch_guard(tmp_path: Path
     worker_py = tmp_path / "mock_pfn_v2_worker.py"
     worker_py.write_text(MOCK_WORKER_SOURCE, encoding="utf-8")
 
-    # Timeout cleanly kills hung worker without hanging caller
+    # Timeout cleanly kills hung worker promptly without waiting for 5s sleep to complete
     with RustPFNV2WorkerClient([sys.executable, str(worker_py)], timeout_s=0.25) as client:
+        t0 = time.perf_counter()
         with pytest.raises(RuntimeError, match="timed out"):
             client.request({"op": "hang"})
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 2.0, f"timeout cleanup blocked for {elapsed:.2f}s"
         # Client recovers cleanly on next call
         assert client.ping()["ok"] is True
 
