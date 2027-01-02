@@ -1113,3 +1113,114 @@ def test_v090_reactive_retry_companion_invariants_and_fail_closed(tmp_path: Path
     p_method.write_text(json.dumps(bad_methods), encoding="utf-8")
     with pytest.raises(ValueError, match="non-retry method"):
         v090.load_v090_reactive_retry(p_method)
+
+
+# ---------------------------------------------------------------------------
+# 9. v0.10.0 flat-2270 MHz m0pad delta-sweep release exporter invariants
+# ---------------------------------------------------------------------------
+
+
+def test_v010_delta_sweep_exporter_invariants_and_fail_closed(tmp_path: Path) -> None:
+    import sys
+
+    sys.path.insert(0, str(ROOT / "eval" / "scripts"))
+    import export_v010_apin_release as v010
+
+    baselines = ROOT / "flywheel" / "baselines"
+    payload = v010.build_release(baselines)
+    assert payload["rev"] == "v0.10.0"
+    assert payload["provenance"]["engine"]["numenomics_git_sha"] == v010.EXPECTED_NUMENOMICS_GIT_SHA
+    assert payload["provenance"]["engine"]["worker_sha256"] == v010.EXPECTED_WORKER_SHA256
+    assert payload["provenance"]["delta_sweep"]["competitor_archive_rev"] == "v0.9.0"
+    assert payload["provenance"]["delta_sweep"]["calibration_probe"]["v010_n_shards"] == 45
+    assert payload["provenance"]["carried_over"]["gpu_t4"]["carried_over_from_rev"] == "v0.9.0"
+    assert payload["provenance"]["carried_over"]["prism_sbi"]["carried_over_from_rev"] == "v0.9.0"
+    assert payload["provenance"]["carried_over"]["pfn_ppd"]["carried_over_from_rev"] == "v0.9.0"
+    assert payload["paper_evals"]["n_targets"] == 35
+    assert payload["cross_ppl"]["n_targets"] == 13
+    sbi_payload = v010.build_prism_sbi(baselines)
+    pfn_payload = v010.build_pfn_ppd(baselines)
+    assert sbi_payload is not None and sbi_payload["provenance"]["carried_over_from_rev"] == "v0.9.0"
+    assert pfn_payload is not None and pfn_payload["provenance"]["carried_over_from_rev"] == "v0.9.0"
+
+    # Fail closed on missing cells, quarantined shard, wrong SHA, wrong worker SHA-256,
+    # non-zero throttles, host path leak, private target id, or budget mismatch.
+    src_dev = json.loads((baselines / "sota_bakeoff_v010_dev.json").read_text(encoding="utf-8"))
+    arch_dev = json.loads((baselines / "sota_bakeoff_v090_dev.json").read_text(encoding="utf-8"))
+    expected_methods = ["numenomics", "cascade_v06_blackbox"]
+
+    def _write_case(name: str, doc: dict[str, Any]) -> Path:
+        p = tmp_path / name
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        return p
+
+    with pytest.raises(ValueError, match="missing cells"):
+        v010.load_v010_delta_run(_write_case("missing.json", {**src_dev, "n_missing": 1}), "v08_dev", expected_methods)
+
+    with pytest.raises(ValueError, match="quarantined"):
+        v010.load_v010_delta_run(
+            _write_case("quar.json", {**src_dev, "quarantined_shards": [0]}), "v08_dev", expected_methods
+        )
+
+    with pytest.raises(ValueError, match="numenomics_git_sha"):
+        v010.load_v010_delta_run(
+            _write_case("bad_sha.json", {**src_dev, "numenomics_git_sha": "deadbeef" * 5}),
+            "v08_dev",
+            expected_methods,
+        )
+
+    with pytest.raises(ValueError, match="worker_sha256"):
+        v010.load_v010_delta_run(
+            _write_case("bad_worker.json", {**src_dev, "worker_sha256": "0" * 64}),
+            "v08_dev",
+            expected_methods,
+        )
+
+    bad_ta = {**src_dev, "thermal_audit": {**src_dev["thermal_audit"], "throttle_events": 1}}
+    with pytest.raises(ValueError, match="throttle_events"):
+        v010.load_v010_delta_run(_write_case("bad_ta.json", bad_ta), "v08_dev", expected_methods)
+
+    old_m = src_dev["methods"][0]
+    bad_m = "numenomics_whitebox:/home/user/worker"
+    bad_host = {
+        **src_dev,
+        "methods": [bad_m, src_dev["methods"][1]],
+        "per_case": {
+            cid: {(bad_m if m == old_m else m): agg for m, agg in m_map.items()}
+            for cid, m_map in src_dev["per_case"].items()
+        },
+    }
+    with pytest.raises(ValueError, match="host path"):
+        v010.load_v010_delta_run(_write_case("bad_host.json", bad_host), "v08_dev", expected_methods)
+
+    private_case_id = "priv" + "_synthetic_holdout"
+    first_cid = src_dev["case_ids"][0]
+    bad_priv = {
+        **src_dev,
+        "case_ids": [private_case_id, *src_dev["case_ids"][1:]],
+        "per_case": {
+            (private_case_id if cid == first_cid else cid): m_map
+            for cid, m_map in src_dev["per_case"].items()
+        },
+    }
+    with pytest.raises(ValueError, match="private"):
+        v010.load_v010_delta_run(_write_case("bad_priv.json", bad_priv), "v08_dev", expected_methods)
+
+    for marker_name, marker_val in (
+        ("bad_hyphen_marker.json", "priv" + "-secret-pack"),
+        ("bad_holdout_marker.json", "private" + "_holdout_suite"),
+        ("bad_pack_marker.json", "apin" + "-private/pack"),
+    ):
+        bad_marker = {**src_dev, "session_id": marker_val}
+        with pytest.raises(ValueError, match="private"):
+            v010.load_v010_delta_run(_write_case(marker_name, bad_marker), "v08_dev", expected_methods)
+
+    bad_budget = {**src_dev, "budget": {**src_dev["budget"], "max_seconds": 999}}
+    with pytest.raises(ValueError, match="budget mismatch"):
+        v010.merge_v010_with_v090_archive(bad_budget, arch_dev, "v08_dev", "bad_budget.json", "arch.json")
+
+    # Fail closed if a competitor cell drifts from locked v0.9.0.json.
+    tampered = json.loads(json.dumps(payload))
+    tampered["paper_evals"]["targets"][0]["methods"]["nutpie"]["time_s"] = 99999.0
+    with pytest.raises(ValueError, match="drifted from locked v0.9.0"):
+        v010.verify_v090_competitor_parity(tampered)
