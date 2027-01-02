@@ -1,6 +1,9 @@
 """Persistent NDJSON client & `PFNSolver` adapters for the pure-Rust `pfn_v2_worker` engine.
 
 Protocol: `numenomics.pfn_v2_worker.v1` (line-delimited JSON over stdin/stdout).
+- Continuously drains worker stderr into a bounded ring buffer (zero pipe deadlock).
+- Guards both stdin writes and stdout reads under `timeout_s` and synchronizes lifecycle
+  and weight-cache checks atomically under a single re-entrant lock.
 - Supports persistent session-cached `log_prob_posterior` and `log_prob_predictive` batch calls
   so `check_density_normalization` evaluates 1024-2048 points in a single IPC round-trip.
 - Losslessly decodes strict-JSON non-finite float string markers (`"-inf"`, `"inf"`, `"nan"`).
@@ -13,6 +16,7 @@ Protocol: `numenomics.pfn_v2_worker.v1` (line-delimited JSON over stdin/stdout).
 from __future__ import annotations
 
 import atexit
+import collections
 import json
 import math
 import os
@@ -106,6 +110,15 @@ def _parse_float_array(seq: Sequence[Any]) -> np.ndarray:
     return np.array([_parse_json_float(v) for v in seq], dtype=np.float64)
 
 
+def _parse_draws_2d(raw: Any) -> np.ndarray:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("worker returned empty or non-list draws")
+    return np.array(
+        [[_parse_json_float(v) for v in row] for row in raw],
+        dtype=np.float64,
+    )
+
+
 class RustPFNV2WorkerClient:
     """Thread-safe persistent NDJSON client wrapping the Rust `pfn_v2_worker` subprocess."""
 
@@ -124,21 +137,28 @@ class RustPFNV2WorkerClient:
         self._cmd = cmd
         self._timeout_s = float(timeout_s)
         self._proc: subprocess.Popen[str] | None = None
-        self._lock = threading.Lock()
+        self._stderr_ring: collections.deque[str] = collections.deque(maxlen=64)
+        self._stderr_thread: threading.Thread | None = None
+        self._lock = threading.RLock()
         self._session_counter = 0
         self._loaded_weights: dict[str, str] = {}
         atexit.register(self.close)
 
-    def _ensure_started(self) -> subprocess.Popen[str]:
+    def _stderr_tail(self) -> str:
+        text = "".join(self._stderr_ring).strip()
+        return text[-500:] if len(text) > 500 else text
+
+    def _ensure_started_locked(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
+        self._close_locked()
         exe = Path(self._cmd[0])
         if not exe.is_file() and shutil.which(self._cmd[0]) is None:
             raise FileNotFoundError(
                 f"pfn_v2_worker binary not found at {self._cmd[0]!r}; "
                 "set NUMENOMICS_PFN_V2_WORKER or build `cargo build --release --example pfn_v2_worker`"
             )
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             self._cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -146,61 +166,75 @@ class RustPFNV2WorkerClient:
             text=True,
             bufsize=1,
         )
+        self._proc = proc
         self._loaded_weights.clear()
-        return self._proc
+        self._stderr_ring.clear()
+
+        def _drain_stderr(pipe: Any, ring: collections.deque[str]) -> None:
+            try:
+                for line in pipe:
+                    ring.append(line[:256])
+            except Exception:
+                pass
+
+        t = threading.Thread(
+            target=_drain_stderr, args=(proc.stderr, self._stderr_ring), daemon=True
+        )
+        t.start()
+        self._stderr_thread = t
+        return proc
 
     def next_session_id(self, prefix: str = "s") -> str:
         with self._lock:
             self._session_counter += 1
             return f"{prefix}_{self._session_counter}"
 
-    def request(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Send one strict-JSON NDJSON request and return the parsed response dict."""
+    def _request_locked(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         line = json.dumps(payload, allow_nan=False, separators=(",", ":")) + "\n"
-        with self._lock:
-            proc = self._ensure_started()
-            assert proc.stdin is not None and proc.stdout is not None
+        proc = self._ensure_started_locked()
+        assert proc.stdin is not None and proc.stdout is not None
+
+        resp_box: list[str | None] = [None]
+        err_box: list[BaseException | None] = [None]
+
+        def _exchange() -> None:
             try:
+                assert proc.stdin is not None and proc.stdout is not None
                 proc.stdin.write(line)
                 proc.stdin.flush()
-            except BrokenPipeError as exc:
-                self.close()
-                raise RuntimeError(f"pfn_v2_worker broken pipe during {payload.get('op')!r}") from exc
+                resp_box[0] = proc.stdout.readline()
+            except BaseException as exc:
+                err_box[0] = exc
 
-            resp_box: list[str | None] = [None]
-            err_box: list[BaseException | None] = [None]
+        io_thread = threading.Thread(target=_exchange, daemon=True)
+        io_thread.start()
+        io_thread.join(timeout=self._timeout_s)
+        if io_thread.is_alive():
+            self._close_locked()
+            io_thread.join(timeout=1.0)
+            tail = self._stderr_tail()
+            raise RuntimeError(
+                f"pfn_v2_worker timed out after {self._timeout_s:.1f}s on op={payload.get('op')!r}"
+                + (f"; stderr={tail!r}" if tail else "")
+            )
+        if err_box[0] is not None:
+            exc = err_box[0]
+            self._close_locked()
+            tail = self._stderr_tail()
+            raise RuntimeError(
+                f"pfn_v2_worker I/O error on op={payload.get('op')!r}: {exc}"
+                + (f"; stderr={tail!r}" if tail else "")
+            ) from exc
 
-            def _reader() -> None:
-                try:
-                    assert proc.stdout is not None
-                    resp_box[0] = proc.stdout.readline()
-                except BaseException as exc:  # pragma: no cover - defensive
-                    err_box[0] = exc
-
-            t = threading.Thread(target=_reader, daemon=True)
-            t.start()
-            t.join(timeout=self._timeout_s)
-            if t.is_alive():
-                self.close()
-                raise RuntimeError(
-                    f"pfn_v2_worker timed out after {self._timeout_s:.1f}s on op={payload.get('op')!r}"
-                )
-            if err_box[0] is not None:
-                self.close()
-                raise RuntimeError(f"pfn_v2_worker read error: {err_box[0]}") from err_box[0]
-            raw = resp_box[0]
-            if not raw:
-                stderr_tail = ""
-                if proc.stderr is not None:
-                    try:
-                        stderr_tail = proc.stderr.read()[:500]
-                    except Exception:
-                        pass
-                rc = proc.poll()
-                self.close()
-                raise RuntimeError(
-                    f"pfn_v2_worker exited unexpectedly (rc={rc}) on op={payload.get('op')!r}: {stderr_tail}"
-                )
+        raw = resp_box[0]
+        if not raw:
+            rc = proc.poll()
+            self._close_locked()
+            tail = self._stderr_tail()
+            raise RuntimeError(
+                f"pfn_v2_worker exited unexpectedly (rc={rc}) on op={payload.get('op')!r}"
+                + (f": {tail}" if tail else "")
+            )
 
         obj = json.loads(raw)
         if not isinstance(obj, dict):
@@ -209,41 +243,65 @@ class RustPFNV2WorkerClient:
             raise RuntimeError(f"pfn_v2_worker error on op={payload.get('op')!r}: {obj.get('error')}")
         return obj
 
+    def request(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Send one strict-JSON NDJSON request and return the parsed response dict."""
+        with self._lock:
+            return self._request_locked(payload)
+
     def ping(self) -> dict[str, Any]:
         return self.request({"op": "ping"})
 
     def ensure_weights_loaded(self, family_id: str, weights_path: Path | str) -> dict[str, Any] | None:
+        """Atomically verify worker liveness and ensure `weights_path` is loaded in the active process."""
         resolved = str(Path(weights_path).expanduser().resolve())
-        if self._loaded_weights.get(family_id) == resolved:
-            return None
-        resp = self.request(
-            {"op": "load_weights", "family_id": family_id, "weights_path": resolved}
-        )
-        self._loaded_weights[family_id] = resolved
-        return resp
+        with self._lock:
+            self._ensure_started_locked()
+            if self._loaded_weights.get(family_id) == resolved:
+                return None
+            resp = self._request_locked(
+                {"op": "load_weights", "family_id": family_id, "weights_path": resolved}
+            )
+            self._loaded_weights[family_id] = resolved
+            return resp
 
-    def close(self) -> None:
+    def _close_locked(self) -> None:
         proc = self._proc
+        stderr_thread = self._stderr_thread
         self._proc = None
+        self._stderr_thread = None
         self._loaded_weights.clear()
         if proc is None:
             return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except Exception:
-            pass
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
         try:
             proc.terminate()
             proc.wait(timeout=2.0)
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        if stderr_thread is not None and stderr_thread.is_alive():
+            stderr_thread.join(timeout=1.0)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
             except Exception:
                 pass
 
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
     def __enter__(self) -> RustPFNV2WorkerClient:
-        self._ensure_started()
+        with self._lock:
+            self._ensure_started_locked()
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -255,7 +313,7 @@ class RustPFNV2TrackASolver(BasePFNSolver):
 
     method_id = "NumenomicsPFNV2_TrackA"
     capability = "normalized_posterior"
-    access_contract = "amortized_in_context"
+    access_contract = "pretrained_foundation"
     supports_param = True
     supports_log_prob = True
     supports_loop_budget = True
@@ -329,13 +387,19 @@ class RustPFNV2TrackASolver(BasePFNSolver):
                 "session_id": sid,
             }
         )
-        draws = np.asarray(resp["draws"], dtype=np.float64)
+        resp_cap = resp.get("capability", self.capability)
+        if resp_cap != self.capability:
+            raise ValueError(f"worker capability {resp_cap!r} != expected {self.capability!r}")
+        draws = _parse_draws_2d(resp["draws"])
         ood_raw = resp.get("ood_score")
         ood = None if ood_raw is None else _parse_json_float(ood_raw)
         if ood is not None and not math.isfinite(ood):
             ood = None
         resids_raw = resp.get("loop_residuals")
-        loop_resids = tuple(float(v) for v in resids_raw) if resids_raw else None
+        loop_resids: tuple[float, ...] | None = None
+        if resids_raw:
+            parsed_r = [_parse_json_float(v) for v in resids_raw]
+            loop_resids = tuple(v for v in parsed_r if math.isfinite(v)) or None
         meta = dict(resp.get("metadata") or {})
         meta["method_id"] = self.method_id
 
@@ -405,7 +469,10 @@ class RustPFNV2TrackBSolver(BasePFNSolver):
                 "session_id": sid,
             }
         )
-        draws = np.asarray(resp["draws"], dtype=np.float64)
+        resp_cap = resp.get("capability", self.capability)
+        if resp_cap != self.capability:
+            raise ValueError(f"worker capability {resp_cap!r} != expected {self.capability!r}")
+        draws = _parse_draws_2d(resp["draws"])
         ood_raw = resp.get("ood_score")
         ood = None if ood_raw is None else _parse_json_float(ood_raw)
         if ood is not None and not math.isfinite(ood):
@@ -414,7 +481,9 @@ class RustPFNV2TrackBSolver(BasePFNSolver):
         meta["method_id"] = self.method_id
         m_q = req.n_queries
 
-        # Cache full marginal vector when evaluated at y_query_true to avoid m sequential IPC calls
+        # Cache full marginal vector when evaluated at y_query_true to avoid m sequential IPC calls.
+        # Protocol contract: `log_prob_predictive(marginal=true)` returns coordinate-wise 1D
+        # marginal log densities p_j(y_j) independent of other coordinates in y_points.
         marg_cache: dict[tuple[float, ...], np.ndarray] = {}
 
         def _joint_batch_fn(pts: np.ndarray, session_id: str = sid) -> np.ndarray:
@@ -432,7 +501,6 @@ class RustPFNV2TrackBSolver(BasePFNSolver):
         def _joint_fn(y: np.ndarray, session_id: str = sid) -> float:
             y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
             key = tuple(float(v) for v in y_arr)
-            # Pre-fetch marginal vector on the exact target vector too if not yet cached
             val = float(_joint_batch_fn(y_arr[None, :], session_id=session_id)[0])
             if key not in marg_cache:
                 r_m = self._client.request(
@@ -466,10 +534,10 @@ class RustPFNV2TrackBSolver(BasePFNSolver):
             draws=draws,
             capability="normalized_posterior",
             joint_log_prob_fn=_joint_fn,
-            joint_log_prob_batch_fn=_joint_batch_fn,
             marginal_log_prob_fn=_marginal_fn,
             ood_score=ood,
             metadata=meta,
+            joint_log_prob_batch_fn=_joint_batch_fn,
         )
 
     def close(self) -> None:
@@ -521,7 +589,10 @@ class RustPFNV2MartingaleSolver(BasePFNSolver):
                 "session_id": self._client.next_session_id("ma"),
             }
         )
-        draws = np.asarray(resp["draws"], dtype=np.float64)
+        resp_cap = resp.get("capability", self.capability)
+        if resp_cap != self.capability:
+            raise ValueError(f"worker capability {resp_cap!r} != expected {self.capability!r}")
+        draws = _parse_draws_2d(resp["draws"])
         meta = dict(resp.get("metadata") or {})
         meta["method_id"] = self.method_id
         return PosteriorEstimate(
@@ -553,7 +624,10 @@ class RustPFNV2MartingaleSolver(BasePFNSolver):
                 "session_id": self._client.next_session_id("mb"),
             }
         )
-        draws = np.asarray(resp["draws"], dtype=np.float64)
+        resp_cap = resp.get("capability", self.capability)
+        if resp_cap != self.capability:
+            raise ValueError(f"worker capability {resp_cap!r} != expected {self.capability!r}")
+        draws = _parse_draws_2d(resp["draws"])
         meta = dict(resp.get("metadata") or {})
         meta["method_id"] = self.method_id
         return PredictiveEstimate(

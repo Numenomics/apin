@@ -1,14 +1,17 @@
-"""End-to-end NDJSON protocol & adapter tests for `apin_eval.pfn_v2.rust_worker`."""
+"""End-to-end NDJSON protocol, lifecycle, failure-mode & adapter tests for `rust_worker`."""
 
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from apin_eval.pfn_v2 import (
+    PredictiveEstimate,
     RustPFNV2MartingaleSolver,
     RustPFNV2TrackASolver,
     RustPFNV2TrackBSolver,
@@ -19,10 +22,11 @@ from apin_eval.pfn_v2 import (
     resolve_pfn_v2_worker_bin,
     run_suite,
 )
+from apin_eval.pfn_v2.rust_worker import _parse_float_array, _parse_json_float
 from apin_eval.pfn_v2.tasks import make_corr_gauss_task
 
 MOCK_WORKER_SOURCE = r"""
-import json, math, sys
+import json, math, sys, time
 import numpy as np
 
 sessions = {}
@@ -50,11 +54,25 @@ for raw in sys.stdin:
                 "protocol": "numenomics.pfn_v2_worker.v1",
                 "capabilities": ["track_a_frozen", "track_a_martingale", "track_b_lofi_ftt"],
             }
+        elif op == "stderr_flood":
+            # Emit >128 KiB to stderr before replying to verify zero pipe deadlock
+            sys.stderr.write(("stderr-line-" + "x" * 100 + "\n") * 1200)
+            sys.stderr.flush()
+            resp = {"ok": True, "flooded": True}
+        elif op == "hang":
+            time.sleep(5.0)
+            resp = {"ok": True}
+        elif op == "crash":
+            sys.stderr.write("intentional crash for restart test\n")
+            sys.stderr.flush()
+            sys.exit(2)
         elif op == "load_weights":
             fid = req["family_id"]
             loaded[fid] = req["weights_path"]
             resp = {"ok": True, "family_id": fid, "sha256": "mock", "theta_dim": 8, "capability": "normalized_posterior"}
         elif op == "infer_posterior":
+            if req["mode"] == "frozen_flow" and req["family_id"] not in loaded:
+                raise RuntimeError(f"weights not loaded in active process for {req['family_id']}")
             X = np.asarray(req["context_x"], dtype=np.float64)
             y = np.asarray(req["context_y"], dtype=np.float64)
             d = int(req["theta_dim"])
@@ -68,7 +86,6 @@ for raw in sys.stdin:
             else:
                 mu = np.zeros(d)
                 cov = np.eye(d)
-            # Contract noise slightly as loop_budget grows to test H2 loop scaling
             scale = 1.0 + 0.8 * (0.5 ** k)
             cov_k = (scale ** 2) * cov
             L = np.linalg.cholesky(cov_k)
@@ -164,13 +181,21 @@ def test_rust_pfn_v2_worker_adapters_end_to_end(tmp_path: Path):
 
     wdir = tmp_path / "weights"
     wdir.mkdir()
-    for fam in ("r1_corr_gauss_d8", "r1_banana_d8", "r2_bvm_linear_d8"):
-        (wdir / f"{fam}.json").write_text(json.dumps({"schema": "numenomics.frozen_pfn.v2"}), encoding="utf-8")
+    # Exercise both `.frozen_pfn_v2.json` and `.json` weight naming conventions
+    (wdir / "r1_corr_gauss_d8.frozen_pfn_v2.json").write_text(
+        json.dumps({"schema": "numenomics.frozen_pfn.v2"}), encoding="utf-8"
+    )
+    (wdir / "r1_banana_d8.json").write_text(
+        json.dumps({"schema": "numenomics.frozen_pfn.v2"}), encoding="utf-8"
+    )
 
     cmd = [sys.executable, str(worker_py)]
     with RustPFNV2WorkerClient(cmd) as client:
         pong = client.ping()
         assert pong["protocol"] == WORKER_PROTOCOL_VERSION
+
+        # Verify >128 KiB stderr flood never deadlocks the persistent worker
+        assert client.request({"op": "stderr_flood"})["flooded"] is True
 
         # Verify worker error does not crash persistent session
         with pytest.raises(RuntimeError, match="unknown op"):
@@ -187,24 +212,28 @@ def test_rust_pfn_v2_worker_adapters_end_to_end(tmp_path: Path):
             seed=2027,
             include_cascade_tasks=False,
         )
-        # Track A frozen flow: supported family passes density norm & zero failures; missing weight is clean unsupported
         ra = rep["track_a"]["NumenomicsPFNV2_TrackA"]["r1_corr_gauss_d8"]
         assert ra["n_fail"] == 0
         assert ra["density_normalization"]["passed"] is True
         assert ra["joint_log_q"] is not None
         assert rep["track_a"]["NumenomicsPFNV2_TrackA"]["r1_multimodal_d8"]["n_ok"] == 0
 
-        # Track B LoFi+FTT: passes batch density norm & computes dependence gain
         rb = rep["track_b"]["NumenomicsPFNV2_TrackB"]["r4_real_diabetes"]
         assert rb["n_fail"] == 0
         assert rb["density_normalization"]["passed"] is True
         assert rb["joint_log_q"] is not None
         assert rb["dependence_gain"] is not None
 
-        # Martingale sampler: zero failures on both Track A and Track B, strictly posterior_sampler
         assert rep["track_a"]["NumenomicsPFNV2_Martingale"]["r1_corr_gauss_d8"]["n_fail"] == 0
         assert rep["track_a"]["NumenomicsPFNV2_Martingale"]["r1_corr_gauss_d8"]["joint_log_q"] is None
         assert rep["track_b"]["NumenomicsPFNV2_Martingale"]["r4_real_diabetes"]["n_fail"] == 0
+
+        # Verify worker crash -> automatic restart -> automatic weight reload in fresh process!
+        with pytest.raises(RuntimeError, match="intentional crash"):
+            client.request({"op": "crash"})
+        t0 = make_corr_gauss_task(601, d=8, n_ref_draws=64).stripped_for_solver()
+        est_after_crash = sa.infer_posterior(t0, n_draws=64, rng=np.random.default_rng(3))
+        assert est_after_crash.draws.shape == (64, 8)
 
         # Verify H2 loop-scaling harness works through NDJSON worker
         tasks = [make_corr_gauss_task(600 + i, d=8, n_ref_draws=128) for i in range(4)]
@@ -212,6 +241,34 @@ def test_rust_pfn_v2_worker_adapters_end_to_end(tmp_path: Path):
         assert all(r["n_fail"] == 0 for r in ls["per_k"])
         assert ls["improves_with_depth"] is True
         assert ls["residual_contracts"] is True
+
+
+def test_worker_timeout_nonfinite_markers_and_sampler_batch_guard(tmp_path: Path):
+    worker_py = tmp_path / "mock_pfn_v2_worker.py"
+    worker_py.write_text(MOCK_WORKER_SOURCE, encoding="utf-8")
+
+    # Timeout cleanly kills hung worker without hanging caller
+    with RustPFNV2WorkerClient([sys.executable, str(worker_py)], timeout_s=0.25) as client:
+        with pytest.raises(RuntimeError, match="timed out"):
+            client.request({"op": "hang"})
+        # Client recovers cleanly on next call
+        assert client.ping()["ok"] is True
+
+    # Non-finite string marker decoding
+    assert math.isinf(_parse_json_float("-inf")) and _parse_json_float("-inf") < 0
+    assert math.isinf(_parse_json_float("inf")) and _parse_json_float("inf") > 0
+    assert math.isnan(_parse_json_float("nan")) and math.isnan(_parse_json_float(None))
+    arr = _parse_float_array([1.25, "-inf", "inf", "nan"])
+    assert arr[0] == 1.25 and arr[1] == float("-inf") and arr[2] == float("inf") and math.isnan(arr[3])
+
+    # Fail-closed guard: posterior_sampler cannot emit joint_log_prob_batch_fn
+    draws = np.random.default_rng(0).normal(size=(16, 4))
+    with pytest.raises(ValueError, match="posterior_sampler"):
+        PredictiveEstimate(
+            draws=draws,
+            capability="posterior_sampler",
+            joint_log_prob_batch_fn=lambda pts: np.zeros(len(pts)),
+        )
 
 
 def test_resolve_pfn_v2_worker_bin_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):

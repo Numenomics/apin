@@ -409,10 +409,10 @@ class PredictiveEstimate:
     capability: PosteriorCapability
     joint_log_prob_fn: Callable[[np.ndarray], float] | None = None  # y (m,) -> log p(y)
     marginal_log_prob_fn: Callable[[int, float], float] | None = None  # (j, y_j) -> log p(y_j)
-    joint_log_prob_batch_fn: Callable[[np.ndarray], np.ndarray] | None = None  # (B, m) -> (B,)
     ood_score: float | None = None
     loop_residuals: tuple[float, ...] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    joint_log_prob_batch_fn: Callable[[np.ndarray], np.ndarray] | None = None  # (B, m) -> (B,)
 
     def __post_init__(self) -> None:
         if self.capability not in VALID_CAPABILITIES:
