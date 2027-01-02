@@ -68,7 +68,7 @@ def main() -> None:
         preset_name=args.preset,
         seed=args.seed,
         out_json=args.out,
-        include_cascade_tasks=not args.no_cascade_tasks,
+        include_cascade_tasks=(False if args.no_cascade_tasks else None),
     )
     print(format_leaderboard(report))
 

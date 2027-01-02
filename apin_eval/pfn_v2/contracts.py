@@ -17,6 +17,7 @@ via `apin_eval.sbi_contracts`.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Protocol, Sequence
 
@@ -178,7 +179,7 @@ class PosteriorTask:
             theta_dim=self.theta_dim,
             context_mask=self.context_mask,
             group_ids=self.group_ids,
-            prior_token=self.prior_token,
+            prior_token=copy.deepcopy(self.prior_token),
         )
 
     def stripped_for_solver(self, *, keep_prior_draws: bool = False) -> PosteriorTask:
@@ -196,7 +197,7 @@ class PosteriorTask:
             theta_names=self.theta_names,
             context_mask=self.context_mask,
             group_ids=self.group_ids,
-            prior_token=self.prior_token,
+            prior_token=copy.deepcopy(self.prior_token),
             theta_true=None,
             reference_draws=None,
             reference_mean=None,
@@ -225,7 +226,7 @@ class PosteriorTask:
             theta_names=self.theta_names,
             context_mask=self.context_mask,
             group_ids=self.group_ids,
-            prior_token=self.prior_token,
+            prior_token=copy.deepcopy(self.prior_token),
             theta_true=None,
             reference_draws=None,
             reference_mean=None,
@@ -236,7 +237,7 @@ class PosteriorTask:
             is_ood=False,
             shift_level=0.0,
             nominal_family_id=self.nominal_family_id,
-            oracle_spec=dict(self.oracle_spec),
+            oracle_spec=copy.deepcopy(self.oracle_spec),
         )
 
 

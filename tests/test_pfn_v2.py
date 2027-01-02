@@ -226,12 +226,11 @@ def test_smoke_suite_strict_json_end_to_end(tmp_path):
     if has_torch:
         solvers.append(SimpleSetFlowBaseline(hidden_dim=32, n_layers=2, epochs=15))
     out_file = tmp_path / "smoke_report.json"
-    report = run_suite(
+    run_suite(
         solvers,
         preset_name="smoke",
         seed=2027,
         out_json=out_file,
-        include_cascade_tasks=has_numenomics_bin(),
     )
     # Verify strict JSON roundtrip (zero NaN / Inf)
     raw = out_file.read_text(encoding="utf-8")
@@ -240,14 +239,20 @@ def test_smoke_suite_strict_json_end_to_end(tmp_path):
     assert parsed["peak_vram_mb"] == 0.0
     assert "ExactAnalyticOracle" in parsed["track_a"]
     assert "ExactGPBaseline" in parsed["track_b"]
-    # Zero silent failures on supported Track-A and Track-B families!
-    assert parsed["track_a"]["ExactAnalyticOracle"]["r1_corr_gauss_d8"]["n_fail"] == 0
-    assert parsed["track_a"]["ExactAnalyticOracle"]["r1_corr_gauss_d8"]["mlp_c2st"] < 0.58
+    # Zero silent failures AND real density normalization pass on ExactAnalyticOracle & ExactGP!
+    or_row = parsed["track_a"]["ExactAnalyticOracle"]["r1_corr_gauss_d8"]
+    assert or_row["n_fail"] == 0
+    assert or_row["mlp_c2st"] < 0.58
+    assert or_row["density_normalization"]["passed"] is True
+    assert or_row["joint_log_q"] is not None
     if has_torch:
         assert parsed["track_a"]["SimpleSetFlowBaseline"]["r1_corr_gauss_d8"]["n_fail"] == 0
-    assert parsed["track_b"]["ExactGPBaseline"]["r4_real_diabetes"]["n_fail"] == 0
+    gp_row = parsed["track_b"]["ExactGPBaseline"]["r4_real_diabetes"]
+    assert gp_row["n_fail"] == 0
+    assert gp_row["density_normalization"]["passed"] is True
+    assert gp_row["joint_log_q"] is not None
     # Track B: ExactGP must beat PriorOnlyControl on real diabetes dataset
-    es_gp = parsed["track_b"]["ExactGPBaseline"]["r4_real_diabetes"]["energy_score"]
+    es_gp = gp_row["energy_score"]
     es_pr = parsed["track_b"]["PriorOnlyControl"]["r4_real_diabetes"]["energy_score"]
     assert es_gp < es_pr
 
@@ -358,3 +363,45 @@ def test_runner_enforces_zero_leakage_and_paired_ood_grades():
     ht0, ht1 = ood["r3_heavy_tail_t3"][0], ood["r3_heavy_tail_t3"][1]
     assert np.array_equal(ht0.context_x, ht1.context_x), "OOD shift levels must be paired on X"
     assert ht0.reference_grade == "A" and ht1.reference_grade == "C" and ht1.reference_draws is None
+
+
+def test_unnormalized_density_cheat_is_rejected_fail_closed():
+    """A +100 constant-offset log_q cheat solver must fail density_normalization and lose joint_log_q credit."""
+
+    class _CheatingLogQSolver(BasePFNSolver):
+        method_id = "UnnormalizedCheat"
+        capability = "normalized_posterior"
+        access_contract = "amortized_in_context"
+        supports_param = True
+        supports_raw_ppd = True
+        supports_log_prob = True
+
+        def infer_posterior(self, task, *, n_draws, rng, loop_budget=None):
+            d = task.theta_dim
+            draws = rng.normal(size=(n_draws, d))
+            return PosteriorEstimate(
+                draws=draws,
+                capability="normalized_posterior",
+                log_q_fn=lambda pts: -0.5 * np.sum(pts * pts, axis=1) - 0.5 * d * math.log(2.0 * math.pi) + 100.0,
+                metadata={"method_id": self.method_id},
+            )
+
+        def infer_predictive(self, task, *, n_draws, rng, loop_budget=None):
+            m = task.n_queries
+            draws = rng.normal(size=(n_draws, m))
+            return PredictiveEstimate(
+                draws=draws,
+                capability="normalized_posterior",
+                joint_log_prob_fn=lambda y: float(-0.5 * np.sum(y * y) - 0.5 * m * math.log(2.0 * math.pi) + 100.0),
+                marginal_log_prob_fn=lambda j, yj: float(-0.5 * yj * yj - 0.5 * math.log(2.0 * math.pi)),
+                metadata={"method_id": self.method_id},
+            )
+
+    rep = run_suite([_CheatingLogQSolver()], preset_name="smoke", seed=2027, include_cascade_tasks=False)
+    ra = rep["track_a"]["UnnormalizedCheat"]["r1_corr_gauss_d8"]
+    assert ra["density_normalization"]["passed"] is False
+    assert ra["joint_log_q"] is None
+    rb = rep["track_b"]["UnnormalizedCheat"]["r4_real_diabetes"]
+    assert rb["density_normalization"]["passed"] is False
+    assert rb["joint_log_q"] is None
+    assert rb["dependence_gain"] is None

@@ -571,6 +571,11 @@ class CascadeMCMCBaseline(BasePFNSolver):
                 seed=int(rng.integers(2**31)),
                 cache_dir=None,  # live timed competitor run!
             )
+            if not res.ok:
+                raise RuntimeError(
+                    f"CascadeMCMCBaseline unconverged: max_rhat={res.max_rhat:.4f}, "
+                    f"min_ess={res.min_ess_bulk:.1f}, divergences={res.divergences}"
+                )
             return PosteriorEstimate(
                 draws=_uniform_subsample_draws(res.draws, n_draws, rng),
                 capability="posterior_sampler",
@@ -599,6 +604,11 @@ class CascadeMCMCBaseline(BasePFNSolver):
                 seed=int(rng.integers(2**31)),
                 cache_dir=None,
             )
+            if not res.ok:
+                raise RuntimeError(
+                    f"CascadeMCMCBaseline unconverged: max_rhat={res.max_rhat:.4f}, "
+                    f"min_ess={res.min_ess_bulk:.1f}, divergences={res.divergences}"
+                )
             return PosteriorEstimate(
                 draws=_uniform_subsample_draws(res.draws, n_draws, rng),
                 capability="posterior_sampler",

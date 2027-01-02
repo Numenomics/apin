@@ -26,6 +26,7 @@ from .cascade_ref import (
     NUM_MISSING_MAR_REGRESSION,
     NUM_SPARSE_HORSESHOE,
     NUM_STUDENT_T_REGRESSION,
+    has_numenomics_bin,
     sample_numenomics_cascade,
 )
 from .contracts import PosteriorTask, PredictiveTask
@@ -502,12 +503,13 @@ def make_funnel_hier_d10_task(
             "min_ess_bulk": res.min_ess_bulk,
             "divergences": res.divergences,
         }
-        if not res.ok:
-            ref_grade = "C"
         prng = np.random.default_rng(_derive_seed(seed, "funnel_ref"))
-        ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
-        ref_mean = np.mean(ref_draws, axis=0)
-        ref_cov = np.cov(ref_draws, rowvar=False)
+        if res.ok:
+            ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
+            ref_mean = np.mean(ref_draws, axis=0)
+            ref_cov = np.cov(ref_draws, rowvar=False)
+        else:
+            ref_grade = "C"
         p_mu = prng.normal(0.0, 2.0, size=n_ref_draws)
         p_lt = prng.normal(0.0, 0.75, size=n_ref_draws)
         p_th = p_mu[:, None] + np.exp(p_lt)[:, None] * prng.normal(size=(n_ref_draws, G))
@@ -590,12 +592,13 @@ def make_horseshoe_d16_task(
             "min_ess_bulk": res.min_ess_bulk,
             "divergences": res.divergences,
         }
-        if not res.ok:
-            ref_grade = "C"
         prng = np.random.default_rng(_derive_seed(seed, "horseshoe_ref"))
-        ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
-        ref_mean = np.mean(ref_draws, axis=0)
-        ref_cov = np.cov(ref_draws, rowvar=False)
+        if res.ok:
+            ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
+            ref_mean = np.mean(ref_draws, axis=0)
+            ref_cov = np.cov(ref_draws, rowvar=False)
+        else:
+            ref_grade = "C"
         prior_draws = _draw_prior(prng, n_ref_draws)
 
     return PosteriorTask(
@@ -692,9 +695,10 @@ def make_missing_mar_d8_task(
         )
         ref_grade = "B" if res.ok else "C"
         prng = np.random.default_rng(_derive_seed(seed, "missing_mar_ref"))
-        ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
-        ref_mean = np.mean(ref_draws, axis=0)
-        ref_cov = np.cov(ref_draws, rowvar=False)
+        if res.ok:
+            ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
+            ref_mean = np.mean(ref_draws, axis=0)
+            ref_cov = np.cov(ref_draws, rowvar=False)
         prior_draws = prng.normal(scale=prior_sd, size=(n_ref_draws, d))
         cascade_diag = {
             "ok": res.ok,
@@ -782,12 +786,13 @@ def make_heavy_t_corr_d8_task(
             "min_ess_bulk": res.min_ess_bulk,
             "divergences": res.divergences,
         }
-        if not res.ok:
-            ref_grade = "C"
         prng = np.random.default_rng(_derive_seed(seed, "heavy_t_ref"))
-        ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
-        ref_mean = np.mean(ref_draws, axis=0)
-        ref_cov = np.cov(ref_draws, rowvar=False)
+        if res.ok:
+            ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
+            ref_mean = np.mean(ref_draws, axis=0)
+            ref_cov = np.cov(ref_draws, rowvar=False)
+        else:
+            ref_grade = "C"
         prior_draws = prng.normal(scale=prior_sd, size=(n_ref_draws, d))
 
     return PosteriorTask(
@@ -889,10 +894,11 @@ def make_bvm_logistic_ladder(
     prior_sd: float = 1.0,
     n_ref_draws: int = 512,
     include_ref: bool = True,
-    use_cascade: bool = True,
+    use_cascade: bool | None = None,
     cache_dir: Path | str | None = DEFAULT_REF_CACHE,
 ) -> list[PosteriorTask]:
     """Paired nested stream for non-conjugate correlated logistic regression (N = 10 -> 10,000)."""
+    use_casc = has_numenomics_bin() if use_cascade is None else bool(use_cascade)
     n_max = max(n_grid)
     rng = np.random.default_rng(seed)
     Lx = np.linalg.cholesky(_toeplitz_cov(d, rho=0.5) + 1e-10 * np.eye(d))
@@ -910,7 +916,7 @@ def make_bvm_logistic_ladder(
         cascade_diag: dict[str, object] | None = None
         if include_ref:
             rrng = np.random.default_rng(_derive_seed(seed, "bvm_logistic_ref", n))
-            if use_cascade and n <= 500:
+            if use_casc and n <= 500:
                 res = sample_numenomics_cascade(
                     NUM_LOGISTIC_REGRESSION,
                     {"N": n, "D": d, "X": Xn.tolist(), "y": yn.astype(int).tolist(), "prior_sd": prior_sd},
@@ -928,13 +934,15 @@ def make_bvm_logistic_ladder(
                     "min_ess_bulk": res.min_ess_bulk,
                     "divergences": res.divergences,
                 }
-                if not res.ok:
+                if res.ok:
+                    ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, rrng)
+                else:
                     ref_grade = "C"
-                ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, rrng)
             else:
                 ref_draws = _laplace_is_logistic(Xn, yn, prior_sd, n_ref_draws, rrng)
-            ref_mean = np.mean(ref_draws, axis=0)
-            ref_cov = np.cov(ref_draws, rowvar=False)
+            if ref_draws is not None:
+                ref_mean = np.mean(ref_draws, axis=0)
+                ref_cov = np.cov(ref_draws, rowvar=False)
             prior_draws = rrng.normal(scale=prior_sd, size=(n_ref_draws, d))
         tasks.append(
             PosteriorTask(
@@ -1220,7 +1228,7 @@ def make_real_efron_morris_task(
         cache_dir=cache_dir,
     )
     prng = np.random.default_rng(_derive_seed(seed, "efron_morris_ref"))
-    ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
+    ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng) if res.ok else None
     p_mu = prng.normal(0.0, 2.5, size=n_ref_draws)
     p_lt = prng.normal(-0.5, 0.75, size=n_ref_draws)
     p_eta = p_mu[:, None] + np.exp(p_lt)[:, None] * prng.normal(size=(n_ref_draws, G))
@@ -1242,8 +1250,8 @@ def make_real_efron_morris_task(
         theta_names=param_names,
         group_ids=np.arange(G, dtype=np.int64),
         reference_draws=ref_draws,
-        reference_mean=np.mean(ref_draws, axis=0),
-        reference_cov=np.cov(ref_draws, rowvar=False),
+        reference_mean=(np.mean(ref_draws, axis=0) if ref_draws is not None else None),
+        reference_cov=(np.cov(ref_draws, rowvar=False) if ref_draws is not None else None),
         prior_draws=prior_draws,
         oracle_spec={
             "kind": "cascade_num",

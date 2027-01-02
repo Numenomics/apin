@@ -26,6 +26,7 @@ import numpy as np
 from apin_eval import sbi_diagnostics as diag
 from apin_eval.sbi_contracts import infer_effective_cpu_cores
 
+from .cascade_ref import has_numenomics_bin
 from .contracts import (
     PFNSolver,
     PosteriorTask,
@@ -133,11 +134,16 @@ def build_benchmark_tasks(
     preset_name: str = "fast-gate",
     *,
     seed: int = 2027,
-    include_cascade_tasks: bool = True,
+    include_cascade_tasks: bool | None = None,
 ) -> dict[str, Any]:
-    """Deterministically materialize all Track-A & Track-B benchmark tasks for a preset."""
+    """Deterministically materialize all Track-A & Track-B benchmark tasks for a preset.
+
+    When `include_cascade_tasks` is `None`, defaults to `has_numenomics_bin()` so pure-Python
+    CI runs cleanly while recording `cascade_tasks_included` transparently in the report.
+    """
     if preset_name not in PRESETS:
         raise KeyError(f"unknown preset {preset_name!r}; choose from {list(PRESETS)}")
+    use_cascade = has_numenomics_bin() if include_cascade_tasks is None else bool(include_cascade_tasks)
     p = PRESETS[preset_name]
     base_seeds = [seed + i for i in range(p.k_param)]
     bvm_seeds = [seed + 1000 + i for i in range(p.k_bvm)]
@@ -158,7 +164,7 @@ def build_benchmark_tasks(
             make_multimodal_d8_task(s + 200, d=8, n_ref_draws=p.n_ref_draws) for s in base_seeds
         ],
     }
-    if include_cascade_tasks:
+    if use_cascade:
         track_a["r1_funnel_hier_d10"] = [
             make_funnel_hier_d10_task(s + 300, n_ref_draws=p.n_ref_draws)
             for s in base_seeds[: max(4, min(8, p.k_param))]
@@ -168,7 +174,7 @@ def build_benchmark_tasks(
             for s in base_seeds[: max(4, min(8, p.k_param))]
         ]
     if p.include_heavy_cascade:
-        if include_cascade_tasks:
+        if use_cascade:
             track_a["r1_horseshoe_d16"] = [
                 make_horseshoe_d16_task(s + 500, d=16, n_ref_draws=p.n_ref_draws)
                 for s in base_seeds[: max(4, min(6, p.k_param))]
@@ -196,7 +202,7 @@ def build_benchmark_tasks(
                 p.n_grid_bvm,
                 d=8,
                 n_ref_draws=p.n_ref_draws,
-                use_cascade=include_cascade_tasks,
+                use_cascade=use_cascade,
             )
         )
     track_a["r2_bvm_linear_d8"] = bvm_linear
@@ -239,7 +245,12 @@ def build_benchmark_tasks(
         for lvl in (0.0, 0.5, 1.5)
     ]
 
-    return {"preset": p, "track_a": track_a, "track_b": track_b}
+    return {
+        "preset": p,
+        "cascade_tasks_included": use_cascade,
+        "track_a": track_a,
+        "track_b": track_b,
+    }
 
 
 def _agg_mean(vals: Sequence[float | None]) -> float | None:
@@ -260,21 +271,19 @@ def _spot_check_density_norm(
     draws: np.ndarray,
     log_q_fn: Any,
     rng: np.random.Generator,
+    *,
+    n_mc: int = 2048,
 ) -> dict[str, Any]:
-    """Verify integral q(theta|y) dtheta == 1 using a Student-t(df=6) proposal around solver draws."""
+    """Verify `integral q(x) dx == 1` using an overdispersed Student-t(df=12) IS proposal."""
     try:
         mu = np.mean(draws, axis=0)
         cov = np.cov(draws, rowvar=False) if draws.shape[1] > 1 else np.array([[np.var(draws, ddof=1)]])
         d = mu.shape[0]
-        cov = 0.5 * (cov + cov.T) + 1e-4 * np.eye(d)
-        L = np.linalg.cholesky(cov)
-        df = 6.0
-
-        def _prop_sample(n: int, r: np.random.Generator) -> np.ndarray:
-            z = r.normal(size=(n, d))
-            chi = r.chisquare(df, size=n)
-            return mu[None, :] + (z @ L.T) * np.sqrt(df / chi)[:, None]
-
+        cov = 0.5 * (cov + cov.T)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        cov_psd = (eigvecs * np.maximum(eigvals, 1e-4)) @ eigvecs.T
+        L = 1.05 * np.linalg.cholesky(cov_psd)
+        df = 12.0
         L_inv = np.linalg.inv(L)
         logdet_L = float(np.sum(np.log(np.diag(L))))
         c_const = (
@@ -284,23 +293,27 @@ def _spot_check_density_norm(
             - logdet_L
         )
 
-        def _prop_log_pdf(pts: np.ndarray) -> np.ndarray:
-            diff = (np.atleast_2d(pts) - mu[None, :]) @ L_inv.T
+        def _sample_ref_and_logp(n: int, r: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+            z = r.normal(size=(n, d))
+            chi = r.chisquare(df, size=n)
+            pts = mu[None, :] + (z @ L.T) * np.sqrt(df / chi)[:, None]
+            diff = (pts - mu[None, :]) @ L_inv.T
             quad = np.sum(diff * diff, axis=1)
-            return c_const - 0.5 * (df + d) * np.log1p(quad / df)
+            log_p = c_const - 0.5 * (df + d) * np.log1p(quad / df)
+            return pts, log_p
 
         res = diag.check_density_normalization(
             log_q_fn,
-            proposal_sample=_prop_sample,
-            proposal_log_pdf=_prop_log_pdf,
-            n_samples=2048,
-            rng=rng,
+            _sample_ref_and_logp,
+            rng,
+            n_mc=n_mc,
         )
         return {
             "integral_est": float(res.integral_est),
-            "mc_se": float(res.mc_se),
+            "integral_se": float(res.integral_se),
             "z_score": float(res.z_score),
             "passed": bool(res.passed),
+            "n_mc": int(res.n_mc),
         }
     except Exception as exc:
         return {"passed": False, "error": str(exc)}
@@ -321,6 +334,7 @@ def _summarize_task_scores(
     latencies = [s.wall_ms for s in scores]
     cold_ms = latencies[0] if latencies else None
     warm = latencies[1:] if len(latencies) > 1 else latencies
+    norm_failed = density_norm is not None and not bool(density_norm.get("passed", False))
     return {
         "n_ok": len(scores),
         "n_fail": failures,
@@ -334,9 +348,10 @@ def _summarize_task_scores(
         "shuffle_energy_score": _agg_mean([s.shuffle_energy_score for s in scores]),
         "variogram_05": _agg_mean([s.variogram_05 for s in scores]),
         "shuffle_variogram_05": _agg_mean([s.shuffle_variogram_05 for s in scores]),
-        "joint_log_q": _agg_mean([s.joint_log_q for s in scores]),
+        # Fail-closed: unnormalized log_q_fn cannot earn joint_log_q or dependence_gain credit!
+        "joint_log_q": None if norm_failed else _agg_mean([s.joint_log_q for s in scores]),
         "joint_log_q_inf_count": sum(1 for s in scores if s.joint_log_q_inf),
-        "dependence_gain": _agg_mean([s.dependence_gain for s in scores]),
+        "dependence_gain": None if norm_failed else _agg_mean([s.dependence_gain for s in scores]),
         "cov90_marginal": _agg_mean([s.cov90_marginal for s in scores]),
         "cov90_joint_box": _agg_mean([s.cov90_joint_box for s in scores]),
         "mean_rmse": _agg_mean([s.mean_rmse for s in scores]),
@@ -539,6 +554,7 @@ def evaluate_track_b(
         results[mid] = {}
         for fam_id, tasks in track_b_tasks.items():
             scores: list[TaskScore] = []
+            density_norm: dict[str, Any] | None = None
             failures = 0
             fail_reason = ""
             for idx, task in enumerate(tasks):
@@ -574,6 +590,18 @@ def evaluate_track_b(
                         wall_ms=wall_ms,
                         rng=np.random.default_rng(seed * 137 + idx),
                     )
+                    if (
+                        density_norm is None
+                        and est.capability == "normalized_posterior"
+                        and est.joint_log_prob_fn is not None
+                    ):
+                        jfn = est.joint_log_prob_fn
+                        density_norm = _spot_check_density_norm(
+                            est.draws,
+                            lambda pts, fn=jfn: np.array([float(fn(p)) for p in pts], dtype=np.float64),
+                            np.random.default_rng(seed * 263 + idx),
+                            n_mc=1024,
+                        )
                 except NotImplementedError as exc:
                     failures += 1
                     fail_reason = f"unsupported: {exc}"
@@ -601,6 +629,7 @@ def evaluate_track_b(
                 scores,
                 ood_audc=ood_audc,
                 ood_det=ood_det,
+                density_norm=density_norm,
                 failures=failures,
                 total_tasks=len(tasks),
             )
@@ -759,7 +788,7 @@ def run_suite(
     preset_name: str = "fast-gate",
     seed: int = 2027,
     out_json: Path | str | None = None,
-    include_cascade_tasks: bool = True,
+    include_cascade_tasks: bool | None = None,
 ) -> dict[str, Any]:
     """Execute full Track-A + Track-B benchmark and emit strict-JSON report."""
     t0 = time.perf_counter()
@@ -776,6 +805,7 @@ def run_suite(
             "schema_version": SUITE_SCHEMA_VERSION,
             "preset": preset_name,
             "seed": seed,
+            "cascade_tasks_included": bool(built["cascade_tasks_included"]),
             "hardware_profile": f"cpu-{infer_effective_cpu_cores()}",
             "peak_rss_mb": peak_rss_mb,
             "peak_vram_mb": 0.0,
