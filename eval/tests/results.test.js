@@ -49,6 +49,7 @@ const {
   runCostGap,
   runsOf,
 } = require("../web/results.js");
+const v0100 = require("../web/data/releases/v0.10.0.json");
 const v090 = require("../web/data/releases/v0.9.0.json");
 const v081 = require("../web/data/releases/v0.8.1.json");
 const v080 = require("../web/data/releases/v0.8.0.json");
@@ -378,17 +379,114 @@ test("v0.7.2 friends split into 110 applied/textbook rows and 60 BNN predictions
   }
 });
 
-test("release index defaults to v0.9.0 with v0.8.1, v0.8.0, v0.7.2, v0.7.1, v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
-  assert.equal(manifest.releases.length, 10);
+test("release index defaults to v0.10.0 with v0.9.0, v0.8.1, v0.8.0, v0.7.2, v0.7.1, v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
+  assert.equal(manifest.releases.length, 11);
   const [latest, ...archived] = manifest.releases;
-  assert.equal(manifest.default_rev, "v0.9.0");
+  assert.equal(manifest.default_rev, "v0.10.0");
   assert.equal(manifest.baseline_rev, undefined);
-  assert.equal(latest.rev, "v0.9.0");
+  assert.equal(latest.rev, "v0.10.0");
   assert.equal(latest.archived, false);
-  assert.deepEqual(archived.map((r) => r.rev), ["v0.8.1", "v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
+  assert.deepEqual(archived.map((r) => r.rev), ["v0.9.0", "v0.8.1", "v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
   assert.ok(archived.every((r) => r.archived === true));
   assert.equal(require(`../web/data/releases/${latest.rev}.json`).source_format, "apin_sota_bakeoff");
-  assert.deepEqual(latest.summary, v090.summary);
+  assert.deepEqual(latest.summary, v0100.summary);
+  assert.deepEqual(archived[0].summary, v090.summary);
+});
+
+test("v0.10.0 exports all 32 m0pad CPU + 3 GPU + 13 Cross-PPL targets, delta-sweep provenance, exact v0.9.0 competitor parity, and companions", () => {
+  assert.equal(v0100.rev, "v0.10.0");
+  assert.equal(v0100.date, "2027-01-02");
+  assert.equal(v0100.provenance.engine.numenomics_git_sha, "84a2f833a6b73b6f2cff53282ca3377a635b1a3c");
+  assert.equal(v0100.provenance.engine.worker_sha256, "cc713056f362bd6868ef2b6721d7796f9fa25c985638fbfb881ac887eb27ea18");
+  assert.equal(v0100.provenance.engine.apin_git_sha, "af8629ad");
+  assert.equal(v0100.provenance.host.hostname, "m0pad");
+  assert.equal(v0100.provenance.host.host_physical_cores, 6);
+  assert.equal(v0100.provenance.host.logical_cpus, 12);
+  assert.equal(v0100.provenance.host.throttle_events, 0);
+  assert.equal(v0100.provenance.delta_sweep.competitor_archive_rev, "v0.9.0");
+  assert.equal(v0100.provenance.delta_sweep.competitor_archive_numenomics_sha.slice(0, 8), "ca804b87");
+  assert.equal(v0100.provenance.delta_sweep.competitor_archive_splits.length, 8);
+  assert.match(v0100.provenance.methodology_note, /84a2f833/);
+  assert.match(v0100.provenance.methodology_note, /ca804b87/);
+  assert.match(v0100.provenance.methodology_note, /2270 MHz/);
+  const rawText = readFileSync(join(__dirname, "../web/data/releases/v0.10.0.json"), "utf8");
+  assert.doesNotMatch(rawText, /\/home\//);
+  assert.doesNotMatch(rawText, /\b(?:pdb_)?priv_/i);
+  assert.equal(v0100.paper_evals.n_targets, 35);
+  assert.equal(v0100.paper_evals.n_ood_targets, 9);
+  assert.equal(v0100.paper_evals.n_sealed_holdout_targets, 2);
+  assert.equal(v0100.paper_evals.n_seeds, 4);
+  const v010Rows = benchmarkRows(v0100);
+  const bySection = Object.fromEntries(
+    ["synthetic", "posteriordb", "applied", "bnn", "gpu"].map((s) => [s, v010Rows.filter((r) => sectionOf(r) === s).length]),
+  );
+  assert.deepEqual(bySection, { synthetic: 5, posteriordb: 15, applied: 10, bnn: 2, gpu: 3 });
+  assert.deepEqual(
+    ownMethods(v010Rows.filter((r) => r.suite < 2)).map(({ id, name, mark }) => [id, name, mark]),
+    [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]],
+  );
+  // Exact competitor parity against locked v0.9.0 release (modulo stripped stale paired_risk).
+  const stripPairedRisk = (cell) => {
+    const clone = structuredClone(cell);
+    if (clone?.apin) delete clone.apin.paired_risk;
+    return clone;
+  };
+  const v090ByKey = new Map(v090.paper_evals.targets.map((t) => [`${t.suite}:${t.target}`, t]));
+  for (const t of v0100.paper_evals.targets) {
+    if (!t.suite.startsWith("cpu-")) continue;
+    const ref = v090ByKey.get(`${t.suite}:${t.target}`);
+    assert.ok(ref, `missing v0.9.0 target ${t.target}`);
+    for (const [m, cell] of Object.entries(t.methods)) {
+      if (m === "numenomics" || m === "cascade_v06_blackbox") continue;
+      assert.equal(cell.apin.paired_risk, undefined, `${t.target}/${m} must not carry stale v0.9.0 paired_risk`);
+      assert.deepEqual(cell, stripPairedRisk(ref.methods[m]), `${t.target}/${m} drifted from v0.9.0`);
+    }
+  }
+  // 13-model v09_pymc_jax Cross-PPL split is exported with compile-separated timing and v0.9.0 competitor parity.
+  assert.equal(v0100.cross_ppl.n_targets, 13);
+  assert.equal(v0100.cross_ppl.wall_s_includes_compile, false);
+  const v090XpByTarget = new Map(v090.cross_ppl.targets.map((t) => [t.target, t]));
+  for (const t of v0100.cross_ppl.targets) {
+    const a = t.methods.numenomics.apin;
+    assert.ok(typeof a.compile_s === "number" && a.compile_s >= 0);
+    assert.ok(typeof a.sample_s === "number" && a.sample_s > 0);
+    assert.ok(typeof a.total_s === "number" && a.total_s >= a.wall_s);
+    const ref = v090XpByTarget.get(t.target);
+    for (const [m, cell] of Object.entries(t.methods)) {
+      if (m === "numenomics") continue;
+      assert.deepEqual(cell, stripPairedRisk(ref.methods[m]), `cross_ppl ${t.target}/${m} drifted from v0.9.0`);
+    }
+  }
+  // Thermal audit is recorded for all 8 CPU splits with 0 throttle events.
+  const audits = Object.entries(v0100.provenance.thermal_audit);
+  assert.equal(audits.length, 8);
+  assert.ok(audits.every(([, a]) => a.throttle_events === 0));
+  // Drawer, tabs, and reactive_retry companion render cleanly with v0.10.0.
+  const render = viewer(bundle("v0.10.0"));
+  const drawerHtml = render("posteriordb", { open: "pdb_garch11" });
+  assert.match(drawerHtml, /Heat and clock/);
+  assert.match(drawerHtml, /6 cores, 12 logical CPUs/);
+  const overviewHtml = render("overview");
+  assert.match(overviewHtml, /Reactive practitioner retry companion \(25 models\)/);
+  // Cascade versions companion renames v0.9.0 -> v0.9.0-whitebox, preserves historical summaries verbatim,
+  // and appends v0.10.0-blackbox and v0.10.0.
+  const v010Versions = require("../web/data/releases/v0.10.0_cascade_versions.json");
+  const v090VersionsPrev = require("../web/data/releases/v0.9.0_cascade_versions.json");
+  assert.equal(v010Versions.latest, "v0.10.0");
+  const vids = v010Versions.versions.map((v) => v.id);
+  assert.ok(vids.includes("v0.9.0-whitebox") && vids.includes("v0.10.0-blackbox") && vids.includes("v0.10.0"));
+  assert.equal(vids.at(-1), "v0.10.0");
+  const v090InPrev = v090VersionsPrev.versions.find((v) => v.id === "v0.9.0");
+  const v090InV010 = v010Versions.versions.find((v) => v.id === "v0.9.0-whitebox");
+  assert.deepEqual(v090InV010.summary, v090InPrev.summary);
+  // Reactive retry companion keeps default denominators untouched.
+  const v010Retry = require("../web/data/releases/v0.10.0_reactive_retry.json");
+  assert.equal(v0100.reactive_retry_file, "v0.10.0_reactive_retry.json");
+  assert.equal(v010Retry.rev, "v0.10.0");
+  assert.equal(v010Retry.n_cases, 36);
+  assert.equal(v010Retry.n_cells, 564);
+  assert.equal(v010Retry.n_missing, 0);
+  assert.equal(v010Retry.throttle_events, 0);
 });
 
 test("v0.9.0 exports all 32 m0pad flat-2270 MHz CPU + 3 GPU + 13 Cross-PPL targets, 8 thermal audits, and cascade versions", () => {

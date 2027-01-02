@@ -16,6 +16,7 @@ import export_public_model_sources as sources  # noqa: E402
 import export_v08_apin_release as v08  # noqa: E402
 import export_v081_apin_release as v081  # noqa: E402
 import export_v090_apin_release as v090  # noqa: E402
+import export_v010_apin_release as v010  # noqa: E402
 
 # Built from parts, so that the repository-wide scan for private ids does not flag this file.
 PRIVATE_ID = "priv" + "_test_model"
@@ -50,7 +51,7 @@ def test_every_list_of_sealed_targets_agrees() -> None:
 
     viewer = (ROOT / "eval" / "web" / "source.js").read_text(encoding="utf-8")
     listed = set(re.findall(r'"(\w+)"', viewer.split("const SEALED = new Set([")[1].split("])")[0]))
-    assert set(V08_SEALED_HOLDOUT_CASE_IDS) == sources.SEALED_IDS == v08.V08_SEALED_HOLDOUT_CASE_IDS == v081.V08_SEALED_HOLDOUT_CASE_IDS == v090.V08_SEALED_HOLDOUT_CASE_IDS == listed
+    assert set(V08_SEALED_HOLDOUT_CASE_IDS) == sources.SEALED_IDS == v08.V08_SEALED_HOLDOUT_CASE_IDS == v081.V08_SEALED_HOLDOUT_CASE_IDS == v090.V08_SEALED_HOLDOUT_CASE_IDS == v010.V08_SEALED_HOLDOUT_CASE_IDS == listed
     assert sources.SEALED_IDS <= sources.sealed_ids()
 
 
@@ -269,7 +270,7 @@ def test_every_scalar_field_of_a_held_out_row_refuses_a_list() -> None:
     assert lists == {*sources._SEED_FIELDS, "reference_audit", "seed_bias_ess", "seed_status"}
 
 
-@pytest.mark.parametrize("exporter", [v081, v08, v08.v05], ids=["v0.8.1", "v0.8.0", "v0.7.2"])
+@pytest.mark.parametrize("exporter", [v010, v090, v081, v08, v08.v05], ids=["v0.10.0", "v0.9.0", "v0.8.1", "v0.8.0", "v0.7.2"])
 @pytest.mark.parametrize("present", [False, True], ids=["new", "existing"])
 def test_a_refused_release_export_leaves_the_directory_alone(
     exporter, present: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

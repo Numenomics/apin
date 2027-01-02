@@ -11,6 +11,7 @@ import export_v05_apin_release as export
 import export_v08_apin_release as export_v08
 import export_v081_apin_release as export_v081
 import export_v090_apin_release as export_v090
+import export_v010_apin_release as export_v010
 
 
 class Paper18ExportTests(unittest.TestCase):
@@ -20,6 +21,7 @@ class Paper18ExportTests(unittest.TestCase):
         subprocess.run(["/usr/bin/python3", "-IS", export_v08.__file__, "--check"], env={}, check=True)
         subprocess.run(["/usr/bin/python3", "-IS", export_v081.__file__, "--check"], env={}, check=True)
         subprocess.run(["/usr/bin/python3", "-IS", export_v090.__file__, "--check"], env={}, check=True)
+        subprocess.run(["/usr/bin/python3", "-IS", export_v010.__file__, "--check"], env={}, check=True)
 
     def test_strict_is_automatic_for_package_defaults_and_optional_for_archives(self):
         doc = {
