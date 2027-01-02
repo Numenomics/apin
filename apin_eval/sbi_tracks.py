@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Protocol, Sequence
 
 import numpy as np
+from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 from scipy.special import expit, gammaln, logsumexp
 from scipy.stats import binomtest, chi2, norm
@@ -425,6 +426,554 @@ def build_compositional_scaling_suite() -> tuple[CompositionalScalingSpec, ...]:
             description="Multilevel nested hierarchical Normal scaling across exact J in {10, 25, 100, 500} groups with two-stage adaptive numerical reference posterior.",
             simulate_at_scale=simulate_exact_groups,
         ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1b. Arbitrary-Conditioning Mask Query Protocol (`p(z_T | z_C)` over joint `z = [theta, y]`)
+# ---------------------------------------------------------------------------
+
+MaskFamilyKind = Literal["posterior", "likelihood", "partial_obs_50", "mixed_joint"]
+
+
+@dataclass(frozen=True)
+class ArbitraryConditioningMask:
+    """Typed arbitrary conditioning query `p(z_T | z_C)` over a `joint_dim`-dimensional joint vector.
+
+    `cond_indices` and `target_indices` are disjoint subsets of `0..joint_dim-1` (`target_indices`
+    non-empty); any indices in neither set are marginalized out (e.g., `partial_obs_50`).
+    """
+
+    mask_id: str
+    mask_family: MaskFamilyKind
+    cond_indices: tuple[int, ...]
+    target_indices: tuple[int, ...]
+
+    def validate(self, joint_dim: int) -> None:
+        if len(self.target_indices) == 0:
+            raise ValueError(f"mask {self.mask_id!r} must have at least one target index")
+        c_set = set(self.cond_indices)
+        t_set = set(self.target_indices)
+        if len(c_set) != len(self.cond_indices) or len(t_set) != len(self.target_indices):
+            raise ValueError(f"mask {self.mask_id!r} contains duplicate indices")
+        if c_set & t_set:
+            raise ValueError(f"mask {self.mask_id!r} has overlapping cond and target indices")
+        all_idx = c_set | t_set
+        if any(i < 0 or i >= joint_dim for i in all_idx):
+            raise ValueError(f"mask {self.mask_id!r} has index outside [0, {joint_dim})")
+
+
+def exact_gaussian_conditional(
+    mean: np.ndarray,
+    cov: np.ndarray,
+    z_obs: np.ndarray,
+    cond_indices: Sequence[int],
+    target_indices: Sequence[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closed-form Gaussian conditional `(mu_{T|C}, Sigma_{T|C})` via Cholesky Schur complement."""
+    mu = np.asarray(mean, dtype=np.float64)
+    sig = np.asarray(cov, dtype=np.float64)
+    z = np.asarray(z_obs, dtype=np.float64).reshape(-1)
+    if mu.ndim != 1:
+        raise ValueError(f"mean must be 1D, got shape {mu.shape}")
+    d = mu.shape[0]
+    if sig.shape != (d, d):
+        raise ValueError(f"cov shape {sig.shape} does not match mean dim {d}")
+    if z.shape != (d,):
+        raise ValueError(f"z_obs length {z.shape[0]} does not match joint_dim {d}")
+    c_idx = np.asarray(cond_indices, dtype=np.int64)
+    t_idx = np.asarray(target_indices, dtype=np.int64)
+    if t_idx.size == 0:
+        raise ValueError("target_indices must be non-empty")
+    if np.any((c_idx < 0) | (c_idx >= d)) or np.any((t_idx < 0) | (t_idx >= d)):
+        raise ValueError(f"indices out of range for joint_dim={d}")
+    if set(c_idx.tolist()) & set(t_idx.tolist()):
+        raise ValueError("cond_indices and target_indices must be disjoint")
+
+    mu_t = mu[t_idx]
+    sig_tt = sig[np.ix_(t_idx, t_idx)]
+    if c_idx.size == 0:
+        return mu_t.copy(), 0.5 * (sig_tt + sig_tt.T)
+
+    sig_cc = sig[np.ix_(c_idx, c_idx)]
+    sig_tc = sig[np.ix_(t_idx, c_idx)]
+    cf = cho_factor(sig_cc, lower=True, check_finite=False)
+    diff_c = z[c_idx] - mu[c_idx]
+    mu_cond = mu_t + sig_tc @ cho_solve(cf, diff_c, check_finite=False)
+    gain_t = cho_solve(cf, sig_tc.T, check_finite=False)
+    cov_cond = sig_tt - sig_tc @ gain_t
+    cov_cond = 0.5 * (cov_cond + cov_cond.T)
+    eigvals, eigvecs = np.linalg.eigh(cov_cond)
+    min_eig = float(np.min(eigvals))
+    if min_eig < -1e-9:
+        raise ValueError(f"singular or indefinite Schur complement (min eigenvalue {min_eig:.3e})")
+    if min_eig < 1e-12:
+        cov_cond = (eigvecs * np.maximum(eigvals, 1e-12)) @ eigvecs.T
+        cov_cond = 0.5 * (cov_cond + cov_cond.T)
+    return mu_cond, cov_cond
+
+
+def simformer_tree_arbitrary_reference_with_diagnostics(
+    z_obs: np.ndarray,
+    cond_indices: Sequence[int],
+    target_indices: Sequence[int],
+    n_draws: int,
+    rng: np.random.Generator,
+    *,
+    init_proposals: int = 16384,
+    max_proposals: int = 262144,
+    min_ess_factor: float = 2.0,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Rao-Blackwellized self-normalised importance sampling for `holdout_simformer_tree_7d`.
+
+    Joint vector ordering (`joint_dim = 11`):
+      `z[0] = root ~ N(0, 1)`
+      `z[1] ~ N(sin(2*z[0]), 0.3^2)`, `z[2] ~ N(cos(2*z[0]), 0.3^2)`
+      `z[3] ~ N(z[1]^2, 0.2^2)`, `z[4] ~ N(sin(3*z[1]), 0.2^2)`
+      `z[5] ~ N(z[2]^2, 0.2^2)`, `z[6] ~ N(sin(3*z[2]), 0.2^2)`
+      `z[7..10] ~ N(z[3..6], 0.15^2)`
+
+    Whenever a latent parent `z[3+k]` is unobserved and its noisy leaf `z[7+k]` is observed,
+    `z[3+k]` is analytically marginalized (`y_k ~ N(mu_{3+k}, 0.2^2 + 0.15^2)`) during weighting
+    and sampled from its closed-form Gaussian conditional after ancestor weighting. Proposal
+    budget doubles adaptively up to `max_proposals` until Kish ESS >= `min_ess_factor * n_draws`,
+    failing closed with `ValueError` if ESS still collapses.
+    """
+    z_obs_arr = np.asarray(z_obs, dtype=np.float64).reshape(11)
+    c_set = set(int(i) for i in cond_indices)
+    t_idx = np.asarray(target_indices, dtype=np.int64)
+    n_d = int(n_draws)
+    target_ess = max(float(min_ess_factor) * n_d, 64.0)
+    sd_mid = 0.2
+    sd_leaf = 0.15
+    var_mid = sd_mid * sd_mid
+    var_leaf = sd_leaf * sd_leaf
+    var_marg = var_mid + var_leaf
+    sd_marg = math.sqrt(var_marg)
+    sd_mid_cond = (sd_mid * sd_leaf) / sd_marg
+
+    n_prop = max(int(init_proposals), n_d * 4)
+    best_draws: np.ndarray | None = None
+    best_diag: dict[str, float] = {}
+
+    while True:
+        z = np.empty((n_prop, 11), dtype=np.float64)
+        log_w = np.zeros(n_prop, dtype=np.float64)
+
+        def _step(node: int, mu: np.ndarray, sd: float) -> None:
+            if node in c_set:
+                val = float(z_obs_arr[node])
+                z[:, node] = val
+                log_w[:] += -0.5 * ((val - mu) / sd) ** 2 - math.log(sd) - 0.5 * _LOG_2PI
+            else:
+                z[:, node] = mu + rng.normal(0.0, sd, size=n_prop)
+
+        _step(0, np.zeros(n_prop, dtype=np.float64), 1.0)
+        _step(1, np.sin(2.0 * z[:, 0]), 0.3)
+        _step(2, np.cos(2.0 * z[:, 0]), 0.3)
+
+        mid_means = (
+            z[:, 1] ** 2,
+            np.sin(3.0 * z[:, 1]),
+            z[:, 2] ** 2,
+            np.sin(3.0 * z[:, 2]),
+        )
+        for k in range(4):
+            mid_node = 3 + k
+            leaf_node = 7 + k
+            mu_k = mid_means[k]
+            if (mid_node not in c_set) and (leaf_node in c_set):
+                # Rao-Blackwellized marginalization of latent z[mid_node] given observed leaf z[leaf_node]
+                y_val = float(z_obs_arr[leaf_node])
+                z[:, leaf_node] = y_val
+                log_w[:] += -0.5 * ((y_val - mu_k) / sd_marg) ** 2 - math.log(sd_marg) - 0.5 * _LOG_2PI
+                post_mu = (var_leaf * mu_k + var_mid * y_val) / var_marg
+                z[:, mid_node] = post_mu + rng.normal(0.0, sd_mid_cond, size=n_prop)
+            else:
+                _step(mid_node, mu_k, sd_mid)
+                _step(leaf_node, z[:, mid_node], sd_leaf)
+
+        lw_shift = log_w - float(np.max(log_w))
+        w = np.exp(lw_shift)
+        w_sum = float(np.sum(w))
+        if not math.isfinite(w_sum) or w_sum <= 0.0:
+            ess = 0.0
+        else:
+            w /= w_sum
+            ess = float(1.0 / np.sum(w * w))
+
+        if ess >= target_ess or n_prop >= int(max_proposals):
+            if ess < target_ess:
+                raise ValueError(
+                    f"simformer_tree_7d importance reference collapsed (ESS={ess:.1f} < {target_ess:.1f} "
+                    f"at n_proposals={n_prop}, cond={sorted(c_set)})"
+                )
+            u0 = rng.random() / n_d
+            positions = u0 + np.arange(n_d, dtype=np.float64) / n_d
+            cdf = np.cumsum(w)
+            cdf[-1] = 1.0
+            chosen = np.clip(np.searchsorted(cdf, positions), 0, n_prop - 1)
+            n_unique = int(np.unique(chosen).size)
+            rng.shuffle(chosen)
+            best_draws = z[chosen][:, t_idx]
+            best_diag = {
+                "ess": ess,
+                "n_proposals": float(n_prop),
+                "n_unique": float(n_unique),
+                "unique_frac": float(n_unique) / float(max(n_d, 1)),
+            }
+            break
+        n_prop = min(n_prop * 2, int(max_proposals))
+
+    assert best_draws is not None
+    return best_draws, best_diag
+
+
+def _simformer_tree_arbitrary_reference(
+    z_obs: np.ndarray,
+    cond_indices: Sequence[int],
+    target_indices: Sequence[int],
+    n_draws: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    draws, _ = simformer_tree_arbitrary_reference_with_diagnostics(
+        z_obs, cond_indices, target_indices, n_draws, rng
+    )
+    return draws
+
+
+@dataclass(frozen=True)
+class ArbitraryConditioningTask:
+    """Joint `(theta, y)` task supporting arbitrary mask queries `p(z_T | z_C)`."""
+
+    task_id: str
+    family: StructuredFamily
+    joint_dim: int
+    ref_tier: Literal["analytical", "numerical"]
+    sample_joint: Callable[[int, np.random.Generator], np.ndarray]
+    reference_conditional: Callable[
+        [np.ndarray, Sequence[int], Sequence[int], int, np.random.Generator], np.ndarray
+    ]
+    description: str = ""
+
+
+class ArbitraryConditioningMethod(Protocol):
+    """Protocol for any joint/arbitrary-conditioning method evaluated on mask queries."""
+
+    method_id: str
+
+    def fit_joint(self, z_train: np.ndarray, *, theta_dim: int, seed: int) -> None: ...
+
+    def sample_conditional(
+        self,
+        z_obs: np.ndarray,
+        cond_indices: Sequence[int],
+        target_indices: Sequence[int],
+        n_draws: int,
+        rng: np.random.Generator,
+    ) -> np.ndarray: ...
+
+
+class PriorJointMarginalControl:
+    """Null control sampling target coordinates from empirical training marginals (ignores `z_C`)."""
+
+    def __init__(self, method_id: str = "prior_joint_control") -> None:
+        self.method_id = method_id
+        self._z_train: np.ndarray | None = None
+
+    def fit_joint(self, z_train: np.ndarray, *, theta_dim: int, seed: int) -> None:
+        del theta_dim, seed
+        self._z_train = np.asarray(z_train, dtype=np.float64).copy()
+
+    def sample_conditional(
+        self,
+        z_obs: np.ndarray,
+        cond_indices: Sequence[int],
+        target_indices: Sequence[int],
+        n_draws: int,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        del z_obs, cond_indices
+        if self._z_train is None:
+            raise RuntimeError("PriorJointMarginalControl.fit_joint must be called first")
+        idx = rng.integers(0, self._z_train.shape[0], size=int(n_draws))
+        return self._z_train[idx][:, np.asarray(target_indices, dtype=np.int64)]
+
+
+@dataclass(frozen=True)
+class ArbitraryConditioningMaskRow:
+    """Evaluation summary for one mask family on an arbitrary-conditioning task."""
+
+    mask_family: MaskFamilyKind
+    n_queries: int
+    mean_energy_score_skill: float
+    mean_abs_err: float
+    mean_std_log_ratio: float
+
+
+@dataclass(frozen=True)
+class ArbitraryConditioningReport:
+    """Track report for arbitrary-conditioning mask queries `p(z_T | z_C)`."""
+
+    track_id: str
+    task_id: str
+    method_id: str
+    ref_tier: Literal["analytical", "numerical"]
+    joint_dim: int
+    n_train: int
+    n_eval_cases: int
+    n_draws: int
+    seed: int
+    per_mask_family: tuple[ArbitraryConditioningMaskRow, ...]
+    overall_energy_score_skill: float
+    overall_mean_abs_err: float
+
+
+def generate_canonical_masks(
+    theta_dim: int,
+    obs_dim: int,
+    rng: np.random.Generator,
+    *,
+    n_random_per_family: int = 2,
+) -> tuple[ArbitraryConditioningMask, ...]:
+    """Generate seeded canonical masks across posterior, likelihood, partial-obs, and mixed joint."""
+    d_th = int(theta_dim)
+    d_y = int(obs_dim)
+    joint_dim = d_th + d_y
+    th_idx = tuple(range(d_th))
+    y_idx = tuple(range(d_th, joint_dim))
+    masks: list[ArbitraryConditioningMask] = [
+        ArbitraryConditioningMask("posterior_full", "posterior", y_idx, th_idx),
+        ArbitraryConditioningMask("likelihood_full", "likelihood", th_idx, y_idx),
+    ]
+    n_keep_y = max(1, d_y // 2)
+    for k in range(int(n_random_per_family)):
+        c_y = tuple(sorted(int(i) for i in rng.choice(y_idx, size=n_keep_y, replace=False)))
+        masks.append(ArbitraryConditioningMask(f"partial_obs_50_{k}", "partial_obs_50", c_y, th_idx))
+
+    n_keep_th = max(1, d_th // 2)
+    for k in range(int(n_random_per_family)):
+        c_th = set(int(i) for i in rng.choice(th_idx, size=n_keep_th, replace=False))
+        c_y = set(int(i) for i in rng.choice(y_idx, size=n_keep_y, replace=False))
+        c_all = tuple(sorted(c_th | c_y))
+        t_all = tuple(i for i in range(joint_dim) if i not in (c_th | c_y))
+        if t_all:
+            masks.append(ArbitraryConditioningMask(f"mixed_joint_{k}", "mixed_joint", c_all, t_all))
+    for m in masks:
+        m.validate(joint_dim)
+    return tuple(masks)
+
+
+def build_arbitrary_conditioning_suite() -> tuple[ArbitraryConditioningTask, ...]:
+    """Build the 3-task Simformer-aligned arbitrary-conditioning suite (`hmm_chain_16d`, `gaussian_linear_10d`, `holdout_simformer_tree_7d`)."""
+    from .prism_eval import (
+        hmm_chain_16d_joint_cov,
+        make_gaussian_linear_structured,
+        make_hmm_chain_16d_structured,
+        make_simformer_tree_structured,
+    )
+
+    # 1. hmm_chain_16d (joint_dim = 16, exact Gaussian Schur complement)
+    hmm_fam = make_hmm_chain_16d_structured()
+    hmm_cov = hmm_chain_16d_joint_cov(n_steps=8, phi=0.85, sigma_y=0.45)
+    hmm_mean = np.zeros(16, dtype=np.float64)
+
+    def _hmm_joint(n: int, rng: np.random.Generator) -> np.ndarray:
+        th = hmm_fam.base.sample_prior(int(n), rng)
+        y = hmm_fam.base.simulate(th, rng)
+        return np.hstack([th, y])
+
+    def _hmm_ref(
+        z_obs: np.ndarray,
+        c_idx: Sequence[int],
+        t_idx: Sequence[int],
+        n_draws: int,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        mu_c, cov_c = exact_gaussian_conditional(hmm_mean, hmm_cov, z_obs, c_idx, t_idx)
+        chol = np.linalg.cholesky(cov_c)
+        return mu_c[None, :] + rng.standard_normal((int(n_draws), len(t_idx))) @ chol.T
+
+    # 2. gaussian_linear_10d (joint_dim = 20, exact Gaussian Schur complement)
+    gl_fam = make_gaussian_linear_structured()
+    gl_var = 0.1
+    gl_cov = np.block(
+        [
+            [gl_var * np.eye(10, dtype=np.float64), gl_var * np.eye(10, dtype=np.float64)],
+            [gl_var * np.eye(10, dtype=np.float64), 2.0 * gl_var * np.eye(10, dtype=np.float64)],
+        ]
+    )
+    gl_mean = np.zeros(20, dtype=np.float64)
+
+    def _gl_joint(n: int, rng: np.random.Generator) -> np.ndarray:
+        th = gl_fam.base.sample_prior(int(n), rng)
+        y = gl_fam.base.simulate(th, rng)
+        return np.hstack([th, y])
+
+    def _gl_ref(
+        z_obs: np.ndarray,
+        c_idx: Sequence[int],
+        t_idx: Sequence[int],
+        n_draws: int,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        mu_c, cov_c = exact_gaussian_conditional(gl_mean, gl_cov, z_obs, c_idx, t_idx)
+        chol = np.linalg.cholesky(cov_c)
+        return mu_c[None, :] + rng.standard_normal((int(n_draws), len(t_idx))) @ chol.T
+
+    # 3. holdout_simformer_tree_7d (joint_dim = 11, exact topological DAG importance sampling)
+    tree_fam = make_simformer_tree_structured()
+
+    def _tree_joint(n: int, rng: np.random.Generator) -> np.ndarray:
+        th = tree_fam.base.sample_prior(int(n), rng)
+        y = tree_fam.base.simulate(th, rng)
+        return np.hstack([th, y])
+
+    return (
+        ArbitraryConditioningTask(
+            task_id="hmm_chain_16d",
+            family=hmm_fam,
+            joint_dim=16,
+            ref_tier="analytical",
+            sample_joint=_hmm_joint,
+            reference_conditional=_hmm_ref,
+            description="16D linear-Gaussian HMM with exact Kalman/Schur arbitrary conditioning.",
+        ),
+        ArbitraryConditioningTask(
+            task_id="gaussian_linear_10d",
+            family=gl_fam,
+            joint_dim=20,
+            ref_tier="analytical",
+            sample_joint=_gl_joint,
+            reference_conditional=_gl_ref,
+            description="20D joint Gaussian linear model with exact Schur-complement arbitrary conditioning.",
+        ),
+        ArbitraryConditioningTask(
+            task_id="holdout_simformer_tree_7d",
+            family=tree_fam,
+            joint_dim=11,
+            ref_tier="numerical",
+            sample_joint=_tree_joint,
+            reference_conditional=_simformer_tree_arbitrary_reference,
+            description="11D nonlinear ancestral tree with exact topological DAG importance-resampling conditioning.",
+        ),
+    )
+
+
+def evaluate_arbitrary_conditioning_task(
+    task: ArbitraryConditioningTask,
+    method: ArbitraryConditioningMethod,
+    *,
+    n_train: int = 2000,
+    n_eval_cases: int = 8,
+    n_draws: int = 256,
+    n_random_per_family: int = 2,
+    seed: int = 42,
+    masks: Sequence[ArbitraryConditioningMask] | None = None,
+) -> ArbitraryConditioningReport:
+    """Evaluate a method on arbitrary conditioning queries `p(z_T | z_C)` against reference conditionals."""
+    rng_train = np.random.default_rng(int(seed))
+    rng_eval = np.random.default_rng(int(seed) + 10_000)
+    rng_masks = np.random.default_rng(int(seed) + 20_000)
+    rng_ref = np.random.default_rng(int(seed) + 30_000)
+    rng_meth = np.random.default_rng(int(seed) + 40_000)
+    rng_prior = np.random.default_rng(int(seed) + 50_000)
+
+    z_train = task.sample_joint(int(n_train), rng_train)
+    z_eval = task.sample_joint(int(n_eval_cases), rng_eval)
+    method.fit_joint(z_train, theta_dim=task.family.base.theta_dim, seed=int(seed))
+
+    if masks is None:
+        query_masks = generate_canonical_masks(
+            task.family.base.theta_dim,
+            task.family.base.obs_dim,
+            rng_masks,
+            n_random_per_family=int(n_random_per_family),
+        )
+    else:
+        query_masks = tuple(masks)
+        for m in query_masks:
+            m.validate(task.joint_dim)
+
+    by_family: dict[MaskFamilyKind, list[tuple[float, float, float, float]]] = {}
+    all_es_pred: list[float] = []
+    all_es_prior: list[float] = []
+    all_maes: list[float] = []
+
+    for m in query_masks:
+        t_idx = np.asarray(m.target_indices, dtype=np.int64)
+        prior_pool = z_train[:, t_idx]
+        for case_i in range(int(n_eval_cases)):
+            z_obs = z_eval[case_i]
+            z_true_t = z_obs[t_idx]
+            ref_draws = task.reference_conditional(
+                z_obs, m.cond_indices, m.target_indices, int(n_draws), rng_ref
+            )
+            pred_draws = np.asarray(
+                method.sample_conditional(
+                    z_obs, m.cond_indices, m.target_indices, int(n_draws), rng_meth
+                ),
+                dtype=np.float64,
+            )
+            if pred_draws.shape != (int(n_draws), len(m.target_indices)):
+                raise ValueError(
+                    f"method {method.method_id!r} returned shape {pred_draws.shape}, "
+                    f"expected {(int(n_draws), len(m.target_indices))}"
+                )
+            if not np.all(np.isfinite(pred_draws)):
+                raise ValueError(f"method {method.method_id!r} returned non-finite draws on {m.mask_id}")
+
+            # Decoupled prior baseline RNG stream + pooled ES ratio per family to avoid small-denominator ratio bias
+            p_idx = rng_prior.integers(0, prior_pool.shape[0], size=int(n_draws))
+            prior_draws = prior_pool[p_idx]
+            es_pred = float(weighted_energy_score(pred_draws, z_true_t))
+            es_prior = float(weighted_energy_score(prior_draws, z_true_t))
+
+            mae = float(np.mean(np.abs(np.mean(pred_draws, axis=0) - np.mean(ref_draws, axis=0))))
+            sd_pred = np.maximum(np.std(pred_draws, axis=0), 1e-6)
+            sd_ref = np.maximum(np.std(ref_draws, axis=0), 1e-6)
+            std_lr = float(np.mean(np.abs(np.log(sd_pred / sd_ref))))
+
+            by_family.setdefault(m.mask_family, []).append((es_pred, es_prior, mae, std_lr))
+            all_es_pred.append(es_pred)
+            all_es_prior.append(es_prior)
+            all_maes.append(mae)
+
+    rows: list[ArbitraryConditioningMaskRow] = []
+    for fam_kind in ("posterior", "likelihood", "partial_obs_50", "mixed_joint"):
+        vals = by_family.get(fam_kind)
+        if not vals:
+            continue
+        arr = np.asarray(vals, dtype=np.float64)
+        fam_skill = 1.0 - float(np.sum(arr[:, 0])) / max(float(np.sum(arr[:, 1])), 1e-12)
+        rows.append(
+            ArbitraryConditioningMaskRow(
+                mask_family=fam_kind,
+                n_queries=int(arr.shape[0]),
+                mean_energy_score_skill=fam_skill,
+                mean_abs_err=float(np.mean(arr[:, 2])),
+                mean_std_log_ratio=float(np.mean(arr[:, 3])),
+            )
+        )
+
+    overall_skill = (
+        1.0 - float(np.sum(all_es_pred)) / max(float(np.sum(all_es_prior)), 1e-12)
+        if all_es_pred
+        else 0.0
+    )
+    return ArbitraryConditioningReport(
+        track_id="arbitrary_conditioning",
+        task_id=task.task_id,
+        method_id=method.method_id,
+        ref_tier=task.ref_tier,
+        joint_dim=task.joint_dim,
+        n_train=int(n_train),
+        n_eval_cases=int(n_eval_cases),
+        n_draws=int(n_draws),
+        seed=int(seed),
+        per_mask_family=tuple(rows),
+        overall_energy_score_skill=overall_skill,
+        overall_mean_abs_err=float(np.mean(all_maes)) if all_maes else 0.0,
     )
 
 
@@ -2048,15 +2597,23 @@ def build_funnel_stage(stage: int) -> FunnelStageSpec:
 
 
 __all__ = [
+    "ArbitraryConditioningMask",
+    "ArbitraryConditioningMaskRow",
+    "ArbitraryConditioningMethod",
+    "ArbitraryConditioningReport",
+    "ArbitraryConditioningTask",
     "BreakevenRegime",
+    "CompositionalScalingSpec",
     "EvidenceTier",
     "FunnelStageSpec",
     "HybridEscalationReport",
     "LaplaceProposalControl",
+    "MaskFamilyKind",
     "MeteredSequentialFamilyProxy",
     "ModelComparisonMethod",
     "ModelComparisonReport",
     "ModelComparisonTask",
+    "PriorJointMarginalControl",
     "PriorModelControl",
     "PriorSmcControl",
     "SequentialMethod",
@@ -2067,8 +2624,14 @@ __all__ = [
     "Track3BreakevenRow",
     "Track4SequentialRow",
     "Track6TelemetryReport",
+    "build_arbitrary_conditioning_suite",
+    "build_compositional_scaling_suite",
     "build_funnel_stage",
+    "evaluate_arbitrary_conditioning_task",
     "evaluate_model_comparison_task",
+    "exact_gaussian_conditional",
+    "generate_canonical_masks",
+    "simformer_tree_arbitrary_reference_with_diagnostics",
     "make_discrete_xor_interaction_structured",
     "make_mc_ar1_vs_ar2",
     "make_mc_gauss_vs_student_t",
