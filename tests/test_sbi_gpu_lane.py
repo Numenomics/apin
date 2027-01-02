@@ -76,18 +76,32 @@ def test_gpu_memory_monitor_tracks_nvidia_smi_peak_and_delta():
 
 def test_gpu_sbi_presets_cover_all_tiers_and_validate_methods():
     smoke = build_gpu_sbi_preset("gpu_smoke")
-    core = build_gpu_sbi_preset("gpu_core_5090")
-    sealed = build_gpu_sbi_preset("gpu_sealed_5090")
+    core = build_gpu_sbi_preset("gpu_core")
+    sealed = build_gpu_sbi_preset("gpu_sealed")
     frontier = build_gpu_sbi_preset("gpu_frontier_scale")
 
+    assert smoke.name == "gpu_smoke"
     assert smoke.evidence_tier == "fast_dev"
+    assert core.name == "gpu_core"
     assert core.evidence_tier == "dev_regression"
     assert core.budgets == (10000, 20000, 50000)
+    assert sealed.name == "gpu_sealed"
     assert sealed.evidence_tier == "sealed_promotion"
     assert len(sealed.families) == 5
+    assert frontier.name == "gpu_frontier_scale"
     assert frontier.evidence_tier == "scale_stress"
     assert "frontier_hierarchical_ddm_24d" in {f.family_id for f in frontier.families}
     assert "frontier_damped_spectral_24d" in {f.family_id for f in frontier.families}
+
+    # Backwards-compatible legacy aliases normalize to hardware-neutral preset names.
+    core_legacy = build_gpu_sbi_preset("gpu_core_5090")
+    sealed_legacy = build_gpu_sbi_preset("gpu_sealed_5090")
+    assert core_legacy.name == "gpu_core"
+    assert [f.family_id for f in core_legacy.families] == [f.family_id for f in core.families]
+    assert core_legacy.budgets == core.budgets
+    assert sealed_legacy.name == "gpu_sealed"
+    assert [f.family_id for f in sealed_legacy.families] == [f.family_id for f in sealed.families]
+    assert sealed_legacy.budgets == sealed.budgets
 
     with pytest.raises(ValueError, match="unknown GPU SBI preset"):
         build_gpu_sbi_preset("nonexistent_preset")
@@ -318,8 +332,40 @@ def test_bench_gpu_sbi_cli_cpu_smoke_roundtrip(tmp_path: Path):
     assert rc == 0
     data = json.loads(out_file.read_text(encoding="utf-8"))
     assert data["schema_version"] == "prism.sbi_gpu_lane.v1"
+    assert data["preset"] == "gpu_smoke"
+    assert data["hardware_profile"] == data["environment"]["hardware_profile"]
     assert data["evidence_tier"] == "custom_override"
     assert data["preset_overridden"] is True
+
+    # Legacy alias normalizes to canonical hardware-neutral preset name on CLI too.
+    alias_file = tmp_path / "gpu_sbi_core_alias.json"
+    rc_alias = bench_gpu_sbi.main(
+        [
+            "--preset",
+            "gpu_core_5090",
+            "--families",
+            "slcp",
+            "--methods",
+            "prior_only_control",
+            "--budgets",
+            "64",
+            "--seeds",
+            "1",
+            "--n-eval",
+            "4",
+            "--n-draws",
+            "32",
+            "--n-ref-cases",
+            "0",
+            "--allow-cpu-smoke",
+            "--output",
+            str(alias_file),
+        ]
+    )
+    assert rc_alias == 0
+    alias_data = json.loads(alias_file.read_text(encoding="utf-8"))
+    assert alias_data["preset"] == "gpu_core"
+    assert alias_data["hardware_profile"] == alias_data["environment"]["hardware_profile"]
     assert len(data["rows"]) == 2
     assert {r["method_id"] for r in data["rows"]} == {"prior_only_control", "frozen_bank_abc"}
     assert all(
