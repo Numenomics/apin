@@ -281,7 +281,11 @@ class RustPFNV2TrackASolver(BasePFNSolver):
             p = self._weights_map[family_id]
             return p if p.is_file() else None
         if self._weights_dir is not None:
-            for name in (f"{family_id}.json", f"{family_id}.frozen_pfn.v2.json"):
+            for name in (
+                f"{family_id}.frozen_pfn_v2.json",
+                f"{family_id}.frozen_pfn.v2.json",
+                f"{family_id}.json",
+            ):
                 cand = self._weights_dir / name
                 if cand.is_file():
                     return cand
@@ -514,7 +518,7 @@ class RustPFNV2MartingaleSolver(BasePFNSolver):
                 "n_draws": int(n_draws),
                 "seed": int(rng.integers(2**31)),
                 "loop_budget": None if loop_budget is None else int(loop_budget),
-                "session_id": None,
+                "session_id": self._client.next_session_id("ma"),
             }
         )
         draws = np.asarray(resp["draws"], dtype=np.float64)
@@ -546,7 +550,7 @@ class RustPFNV2MartingaleSolver(BasePFNSolver):
                 "x_query_mask": None if req.x_query_mask is None else req.x_query_mask.tolist(),
                 "n_draws": int(n_draws),
                 "seed": int(rng.integers(2**31)),
-                "session_id": None,
+                "session_id": self._client.next_session_id("mb"),
             }
         )
         draws = np.asarray(resp["draws"], dtype=np.float64)
