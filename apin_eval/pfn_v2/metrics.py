@@ -19,8 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 import numpy as np
-from scipy.linalg import sqrtm
-from scipy.spatial.distance import cdist, pdist
+from scipy.spatial.distance import pdist
 
 from apin_eval import sbi_diagnostics as diag
 
@@ -28,6 +27,14 @@ from apin_eval import sbi_diagnostics as diag
 # ---------------------------------------------------------------------------
 # Strictly proper multivariate scoring rules
 # ---------------------------------------------------------------------------
+
+
+def _even_subsample(x: np.ndarray, max_n: int) -> np.ndarray:
+    """Deterministically subsample rows uniformly across the full array (chain-order safe)."""
+    if x.shape[0] <= max_n:
+        return x
+    idx = np.linspace(0, x.shape[0] - 1, num=max_n, dtype=np.int64)
+    return x[idx]
 
 
 def unbiased_energy_score(draws: np.ndarray, target: np.ndarray) -> float:
@@ -41,10 +48,7 @@ def unbiased_energy_score(draws: np.ndarray, target: np.ndarray) -> float:
     if s <= 512:
         pair_mean = float(pdist(x, metric="euclidean").mean())
     else:
-        # Exact unbiased subsampled pairwise distance on deterministic chunking if S > 512
-        rng = np.random.default_rng(0)
-        idx = rng.choice(s, size=512, replace=False)
-        pair_mean = float(pdist(x[idx], metric="euclidean").mean())
+        pair_mean = float(pdist(_even_subsample(x, 512), metric="euclidean").mean())
     return float(term1 - 0.5 * pair_mean)
 
 
@@ -64,8 +68,7 @@ def variogram_score(draws: np.ndarray, target: np.ndarray, p: float = 0.5) -> fl
         return 0.0
     # E_X[|X_i - X_j|^p] vs |y_i - y_j|^p averaged over all pairs i < j
     diff_y = np.abs(y[:, None] - y[None, :]) ** p
-    # Vectorized over draws: (S, d, d) is tiny for d <= 32, S <= 512
-    sub = x[:512]
+    sub = _even_subsample(x, 512)
     diff_x = np.mean(np.abs(sub[:, :, None] - sub[:, None, :]) ** p, axis=0)
     triu = np.triu_indices(d, k=1)
     return float(np.mean((diff_y[triu] - diff_x[triu]) ** 2))
@@ -103,35 +106,43 @@ def sliced_wasserstein_1(
     return float(np.mean(np.abs(qa - qb)))
 
 
+def _psd_sqrtm(mat: np.ndarray) -> np.ndarray:
+    sym = 0.5 * (mat + mat.T)
+    vals, vecs = np.linalg.eigh(sym)
+    return (vecs * np.sqrt(np.maximum(vals, 0.0))) @ vecs.T
+
+
 def bures_wasserstein_2(
     mean_a: np.ndarray,
     cov_a: np.ndarray,
     mean_b: np.ndarray,
     cov_b: np.ndarray,
 ) -> float:
-    """Exact Gaussian Bures-Wasserstein-2 distance W_2(N(m_a, C_a), N(m_b, C_b))."""
+    """Exact Gaussian Bures-Wasserstein-2 distance W_2(N(m_a, C_a), N(m_b, C_b)) via symmetric eigh."""
     ma = np.asarray(mean_a, dtype=np.float64)
     mb = np.asarray(mean_b, dtype=np.float64)
     ca = 0.5 * (np.asarray(cov_a, dtype=np.float64) + np.asarray(cov_a, dtype=np.float64).T)
     cb = 0.5 * (np.asarray(cov_b, dtype=np.float64) + np.asarray(cov_b, dtype=np.float64).T)
     mean_sq = float(np.sum((ma - mb) ** 2))
-    eps = 1e-10 * np.eye(ca.shape[0])
-    s_b = np.real(sqrtm(cb + eps))
-    inner = np.real(sqrtm(s_b @ (ca + eps) @ s_b + eps))
+    s_b = _psd_sqrtm(cb)
+    inner = _psd_sqrtm(s_b @ ca @ s_b)
     bures_sq = max(0.0, float(np.trace(ca) + np.trace(cb) - 2.0 * np.trace(inner)))
     return math.sqrt(max(0.0, mean_sq + bures_sq))
 
 
-def split_reference_mcse(ref_draws: np.ndarray, target: np.ndarray) -> dict[str, float]:
-    """Real split-half Monte Carlo standard error of reference draws (never hardcoded 0.0)."""
+def split_reference_mcse(
+    ref_draws: np.ndarray, target: np.ndarray, *, seed: int = 99
+) -> dict[str, float]:
+    """Randomly shuffled split-half MCSE estimate of reference draws (chain-order safe)."""
     r = np.asarray(ref_draws, dtype=np.float64)
     half = r.shape[0] // 2
     if half < 4:
         return {"es_mcse": float("nan"), "sw1_mcse": float("nan")}
-    h1, h2 = r[:half], r[half : 2 * half]
+    perm = np.random.default_rng(seed).permutation(r.shape[0])
+    h1, h2 = r[perm[:half]], r[perm[half : 2 * half]]
     es1 = unbiased_energy_score(h1, target)
     es2 = unbiased_energy_score(h2, target)
-    sw1 = sliced_wasserstein_1(h1, h2, n_projections=32, seed=99)
+    sw1 = sliced_wasserstein_1(h1, h2, n_projections=32, seed=seed)
     return {
         "es_mcse": float(abs(es1 - es2) / math.sqrt(2.0)),
         "sw1_mcse": float(sw1 / math.sqrt(2.0)),
@@ -198,6 +209,7 @@ class TaskScore:
     marginal_log_q_mean: float | None
     dependence_gain: float | None
     mean_rmse: float | None
+    truth_rmse: float | None
     post_mean_std: float
     cov_frob_rel: float | None
     sliced_w1: float | None
@@ -249,7 +261,7 @@ def score_posterior_task(
         val = float(np.asarray(log_q_fn(theta_true[None, :]), dtype=np.float64).reshape(-1)[0])
         if math.isfinite(val):
             joint_lq = val
-        elif math.isinf(val):
+        else:
             joint_lq_inf = True
 
     post_mean = np.mean(x, axis=0)
@@ -267,10 +279,11 @@ def score_posterior_task(
             else np.array([[np.var(reference_draws, ddof=1)]])
         )
 
+    truth_rmse = (
+        float(np.sqrt(np.mean((post_mean - theta_true) ** 2))) if theta_true is not None else None
+    )
     mean_rmse = (
-        float(np.sqrt(np.mean((post_mean - ref_m) ** 2))) if ref_m is not None else (
-            float(np.sqrt(np.mean((post_mean - theta_true) ** 2))) if theta_true is not None else None
-        )
+        float(np.sqrt(np.mean((post_mean - ref_m) ** 2))) if ref_m is not None else truth_rmse
     )
     cov_frob_rel = None
     bw2 = None
@@ -293,10 +306,13 @@ def score_posterior_task(
         if compute_c2st:
             n_sub = min(256, x.shape[0], reference_draws.shape[0])
             if n_sub >= 32:
+                sub_rng = np.random.default_rng(int(rng.integers(2**31)))
+                ref_idx = sub_rng.choice(reference_draws.shape[0], size=n_sub, replace=False)
+                cand_idx = sub_rng.choice(x.shape[0], size=n_sub, replace=False)
                 c2st_res = diag.mlp_c2st_accuracy(
-                    reference_draws[:n_sub],
-                    x[:n_sub],
-                    rng=np.random.default_rng(int(rng.integers(2**31))),
+                    reference_draws[ref_idx],
+                    x[cand_idx],
+                    rng=sub_rng,
                     n_folds=4,
                     hidden=16,
                     epochs=40,
@@ -328,6 +344,7 @@ def score_posterior_task(
         marginal_log_q_mean=None,
         dependence_gain=None,
         mean_rmse=mean_rmse,
+        truth_rmse=truth_rmse,
         post_mean_std=post_mean_std,
         cov_frob_rel=cov_frob_rel,
         sliced_w1=sw1,
@@ -378,7 +395,7 @@ def score_predictive_task(
         val = float(joint_log_prob_fn(y))
         if math.isfinite(val):
             joint_lq = val / m
-        elif math.isinf(val):
+        else:
             joint_lq_inf = True
     if marginal_log_prob_fn is not None:
         mvals = [float(marginal_log_prob_fn(j, float(y[j]))) for j in range(m)]
@@ -415,6 +432,7 @@ def score_predictive_task(
         marginal_log_q_mean=marg_lq,
         dependence_gain=dep_gain,
         mean_rmse=mean_rmse,
+        truth_rmse=mean_rmse,
         post_mean_std=post_mean_std,
         cov_frob_rel=None,
         sliced_w1=sw1,
@@ -562,7 +580,7 @@ def sanitize_json(obj: Any) -> Any:
         val = float(obj)
         if math.isnan(val) or math.isinf(val):
             return None
-        return round(val, 6)
+        return val
     if isinstance(obj, np.ndarray):
         return sanitize_json(obj.tolist())
     return obj

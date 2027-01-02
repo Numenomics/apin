@@ -46,6 +46,7 @@ RegimeId = Literal[
 AccessContract = Literal[
     "amortized_in_context",
     "pretrained_foundation",
+    "classical_nonparametric",
     "likelihood_oracle",
     "analytic_oracle",
     "negative_control",
@@ -180,6 +181,64 @@ class PosteriorTask:
             prior_token=self.prior_token,
         )
 
+    def stripped_for_solver(self, *, keep_prior_draws: bool = False) -> PosteriorTask:
+        """Structurally strip all referee-only & oracle fields before handing to non-oracle solvers."""
+        return PosteriorTask(
+            task_id=self.task_id,
+            family_id=self.nominal_family_id or self.family_id,
+            pillar=self.pillar,
+            regime=self.regime,
+            split="test",
+            reference_grade=self.reference_grade,
+            context_x=self.context_x,
+            context_y=self.context_y,
+            theta_dim=self.theta_dim,
+            theta_names=self.theta_names,
+            context_mask=self.context_mask,
+            group_ids=self.group_ids,
+            prior_token=self.prior_token,
+            theta_true=None,
+            reference_draws=None,
+            reference_mean=None,
+            reference_cov=None,
+            reference_log_prob=None,
+            prior_draws=(self.prior_draws if keep_prior_draws else None),
+            mode_centers=None,
+            is_ood=False,
+            shift_level=0.0,
+            nominal_family_id=None,
+            oracle_spec={},
+        )
+
+    def stripped_for_oracle(self) -> PosteriorTask:
+        """Keep likelihood/prior `oracle_spec` while stripping ground truth & reference draws/densities."""
+        return PosteriorTask(
+            task_id=self.task_id,
+            family_id=self.family_id,
+            pillar=self.pillar,
+            regime=self.regime,
+            split="test",
+            reference_grade=self.reference_grade,
+            context_x=self.context_x,
+            context_y=self.context_y,
+            theta_dim=self.theta_dim,
+            theta_names=self.theta_names,
+            context_mask=self.context_mask,
+            group_ids=self.group_ids,
+            prior_token=self.prior_token,
+            theta_true=None,
+            reference_draws=None,
+            reference_mean=None,
+            reference_cov=None,
+            reference_log_prob=None,
+            prior_draws=None,
+            mode_centers=None,
+            is_ood=False,
+            shift_level=0.0,
+            nominal_family_id=self.nominal_family_id,
+            oracle_spec=dict(self.oracle_spec),
+        )
+
 
 @dataclass(frozen=True)
 class VisiblePredictiveRequest:
@@ -237,7 +296,7 @@ class PredictiveTask:
     x_ctx: np.ndarray
     y_ctx: np.ndarray
     x_query: np.ndarray
-    y_query_true: np.ndarray
+    y_query_true: np.ndarray | None = None
     binary: bool = False
     x_ctx_mask: np.ndarray | None = None
     x_query_mask: np.ndarray | None = None
@@ -251,15 +310,18 @@ class PredictiveTask:
         xc = frozen_array(self.x_ctx, np.float64)
         yc = frozen_array(self.y_ctx, np.float64)
         xq = frozen_array(self.x_query, np.float64)
-        yq = frozen_array(self.y_query_true, np.float64)
         if xc.ndim != 2 or xq.ndim != 2 or xc.shape[1] != xq.shape[1]:
             raise ValueError("incompatible x_ctx / x_query shapes")
-        if yc.shape != (xc.shape[0],) or yq.shape != (xq.shape[0],):
-            raise ValueError("incompatible y_ctx / y_query_true shapes")
+        if yc.shape != (xc.shape[0],):
+            raise ValueError("incompatible y_ctx shape")
         object.__setattr__(self, "x_ctx", xc)
         object.__setattr__(self, "y_ctx", yc)
         object.__setattr__(self, "x_query", xq)
-        object.__setattr__(self, "y_query_true", yq)
+        if self.y_query_true is not None:
+            yq = frozen_array(self.y_query_true, np.float64)
+            if yq.shape != (xq.shape[0],):
+                raise ValueError("incompatible y_query_true shape")
+            object.__setattr__(self, "y_query_true", yq)
         if self.x_ctx_mask is not None:
             object.__setattr__(self, "x_ctx_mask", frozen_array(self.x_ctx_mask, np.float64))
         if self.x_query_mask is not None:
@@ -291,6 +353,29 @@ class PredictiveTask:
             x_query_mask=self.x_query_mask,
         )
 
+    def stripped_for_solver(self) -> PredictiveTask:
+        """Structurally strip ground-truth queries, family IDs, shift levels, and oracle specs."""
+        return PredictiveTask(
+            task_id="raw_tabular_task",
+            family_id="raw_tabular",
+            pillar=self.pillar,
+            regime=self.regime,
+            split="test",
+            reference_grade=self.reference_grade,
+            x_ctx=self.x_ctx,
+            y_ctx=self.y_ctx,
+            x_query=self.x_query,
+            y_query_true=None,
+            binary=self.binary,
+            x_ctx_mask=self.x_ctx_mask,
+            x_query_mask=self.x_query_mask,
+            reference_pred_draws=None,
+            prior_pred_draws=None,
+            is_ood=False,
+            shift_level=0.0,
+            oracle_spec={},
+        )
+
 
 @dataclass(frozen=True)
 class PosteriorEstimate:
@@ -311,6 +396,8 @@ class PosteriorEstimate:
             raise ValueError(f"draws must be (S>=2, d), got {arr.shape}")
         object.__setattr__(self, "draws", arr)
         enforce_capability_output(self.capability, self, method_id=self.metadata.get("method_id", ""))
+        if self.capability == "normalized_posterior" and self.log_q_fn is None:
+            raise ValueError("normalized_posterior must provide a callable log_q_fn")
 
 
 @dataclass(frozen=True)
@@ -338,6 +425,8 @@ class PredictiveEstimate:
             raise ValueError(
                 "posterior_sampler cannot emit joint_log_prob_fn or marginal_log_prob_fn"
             )
+        if self.capability == "normalized_posterior" and self.joint_log_prob_fn is None:
+            raise ValueError("normalized_posterior must provide joint_log_prob_fn")
 
 
 class PFNSolver(Protocol):

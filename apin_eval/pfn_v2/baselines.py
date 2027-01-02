@@ -31,7 +31,7 @@ from scipy.optimize import minimize
 from scipy.spatial.distance import cdist
 from scipy.special import expit, logsumexp
 
-from .cascade_ref import sample_numenomics_cascade
+from .cascade_ref import NUM_LOGISTIC_REGRESSION, sample_numenomics_cascade
 from .contracts import (
     BasePFNSolver,
     PosteriorEstimate,
@@ -40,7 +40,7 @@ from .contracts import (
     PredictiveTask,
 )
 from .metrics import marginal_shuffle_draws
-from .tasks import _exact_conjugate_blr, _laplace_is_logistic, _mvnorm_logpdf
+from .tasks import _exact_conjugate_blr, _mvnorm_logpdf, _uniform_subsample_draws
 
 
 # ---------------------------------------------------------------------------
@@ -214,12 +214,8 @@ class ExactAnalyticOracle(BasePFNSolver):
             )
             L = np.linalg.cholesky(pc + 1e-10 * np.eye(task.theta_dim))
             draws = pm[None, :] + rng.normal(size=(n_draws, task.theta_dim)) @ L.T
-            # Negative log marginal likelihood per obs as OOD score!
             X, y = task.context_x, task.context_y
-            s0 = np.asarray(spec["prior_cov"], dtype=np.float64)
-            m0 = np.asarray(spec["prior_mean"], dtype=np.float64)
             sig2 = float(spec["sigma_obs"]) ** 2
-            # Fast Woodbury residual norm as OOD score
             resid = y - X @ pm
             ood = float(np.mean((resid**2) / sig2))
             return PosteriorEstimate(
@@ -241,10 +237,17 @@ class ExactAnalyticOracle(BasePFNSolver):
             z_draws = pm_z[None, :] + rng.normal(size=(n_draws, d)) @ Lz.T
             draws = z_draws.copy()
             draws[:, 1:] = draws[:, 1:] + (draws[:, 0:1] ** 2 - 1.0) * b[None, :]
+
+            def _banana_logq(pts: np.ndarray, mz: np.ndarray = pm_z, cz: np.ndarray = pc_z, bv: np.ndarray = b) -> np.ndarray:
+                arr = np.atleast_2d(np.asarray(pts, dtype=np.float64)).copy()
+                arr[:, 1:] = arr[:, 1:] - (arr[:, 0:1] ** 2 - 1.0) * bv[None, :]
+                # Volume-preserving triangular diffeomorphism: |det J| == 1
+                return _mvnorm_logpdf(arr, mz, cz)
+
             return PosteriorEstimate(
                 draws=draws,
                 capability="normalized_posterior",
-                log_q_fn=task.reference_log_prob,
+                log_q_fn=_banana_logq,
                 metadata={"method_id": self.method_id},
             )
         if kind == "gmm_blr":
@@ -263,7 +266,8 @@ class ExactAnalyticOracle(BasePFNSolver):
                 pms.append(pm)
                 pcs.append(pc)
                 log_ev[c] = math.log(pw[c]) + float(_mvnorm_logpdf(y[None, :], X @ centers[c], cov_y)[0])
-            post_w = np.exp(log_ev - logsumexp(log_ev))
+            log_post_w = log_ev - logsumexp(log_ev)
+            post_w = np.exp(log_post_w)
             comps = rng.choice(len(pw), size=n_draws, p=post_w)
             draws = np.empty((n_draws, d), dtype=np.float64)
             for c in range(len(pw)):
@@ -271,17 +275,28 @@ class ExactAnalyticOracle(BasePFNSolver):
                 if np.any(m):
                     Lc = np.linalg.cholesky(pcs[c] + 1e-10 * np.eye(d))
                     draws[m] = pms[c][None, :] + rng.normal(size=(int(m.sum()), d)) @ Lc.T
+
+            def _gmm_logq(
+                pts: np.ndarray,
+                lw: np.ndarray = log_post_w,
+                means: list[np.ndarray] = pms,
+                covs: list[np.ndarray] = pcs,
+            ) -> np.ndarray:
+                arr = np.atleast_2d(np.asarray(pts, dtype=np.float64))
+                comp_lp = np.stack([lw[c] + _mvnorm_logpdf(arr, means[c], covs[c]) for c in range(len(lw))], axis=0)
+                return logsumexp(comp_lp, axis=0)
+
             return PosteriorEstimate(
                 draws=draws,
                 capability="normalized_posterior",
-                log_q_fn=task.reference_log_prob,
+                log_q_fn=_gmm_logq,
                 metadata={"method_id": self.method_id},
             )
         raise NotImplementedError(f"ExactAnalyticOracle unsupported for task {task.family_id}")
 
 
 class LaplaceBaseline(BasePFNSolver):
-    """Dense-Hessian Laplace baseline (Track A conjugate/logistic + Track B Bayesian linear ridge)."""
+    """Dense-Hessian mode-based Laplace baseline (Track A analytic/logistic + Track B Bayesian linear ridge)."""
 
     method_id = "LaplaceBaseline"
     capability = "normalized_posterior"
@@ -298,6 +313,62 @@ class LaplaceBaseline(BasePFNSolver):
         d = ctx.theta_dim
         spec = task.oracle_spec
         kind = spec.get("kind")
+
+        if kind == "banana_diffeo":
+            # Genuine mode-based Laplace in theta-space using the exact banana log-posterior
+            bend = float(spec["bend"])
+            b = np.array([bend * ((-1.0) ** k) for k in range(1, d)], dtype=np.float64)
+            prior_cov_z = np.asarray(spec["prior_cov_z"], dtype=np.float64)
+            pm_z, pc_z = _exact_conjugate_blr(
+                ctx.context_x, ctx.context_y, float(spec["sigma_obs"]), np.zeros(d), prior_cov_z
+            )
+            prec_z = np.linalg.inv(pc_z + 1e-10 * np.eye(d))
+            # Exact MAP in theta-space is T(pm_z) since |det J(T)| == 1 everywhere!
+            mu = pm_z.copy()
+            mu[1:] = mu[1:] + b * (pm_z[0] ** 2 - 1.0)
+            # Exact Jacobian d(z)/d(theta) at MAP: J = I - 2 * mu[0] * [0, b]^T e_0^T
+            J = np.eye(d, dtype=np.float64)
+            J[1:, 0] = -2.0 * mu[0] * b
+            H = J.T @ prec_z @ J
+            cov = np.linalg.inv(H + 1e-8 * np.eye(d))
+            cov = 0.5 * (cov + cov.T)
+            L = np.linalg.cholesky(cov + 1e-10 * np.eye(d))
+            draws = mu[None, :] + rng.normal(size=(n_draws, d)) @ L.T
+            return PosteriorEstimate(
+                draws=draws,
+                capability="normalized_posterior",
+                log_q_fn=lambda pts, m=mu, c=cov: _mvnorm_logpdf(pts, m, c),
+                metadata={"method_id": self.method_id},
+            )
+
+        if kind == "gmm_blr":
+            # Genuine single-mode Laplace at the highest-weight posterior component
+            centers = np.asarray(spec["mode_centers"], dtype=np.float64)
+            pw = np.asarray(spec["prior_weights"], dtype=np.float64)
+            comp_cov = np.asarray(spec["comp_cov"], dtype=np.float64)
+            sigma_obs = float(spec["sigma_obs"])
+            X, y = ctx.context_x, ctx.context_y
+            cov_y = X @ comp_cov @ X.T + (sigma_obs**2) * np.eye(X.shape[0])
+            best_c = 0
+            best_ev = -math.inf
+            best_pair = None
+            for c in range(len(pw)):
+                pm, pc = _exact_conjugate_blr(X, y, sigma_obs, centers[c], comp_cov)
+                ev = math.log(pw[c]) + float(_mvnorm_logpdf(y[None, :], X @ centers[c], cov_y)[0])
+                if ev > best_ev:
+                    best_ev = ev
+                    best_c = c
+                    best_pair = (pm, pc)
+            assert best_pair is not None
+            pm, pc = best_pair
+            L = np.linalg.cholesky(pc + 1e-10 * np.eye(d))
+            draws = pm[None, :] + rng.normal(size=(n_draws, d)) @ L.T
+            return PosteriorEstimate(
+                draws=draws,
+                capability="normalized_posterior",
+                log_q_fn=lambda pts, m=pm, c=pc: _mvnorm_logpdf(pts, m, c),
+                metadata={"method_id": self.method_id, "dominant_mode": best_c},
+            )
 
         if kind == "logistic_laplace_is" or (
             ctx.context_x.shape[1] == d and set(np.unique(ctx.context_y)).issubset({0.0, 1.0})
@@ -331,7 +402,9 @@ class LaplaceBaseline(BasePFNSolver):
         if ctx.context_x.shape[1] == d and ctx.context_y.ndim == 1:
             X, y = ctx.context_x, ctx.context_y
             sigma_obs = float(spec.get("sigma_obs", 0.5))
-            pm, pc = _exact_conjugate_blr(X, y, sigma_obs, np.zeros(d), np.eye(d))
+            p_mean = np.asarray(spec.get("nominal_prior_mean", spec.get("prior_mean", np.zeros(d))), dtype=np.float64)
+            p_cov = np.asarray(spec.get("nominal_prior_cov", spec.get("prior_cov", np.eye(d))), dtype=np.float64)
+            pm, pc = _exact_conjugate_blr(X, y, sigma_obs, p_mean, p_cov)
             L = np.linalg.cholesky(pc + 1e-10 * np.eye(d))
             draws = pm[None, :] + rng.normal(size=(n_draws, d)) @ L.T
             ood = float(np.mean(((y - X @ pm) / sigma_obs) ** 2))
@@ -347,29 +420,31 @@ class LaplaceBaseline(BasePFNSolver):
     def infer_predictive(
         self, task: PredictiveTask, *, n_draws: int, rng: np.random.Generator, loop_budget: int | None = None
     ) -> PredictiveEstimate:
-        """Joint Bayesian Linear Ridge PPD (full query covariance via exact Schur complement)."""
+        """Joint Bayesian Linear Ridge PPD (unpenalized intercept + full Schur query covariance)."""
         req = task.visible_request()
         n, p = req.x_ctx.shape
+        y_mean = float(np.mean(req.y_ctx))
+        yc = req.y_ctx - y_mean
         X = np.column_stack((np.ones(n), req.x_ctx))
         Q = np.column_stack((np.ones(req.n_queries), req.x_query))
         best_ev = -math.inf
         best = None
         for lam in (0.1, 1.0, 10.0):
-            P = X.T @ X + lam * np.eye(p + 1)
+            pen = np.diag(np.concatenate(([1e-6], np.full(p, lam))))
+            P = X.T @ X + pen
             c, lower = cho_factor(P, lower=True)
-            beta = cho_solve((c, lower), X.T @ req.y_ctx)
-            resid = req.y_ctx - X @ beta
-            rss = float(resid @ resid + lam * (beta @ beta))
+            beta = cho_solve((c, lower), X.T @ yc)
+            resid = yc - X @ beta
+            rss = float(resid @ resid + beta @ (pen @ beta))
             s2 = max(rss / max(1, n), 1e-4)
-            logdet = 2.0 * float(np.sum(np.log(np.diag(c)))) - (p + 1) * math.log(lam)
+            logdet = 2.0 * float(np.sum(np.log(np.diag(c)))) - p * math.log(lam)
             ev = -0.5 * (n * math.log(s2) + logdet)
             if ev > best_ev:
                 best_ev = ev
                 best = (c, lower, beta, s2)
         assert best is not None
         c, lower, beta, s2 = best
-        mu_q = Q @ beta
-        # Full joint predictive covariance Sigma_q = s2 * (I + Q P^{-1} Q^T)
+        mu_q = y_mean + Q @ beta
         V = cho_solve((c, lower), Q.T)
         cov_q = s2 * (np.eye(req.n_queries) + Q @ V)
         cov_q = 0.5 * (cov_q + cov_q.T)
@@ -389,11 +464,11 @@ class LaplaceBaseline(BasePFNSolver):
 
 
 class ExactGPBaseline(BasePFNSolver):
-    """Empirical-Bayes Matérn-3/2 + linear GP baseline for Track B (`PFN-Raw`) joint PPD."""
+    """Empirical-Bayes centered Matérn-3/2 + linear GP baseline for Track B (`PFN-Raw`) joint PPD."""
 
     method_id = "ExactGPBaseline"
     capability = "normalized_posterior"
-    access_contract = "amortized_in_context"
+    access_contract = "classical_nonparametric"
     supports_raw_ppd = True
     supports_log_prob = True
     supports_ood_score = True
@@ -402,13 +477,14 @@ class ExactGPBaseline(BasePFNSolver):
         self, task: PredictiveTask, *, n_draws: int, rng: np.random.Generator, loop_budget: int | None = None
     ) -> PredictiveEstimate:
         req = task.visible_request()
-        Xc, yc, Xq = req.x_ctx, req.y_ctx, req.x_query
+        Xc, yc_raw, Xq = req.x_ctx, req.y_ctx, req.x_query
         n, m = Xc.shape[0], Xq.shape[0]
-        # Subsample context if N > 512 to stay fast on CPU (honest GP baseline)
         if n > 512:
             idx = rng.choice(n, size=512, replace=False)
-            Xc, yc = Xc[idx], yc[idx]
+            Xc, yc_raw = Xc[idx], yc_raw[idx]
             n = 512
+        y_mean = float(np.mean(yc_raw))
+        yc = yc_raw - y_mean
         d_cc = cdist(Xc, Xc, metric="euclidean")
         med = float(np.median(d_cc[d_cc > 0])) if np.any(d_cc > 0) else 1.0
         lin_cc = (1.0 + Xc @ Xc.T / max(1, Xc.shape[1]))
@@ -447,11 +523,10 @@ class ExactGPBaseline(BasePFNSolver):
         K_qc = (1.0 + r_qc) * np.exp(-r_qc) + lin_w * (1.0 + Xq @ Xc.T / max(1, Xc.shape[1]))
         K_qq = (1.0 + r_qq) * np.exp(-r_qq) + lin_w * (1.0 + Xq @ Xq.T / max(1, Xc.shape[1]))
 
-        mu_q = K_qc @ alpha
+        mu_q = y_mean + K_qc @ alpha
         V = cho_solve((c, lower), K_qc.T)
         cov_q = s2 * (K_qq + (noise**2) * np.eye(m) - K_qc @ V)
         cov_q = 0.5 * (cov_q + cov_q.T)
-        # Ensure PSD against tiny numerical roundoff
         eigvals, eigvecs = np.linalg.eigh(cov_q)
         cov_q = (eigvecs * np.maximum(eigvals, 1e-7)) @ eigvecs.T
         Lq = np.linalg.cholesky(cov_q)
@@ -497,7 +572,7 @@ class CascadeMCMCBaseline(BasePFNSolver):
                 cache_dir=None,  # live timed competitor run!
             )
             return PosteriorEstimate(
-                draws=res.draws[:n_draws],
+                draws=_uniform_subsample_draws(res.draws, n_draws, rng),
                 capability="posterior_sampler",
                 metadata={
                     "method_id": self.method_id,
@@ -506,12 +581,33 @@ class CascadeMCMCBaseline(BasePFNSolver):
                     "divergences": res.divergences,
                 },
             )
-        if spec.get("kind") == "logistic_laplace_is":
-            draws = _laplace_is_logistic(
-                task.context_x, task.context_y, float(spec["prior_sd"]), n_draws, rng
+        if spec.get("kind") == "logistic_laplace_is" and task.n_context <= 500:
+            # Run genuine Cascade MCMC on logistic GLM instead of circularly copying `_laplace_is_logistic`
+            res = sample_numenomics_cascade(
+                NUM_LOGISTIC_REGRESSION,
+                {
+                    "N": task.n_context,
+                    "D": task.theta_dim,
+                    "X": task.context_x.tolist(),
+                    "y": task.context_y.astype(int).tolist(),
+                    "prior_sd": float(spec["prior_sd"]),
+                },
+                task.theta_names,
+                chains=self.chains,
+                warmup=self.warmup,
+                draws=max(128, (n_draws + self.chains - 1) // self.chains),
+                seed=int(rng.integers(2**31)),
+                cache_dir=None,
             )
             return PosteriorEstimate(
-                draws=draws, capability="posterior_sampler", metadata={"method_id": self.method_id}
+                draws=_uniform_subsample_draws(res.draws, n_draws, rng),
+                capability="posterior_sampler",
+                metadata={
+                    "method_id": self.method_id,
+                    "max_rhat": res.max_rhat,
+                    "min_ess_bulk": res.min_ess_bulk,
+                    "divergences": res.divergences,
+                },
             )
         raise NotImplementedError(f"CascadeMCMCBaseline unsupported for {task.family_id}")
 
@@ -913,7 +1009,7 @@ class BayesFlowBaseline(BasePFNSolver):
             batch_size=min(self.batch_size, len(valid)),
             verbose=0,
         )
-        self._workflows[family_id] = (workflow, obs_dim)
+        self._workflows[family_id] = (workflow, obs_dim, max_n)
         return {"train_tasks": len(valid), "train_wall_s": time.perf_counter() - t0}
 
     def infer_posterior(
@@ -923,9 +1019,16 @@ class BayesFlowBaseline(BasePFNSolver):
         entry = self._workflows.get(ctx.family_id)
         if entry is None:
             raise NotImplementedError(f"BayesFlowBaseline not trained for {ctx.family_id}")
-        workflow, obs_dim = entry
+        workflow, obs_dim, max_n = entry
         rows = self._encode_rows(ctx)
-        obs = np.concatenate([rows, np.ones((rows.shape[0], 1), dtype=np.float32)], axis=1)[None, :, :]
+        n_rows = rows.shape[0]
+        if n_rows < max_n:
+            # Match training zero-padding + valid-row indicator distribution
+            obs = np.zeros((1, max_n, obs_dim + 1), dtype=np.float32)
+            obs[0, :n_rows, :obs_dim] = rows
+            obs[0, :n_rows, obs_dim] = 1.0
+        else:
+            obs = np.concatenate([rows, np.ones((n_rows, 1), dtype=np.float32)], axis=1)[None, :, :]
         samples = workflow.sample(conditions={"obs": obs}, num_samples=n_draws)
         draws = np.asarray(samples["theta"][0], dtype=np.float64)
         return PosteriorEstimate(

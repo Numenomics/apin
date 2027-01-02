@@ -7,14 +7,14 @@ Cascade MCMC references on disk by content hash so repeated prototyping runs are
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Callable, Sequence
 
 import numpy as np
-from scipy.integrate import solve_ivp
 from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
 from scipy.special import expit, logsumexp
@@ -23,7 +23,6 @@ from .cascade_ref import (
     NUM_HIER_BINOMIAL_GLMM,
     NUM_HIERARCHICAL_FUNNEL,
     NUM_LOGISTIC_REGRESSION,
-    NUM_LOTKA_VOLTERRA,
     NUM_MISSING_MAR_REGRESSION,
     NUM_SPARSE_HORSESHOE,
     NUM_STUDENT_T_REGRESSION,
@@ -39,6 +38,22 @@ DEFAULT_REF_CACHE = Path(
         str(Path(tempfile.gettempdir()) / "apin_pfn_v2_ref_cache"),
     )
 )
+
+
+def _derive_seed(base_seed: int, *parts: object) -> int:
+    """Collision-free deterministic 31-bit integer seed derived from `(base_seed, *parts)`."""
+    payload = "|".join([str(int(base_seed))] + [str(p) for p in parts]).encode("utf-8")
+    digest = hashlib.blake2b(payload, digest_size=4).digest()
+    return int.from_bytes(digest, "little") & 0x7FFFFFFF
+
+
+def _uniform_subsample_draws(draws: np.ndarray, n_target: int, rng: np.random.Generator) -> np.ndarray:
+    """Randomly subsample pooled MCMC draws without chain-major head-slicing bias."""
+    m = draws.shape[0]
+    if m <= n_target:
+        return np.array(draws, dtype=np.float64, copy=True)
+    idx = rng.choice(m, size=n_target, replace=False)
+    return np.ascontiguousarray(draws[idx], dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------
@@ -166,49 +181,54 @@ def make_corr_gauss_task(
     outlier_frac: float = 0.0,
     outlier_mag: float = 10.0,
     include_ref: bool = True,
+    base_seed: int | None = None,
 ) -> PosteriorTask:
-    rng = np.random.default_rng(seed)
+    rng_base = np.random.default_rng(base_seed if base_seed is not None else seed)
+    rng_noise = np.random.default_rng(_derive_seed(seed, "noise", shift_level)) if base_seed is not None else rng_base
     fid = family_id or f"r1_corr_gauss_d{d}"
-    # Anisotropic feature spectrum with controlled condition number sqrt(cond_number)
+    # Anisotropic Toeplitz(rho=0.65) feature covariance scaled geometrically by eig_scales
     eig_scales = np.geomspace(1.0, 1.0 / math.sqrt(cond_number), d)
     cov_x = _toeplitz_cov(d, rho=0.65, scales=eig_scales)
     Lx = np.linalg.cholesky(cov_x + 1e-10 * np.eye(d))
-    X = rng.normal(size=(n_context, d)) @ Lx.T
+    X = rng_base.normal(size=(n_context, d)) @ Lx.T
 
     prior_cov_nom = _toeplitz_cov(d, rho=rho)
     prior_mean_nom = np.zeros(d)
     prior_cov_true = (prior_scale_mult**2) * prior_cov_nom
     prior_mean_true = np.full(d, prior_mean_shift)
 
-    L_true = np.linalg.cholesky(prior_cov_true + 1e-10 * np.eye(d))
-    theta_true = prior_mean_true + L_true @ rng.normal(size=d)
+    L_nom = np.linalg.cholesky(prior_cov_nom + 1e-10 * np.eye(d))
+    z_theta = rng_base.normal(size=d)
+    theta_true = prior_mean_true + prior_scale_mult * (L_nom @ z_theta)
 
-    eps = rng.normal(scale=sigma_obs, size=n_context)
+    eps = rng_base.normal(scale=sigma_obs, size=n_context)
+    contaminated = t_contamination_frac > 0.0 or outlier_frac > 0.0
     if t_contamination_frac > 0.0:
         n_t = max(1, int(round(t_contamination_frac * n_context)))
-        t_idx = rng.choice(n_context, size=n_t, replace=False)
-        eps[t_idx] = sigma_obs * rng.standard_t(t_df, size=n_t)
+        t_idx = rng_noise.choice(n_context, size=n_t, replace=False)
+        eps[t_idx] = sigma_obs * rng_noise.standard_t(t_df, size=n_t)
     if outlier_frac > 0.0:
         n_out = max(1, int(round(outlier_frac * n_context)))
-        o_idx = rng.choice(n_context, size=n_out, replace=False)
-        signs = rng.choice([-1.0, 1.0], size=n_out)
+        o_idx = rng_noise.choice(n_context, size=n_out, replace=False)
+        signs = rng_noise.choice([-1.0, 1.0], size=n_out)
         eps[o_idx] += signs * outlier_mag * sigma_obs
     y = X @ theta_true + eps
 
     ref_draws = ref_mean = ref_cov = ref_lp = prior_draws = None
+    ref_grade = "C" if contaminated else "A"
     if include_ref:
-        # Under nominal Gaussian model (or shifted prior scale), exact conjugate is analytic.
-        # Under heavy-tail t_df=2.5 full contamination, Cascade Student-t is exact; for mixed/shift
-        # we provide exact conjugate under the true prior scale as the Gaussian benchmark reference.
-        post_mean, post_cov = _exact_conjugate_blr(X, y, sigma_obs, prior_mean_true, prior_cov_true)
-        L_post = np.linalg.cholesky(post_cov + 1e-10 * np.eye(d))
-        ref_rng = np.random.default_rng(seed + 10_000_019)
-        ref_draws = post_mean[None, :] + ref_rng.normal(size=(n_ref_draws, d)) @ L_post.T
-        ref_mean = post_mean
-        ref_cov = post_cov
-        ref_lp = lambda pts, m=post_mean, c=post_cov: _mvnorm_logpdf(pts, m, c)
-        L_nom = np.linalg.cholesky(prior_cov_nom + 1e-10 * np.eye(d))
-        prior_draws = prior_mean_nom[None, :] + ref_rng.normal(size=(n_ref_draws, d)) @ L_nom.T
+        ref_rng = np.random.default_rng(_derive_seed(seed, "ref"))
+        # Prior draws match the true DGP prior so energy_skill is consistent under prior shift
+        L_true = np.linalg.cholesky(prior_cov_true + 1e-10 * np.eye(d))
+        prior_draws = prior_mean_true[None, :] + ref_rng.normal(size=(n_ref_draws, d)) @ L_true.T
+        if not contaminated:
+            # Exact Grade-A conjugate posterior under true Gaussian DGP (nominal or shifted prior)
+            post_mean, post_cov = _exact_conjugate_blr(X, y, sigma_obs, prior_mean_true, prior_cov_true)
+            L_post = np.linalg.cholesky(post_cov + 1e-10 * np.eye(d))
+            ref_draws = post_mean[None, :] + ref_rng.normal(size=(n_ref_draws, d)) @ L_post.T
+            ref_mean = post_mean
+            ref_cov = post_cov
+            ref_lp = lambda pts, m=post_mean, c=post_cov: _mvnorm_logpdf(pts, m, c)
 
     return PosteriorTask(
         task_id=f"{fid}_s{seed}_n{n_context}",
@@ -216,7 +236,7 @@ def make_corr_gauss_task(
         pillar=pillar,  # type: ignore[arg-type]
         regime=regime,  # type: ignore[arg-type]
         split=split,  # type: ignore[arg-type]
-        reference_grade="A",
+        reference_grade=ref_grade,  # type: ignore[arg-type]
         context_x=X,
         context_y=y,
         theta_dim=d,
@@ -240,8 +260,11 @@ def make_corr_gauss_task(
         oracle_spec={
             "kind": "conjugate_blr",
             "sigma_obs": sigma_obs,
-            "prior_mean": prior_mean_nom.tolist(),
-            "prior_cov": prior_cov_nom.tolist(),
+            "prior_mean": prior_mean_true.tolist(),
+            "prior_cov": prior_cov_true.tolist(),
+            "nominal_prior_mean": prior_mean_nom.tolist(),
+            "nominal_prior_cov": prior_cov_nom.tolist(),
+            "contaminated": contaminated,
         },
     )
 
@@ -357,9 +380,9 @@ def make_multimodal_d8_task(
     comp_cov = 0.35**2 * _toeplitz_cov(d, rho=0.5)
     L_comp = np.linalg.cholesky(comp_cov + 1e-10 * np.eye(d))
 
-    # Small SNR on coords (0, 1) keeps all 4 modes genuinely alive while shifting their weights!
+    # Calibrated SNR (~1 nat between ±2.5 modes) shifts posterior weights from prior while keeping all 4 modes alive!
     x_scales = np.ones(d)
-    x_scales[:2] = 0.045
+    x_scales[:2] = 0.018
     X = rng.normal(size=(n_context, d)) * x_scales[None, :]
 
     true_c = int(rng.choice(4, p=prior_weights))
@@ -460,6 +483,8 @@ def make_funnel_hier_d10_task(
     param_names = ("mu", "log_tau") + tuple(f"theta_out[{g}]" for g in range(G))
 
     ref_draws = ref_mean = ref_cov = prior_draws = None
+    ref_grade = "B"
+    cascade_diag: dict[str, object] | None = None
     if include_ref:
         res = sample_numenomics_cascade(
             NUM_HIERARCHICAL_FUNNEL,
@@ -471,10 +496,18 @@ def make_funnel_hier_d10_task(
             seed=seed + 100,
             cache_dir=cache_dir,
         )
-        ref_draws = res.draws[:n_ref_draws]
+        cascade_diag = {
+            "ok": res.ok,
+            "max_rhat": res.max_rhat,
+            "min_ess_bulk": res.min_ess_bulk,
+            "divergences": res.divergences,
+        }
+        if not res.ok:
+            ref_grade = "C"
+        prng = np.random.default_rng(_derive_seed(seed, "funnel_ref"))
+        ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
         ref_mean = np.mean(ref_draws, axis=0)
         ref_cov = np.cov(ref_draws, rowvar=False)
-        prng = np.random.default_rng(seed + 40_000_001)
         p_mu = prng.normal(0.0, 2.0, size=n_ref_draws)
         p_lt = prng.normal(0.0, 0.75, size=n_ref_draws)
         p_th = p_mu[:, None] + np.exp(p_lt)[:, None] * prng.normal(size=(n_ref_draws, G))
@@ -486,7 +519,7 @@ def make_funnel_hier_d10_task(
         pillar="P1_joint_multivariate",
         regime="R1_joint_multivariate",
         split=split,  # type: ignore[arg-type]
-        reference_grade="B",
+        reference_grade=ref_grade,  # type: ignore[arg-type]
         context_x=X,
         context_y=y,
         theta_dim=10,
@@ -502,6 +535,7 @@ def make_funnel_hier_d10_task(
             "num_source": NUM_HIERARCHICAL_FUNNEL,
             "data": {"G": G, "Obs": n_obs, "y": y.tolist(), "group": group_ids.tolist(), "sigma_obs": sigma_obs},
             "param_names": list(param_names),
+            "cascade_diagnostics": cascade_diag,
         },
     )
 
@@ -537,6 +571,8 @@ def make_horseshoe_d16_task(
     param_names = tuple(f"beta_out[{j}]" for j in range(d))
 
     ref_draws = ref_mean = ref_cov = prior_draws = None
+    ref_grade = "B"
+    cascade_diag: dict[str, object] | None = None
     if include_ref:
         res = sample_numenomics_cascade(
             NUM_SPARSE_HORSESHOE,
@@ -548,10 +584,19 @@ def make_horseshoe_d16_task(
             seed=seed + 200,
             cache_dir=cache_dir,
         )
-        ref_draws = res.draws[:n_ref_draws]
+        cascade_diag = {
+            "ok": res.ok,
+            "max_rhat": res.max_rhat,
+            "min_ess_bulk": res.min_ess_bulk,
+            "divergences": res.divergences,
+        }
+        if not res.ok:
+            ref_grade = "C"
+        prng = np.random.default_rng(_derive_seed(seed, "horseshoe_ref"))
+        ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
         ref_mean = np.mean(ref_draws, axis=0)
         ref_cov = np.cov(ref_draws, rowvar=False)
-        prior_draws = _draw_prior(np.random.default_rng(seed + 50_000_001), n_ref_draws)
+        prior_draws = _draw_prior(prng, n_ref_draws)
 
     return PosteriorTask(
         task_id=f"r1_horseshoe_d{d}_s{seed}",
@@ -559,7 +604,7 @@ def make_horseshoe_d16_task(
         pillar="P1_joint_multivariate",
         regime="R1_joint_multivariate",
         split=split,  # type: ignore[arg-type]
-        reference_grade="B",
+        reference_grade=ref_grade,  # type: ignore[arg-type]
         context_x=X,
         context_y=y,
         theta_dim=d,
@@ -574,6 +619,7 @@ def make_horseshoe_d16_task(
             "num_source": NUM_SPARSE_HORSESHOE,
             "data": {"N": n_context, "D": d, "X": X.tolist(), "y": y.tolist(), "sigma_obs": sigma_obs, "tau0": tau0},
             "param_names": list(param_names),
+            "cascade_diagnostics": cascade_diag,
         },
     )
 
@@ -644,10 +690,21 @@ def make_missing_mar_d8_task(
             seed=seed + 300,
             cache_dir=cache_dir,
         )
-        ref_draws = res.draws[:n_ref_draws]
+        ref_grade = "B" if res.ok else "C"
+        prng = np.random.default_rng(_derive_seed(seed, "missing_mar_ref"))
+        ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
         ref_mean = np.mean(ref_draws, axis=0)
         ref_cov = np.cov(ref_draws, rowvar=False)
-        prior_draws = np.random.default_rng(seed + 60_000_001).normal(scale=prior_sd, size=(n_ref_draws, d))
+        prior_draws = prng.normal(scale=prior_sd, size=(n_ref_draws, d))
+        cascade_diag = {
+            "ok": res.ok,
+            "max_rhat": res.max_rhat,
+            "min_ess_bulk": res.min_ess_bulk,
+            "divergences": res.divergences,
+        }
+    else:
+        ref_grade = "B"
+        cascade_diag = None
 
     return PosteriorTask(
         task_id=f"r1_missing_mar_d{d}_s{seed}",
@@ -655,7 +712,7 @@ def make_missing_mar_d8_task(
         pillar="P3_real_hier_missing_ood",
         regime="R1_joint_multivariate",
         split=split,  # type: ignore[arg-type]
-        reference_grade="B",
+        reference_grade=ref_grade,  # type: ignore[arg-type]
         context_x=X_visible,
         context_y=y,
         theta_dim=d,
@@ -679,6 +736,7 @@ def make_missing_mar_d8_task(
                 "prior_sd": prior_sd,
             },
             "param_names": list(param_names),
+            "cascade_diagnostics": cascade_diag,
         },
     )
 
@@ -705,6 +763,8 @@ def make_heavy_t_corr_d8_task(
     param_names = tuple(f"beta[{j}]" for j in range(d))
 
     ref_draws = ref_mean = ref_cov = prior_draws = None
+    ref_grade = "B"
+    cascade_diag: dict[str, object] | None = None
     if include_ref:
         res = sample_numenomics_cascade(
             NUM_STUDENT_T_REGRESSION,
@@ -716,10 +776,19 @@ def make_heavy_t_corr_d8_task(
             seed=seed + 400,
             cache_dir=cache_dir,
         )
-        ref_draws = res.draws[:n_ref_draws]
+        cascade_diag = {
+            "ok": res.ok,
+            "max_rhat": res.max_rhat,
+            "min_ess_bulk": res.min_ess_bulk,
+            "divergences": res.divergences,
+        }
+        if not res.ok:
+            ref_grade = "C"
+        prng = np.random.default_rng(_derive_seed(seed, "heavy_t_ref"))
+        ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
         ref_mean = np.mean(ref_draws, axis=0)
         ref_cov = np.cov(ref_draws, rowvar=False)
-        prior_draws = np.random.default_rng(seed + 70_000_001).normal(scale=prior_sd, size=(n_ref_draws, d))
+        prior_draws = prng.normal(scale=prior_sd, size=(n_ref_draws, d))
 
     return PosteriorTask(
         task_id=f"r1_heavy_t_corr_d{d}_s{seed}",
@@ -727,7 +796,7 @@ def make_heavy_t_corr_d8_task(
         pillar="P1_joint_multivariate",
         regime="R1_joint_multivariate",
         split=split,  # type: ignore[arg-type]
-        reference_grade="B",
+        reference_grade=ref_grade,  # type: ignore[arg-type]
         context_x=X,
         context_y=y,
         theta_dim=d,
@@ -742,6 +811,7 @@ def make_heavy_t_corr_d8_task(
             "num_source": NUM_STUDENT_T_REGRESSION,
             "data": {"N": n_context, "D": d, "X": X.tolist(), "y": y.tolist(), "nu": nu, "sigma_obs": sigma_obs, "prior_sd": prior_sd},
             "param_names": list(param_names),
+            "cascade_diagnostics": cascade_diag,
         },
     )
 
@@ -819,6 +889,7 @@ def make_bvm_logistic_ladder(
     prior_sd: float = 1.0,
     n_ref_draws: int = 512,
     include_ref: bool = True,
+    use_cascade: bool = True,
     cache_dir: Path | str | None = DEFAULT_REF_CACHE,
 ) -> list[PosteriorTask]:
     """Paired nested stream for non-conjugate correlated logistic regression (N = 10 -> 10,000)."""
@@ -834,9 +905,12 @@ def make_bvm_logistic_ladder(
     for n in n_grid:
         Xn, yn = X_full[:n], y_full[:n]
         ref_draws = ref_mean = ref_cov = prior_draws = None
+        ref_grade = "B"
+        ref_method = "laplace_snis"
+        cascade_diag: dict[str, object] | None = None
         if include_ref:
-            rrng = np.random.default_rng(seed * 37 + n)
-            if n <= 500:
+            rrng = np.random.default_rng(_derive_seed(seed, "bvm_logistic_ref", n))
+            if use_cascade and n <= 500:
                 res = sample_numenomics_cascade(
                     NUM_LOGISTIC_REGRESSION,
                     {"N": n, "D": d, "X": Xn.tolist(), "y": yn.astype(int).tolist(), "prior_sd": prior_sd},
@@ -847,7 +921,16 @@ def make_bvm_logistic_ladder(
                     seed=seed + n,
                     cache_dir=cache_dir,
                 )
-                ref_draws = res.draws[:n_ref_draws]
+                ref_method = "cascade_mcmc"
+                cascade_diag = {
+                    "ok": res.ok,
+                    "max_rhat": res.max_rhat,
+                    "min_ess_bulk": res.min_ess_bulk,
+                    "divergences": res.divergences,
+                }
+                if not res.ok:
+                    ref_grade = "C"
+                ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, rrng)
             else:
                 ref_draws = _laplace_is_logistic(Xn, yn, prior_sd, n_ref_draws, rrng)
             ref_mean = np.mean(ref_draws, axis=0)
@@ -860,7 +943,7 @@ def make_bvm_logistic_ladder(
                 pillar="P2_context_scaling_bvm",
                 regime="R2_context_scaling_bvm",
                 split="test",
-                reference_grade="B",
+                reference_grade=ref_grade,  # type: ignore[arg-type]
                 context_x=Xn,
                 context_y=yn,
                 theta_dim=d,
@@ -870,7 +953,12 @@ def make_bvm_logistic_ladder(
                 reference_mean=ref_mean,
                 reference_cov=ref_cov,
                 prior_draws=prior_draws,
-                oracle_spec={"kind": "logistic_laplace_is", "prior_sd": prior_sd},
+                oracle_spec={
+                    "kind": "logistic_laplace_is",
+                    "prior_sd": prior_sd,
+                    "reference_method": ref_method,
+                    "cascade_diagnostics": cascade_diag,
+                },
             )
         )
     return tasks
@@ -886,17 +974,19 @@ def make_r3_ood_track_a_suite(
     *,
     n_ref_draws: int = 512,
 ) -> dict[str, list[PosteriorTask]]:
-    """Generate Track-A OOD stress curves sharing nominal_family_id='r1_corr_gauss_d8'."""
+    """Generate paired, collision-free Track-A OOD stress curves sharing `r1_corr_gauss_d8`."""
     out: dict[str, list[PosteriorTask]] = {
         "r3_heavy_tail_t3": [],
         "r3_prior_scale_shift": [],
         "r3_outliers_10pct": [],
     }
-    for s in seeds:
+    for idx, s in enumerate(seeds):
+        ht_base = _derive_seed(s, "r3_heavy_tail_t3", "base", idx)
         for eps in (0.0, 0.15, 0.30, 1.0):
             out["r3_heavy_tail_t3"].append(
                 make_corr_gauss_task(
-                    s + int(eps * 1000),
+                    _derive_seed(s, "r3_heavy_tail_t3", eps, idx),
+                    base_seed=ht_base,
                     d=8,
                     n_context=64,
                     family_id="r3_heavy_tail_t3",
@@ -910,10 +1000,12 @@ def make_r3_ood_track_a_suite(
                     n_ref_draws=n_ref_draws,
                 )
             )
+        ps_base = _derive_seed(s, "r3_prior_scale_shift", "base", idx)
         for mult in (1.0, 2.0, 4.0):
             out["r3_prior_scale_shift"].append(
                 make_corr_gauss_task(
-                    s + int(mult * 2000),
+                    _derive_seed(s, "r3_prior_scale_shift", mult, idx),
+                    base_seed=ps_base,
                     d=8,
                     n_context=64,
                     family_id="r3_prior_scale_shift",
@@ -927,10 +1019,12 @@ def make_r3_ood_track_a_suite(
                     n_ref_draws=n_ref_draws,
                 )
             )
+        out_base = _derive_seed(s, "r3_outliers_10pct", "base", idx)
         for frac in (0.0, 0.10, 0.25):
             out["r3_outliers_10pct"].append(
                 make_corr_gauss_task(
-                    s + int(frac * 3000),
+                    _derive_seed(s, "r3_outliers_10pct", frac, idx),
+                    base_seed=out_base,
                     d=8,
                     n_context=64,
                     family_id="r3_outliers_10pct",
@@ -956,9 +1050,11 @@ def make_r3_covariate_and_confounder_ppd(
     m_queries: int = 16,
     d: int = 6,
     n_ref_draws: int = 256,
+    base_seed: int | None = None,
 ) -> PredictiveTask:
-    """Track-B raw-tabular OOD PPD stress test (covariate shift or unmodeled confounder)."""
-    rng = np.random.default_rng(seed)
+    """Track-B raw-tabular OOD PPD stress test (covariate shift or shared unmodeled confounder)."""
+    rng = np.random.default_rng(base_seed if base_seed is not None else seed)
+    rng_shift = np.random.default_rng(_derive_seed(seed, kind, shift_level)) if base_seed is not None else rng
     Lx = np.linalg.cholesky(_toeplitz_cov(d, rho=0.6) + 1e-10 * np.eye(d))
     x_ctx = rng.normal(size=(n_context, d)) @ Lx.T
     x_query = rng.normal(size=(m_queries, d)) @ Lx.T
@@ -972,8 +1068,10 @@ def make_r3_covariate_and_confounder_ppd(
     f_ctx = x_ctx @ beta + 0.4 * np.sin(x_ctx[:, 0] * x_ctx[:, 1])
     f_query = x_query @ beta + 0.4 * np.sin(x_query[:, 0] * x_query[:, 1])
     if kind == "unmodeled_confounder":
-        z_ctx = rng.normal(size=n_context)
-        z_q = rng.normal(size=m_queries)
+        z_ctx = rng_shift.normal(size=n_context)
+        # Include a shared cluster latent across queries so joint cross-query covariance is nontrivial
+        z_shared = float(rng_shift.normal())
+        z_q = 0.7 * z_shared + math.sqrt(1.0 - 0.49) * rng_shift.normal(size=m_queries)
         f_ctx = f_ctx + shift_level * (z_ctx * x_ctx[:, 0] + 0.5 * (z_ctx**2 - 1.0))
         f_query = f_query + shift_level * (z_q * x_query[:, 0] + 0.5 * (z_q**2 - 1.0))
 
@@ -1121,8 +1219,8 @@ def make_real_efron_morris_task(
         seed=seed,
         cache_dir=cache_dir,
     )
-    ref_draws = res.draws[:n_ref_draws]
-    prng = np.random.default_rng(seed + 91_001)
+    prng = np.random.default_rng(_derive_seed(seed, "efron_morris_ref"))
+    ref_draws = _uniform_subsample_draws(res.draws, n_ref_draws, prng)
     p_mu = prng.normal(0.0, 2.5, size=n_ref_draws)
     p_lt = prng.normal(-0.5, 0.75, size=n_ref_draws)
     p_eta = p_mu[:, None] + np.exp(p_lt)[:, None] * prng.normal(size=(n_ref_draws, G))
@@ -1137,7 +1235,7 @@ def make_real_efron_morris_task(
         pillar="P3_real_hier_missing_ood",
         regime="R4_real_world_applied",
         split="test",
-        reference_grade="B",
+        reference_grade=("B" if res.ok else "C"),
         context_x=ctx_x,
         context_y=ctx_y,
         theta_dim=G + 2,
@@ -1152,6 +1250,12 @@ def make_real_efron_morris_task(
             "num_source": NUM_HIER_BINOMIAL_GLMM,
             "data": {"G": G, "n_trials": n_trials.tolist(), "k_success": k_succ.tolist()},
             "param_names": list(param_names),
+            "cascade_diagnostics": {
+                "ok": res.ok,
+                "max_rhat": res.max_rhat,
+                "min_ess_bulk": res.min_ess_bulk,
+                "divergences": res.divergences,
+            },
         },
     )
 
@@ -1220,10 +1324,12 @@ def make_lotka_volterra_task(
     param_names = tuple(f"log_theta[{j}]" for j in range(4))
 
     ref_draws = ref_mean = ref_cov = prior_draws = None
+    ais_ess: float | None = None
+    ref_grade = "B"
     if include_ref:
-        rrng = np.random.default_rng(seed + 92_001)
+        rrng = np.random.default_rng(_derive_seed(seed, "lotka_volterra_ref"))
         n_prop = 8192
-        # Round 1: prior importance sampling to locate posterior mean/cov
+        # Reference model is the exact clipped-RK4 (60 steps, [1e-6, 1e4]) Gaussian-noise simulator
         props = rrng.normal(prior_mu, prior_sd, size=(n_prop, 4))
         preds = _rk4_lotka_volterra_batch(np.exp(props), y0, t_end, n_steps, sample_steps)
         ll = -0.5 * np.sum(((preds - y_obs[None, :, :]) / sigma_obs) ** 2, axis=(1, 2))
@@ -1232,9 +1338,9 @@ def make_lotka_volterra_task(
         mu_est = w @ props
         cov_est = ((props - mu_est).T * w) @ (props - mu_est) + 1e-3 * np.eye(4)
 
-        # Round 2 (and optional Round 3): Student-t(df=6) adaptive IS -> ESS > 1,000 in ~60 ms!
         df = 6.0
-        for _ in range(2):
+        ess = 0.0
+        for _ in range(3):
             L = np.linalg.cholesky(0.5 * (cov_est + cov_est.T) + 1e-6 * np.eye(4))
             z = rrng.normal(size=(n_prop, 4))
             chi = rrng.chisquare(df, size=n_prop)
@@ -1252,6 +1358,9 @@ def make_lotka_volterra_task(
             ess = 1.0 / float(np.sum(w * w))
             if ess >= 400.0:
                 break
+        ais_ess = float(ess)
+        if ais_ess < 200.0:
+            ref_grade = "C"
 
         cdf = np.cumsum(w)
         cdf[-1] = 1.0
@@ -1268,7 +1377,7 @@ def make_lotka_volterra_task(
         pillar="P3_real_hier_missing_ood",
         regime="R4_real_world_applied",
         split=split,  # type: ignore[arg-type]
-        reference_grade="B",
+        reference_grade=ref_grade,  # type: ignore[arg-type]
         context_x=ts[:, None],
         context_y=y_obs,
         theta_dim=4,
@@ -1278,7 +1387,11 @@ def make_lotka_volterra_task(
         reference_mean=ref_mean,
         reference_cov=ref_cov,
         prior_draws=prior_draws,
-        oracle_spec={"kind": "lotka_volterra_ais", "sigma_obs": sigma_obs},
+        oracle_spec={
+            "kind": "lotka_volterra_clipped_rk4_ais",
+            "sigma_obs": sigma_obs,
+            "ais_ess": ais_ess,
+        },
     )
 
 

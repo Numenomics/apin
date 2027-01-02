@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-import os
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -49,8 +49,9 @@ def main() -> None:
         ExactAnalyticOracle(),
         LaplaceBaseline(),
         ExactGPBaseline(),
-        SimpleSetFlowBaseline(hidden_dim=64, n_layers=4, epochs=args.setflow_epochs),
     ]
+    if importlib.util.find_spec("torch") is not None:
+        solvers.append(SimpleSetFlowBaseline(hidden_dim=64, n_layers=4, epochs=args.setflow_epochs))
     if args.include_cascade:
         solvers.append(CascadeMCMCBaseline(chains=4, warmup=250))
     if args.include_legacy_pfn:

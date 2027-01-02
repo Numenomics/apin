@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import resource
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from apin_eval import sbi_diagnostics as diag
 from apin_eval.sbi_contracts import infer_effective_cpu_cores
 
 from .contracts import (
@@ -41,6 +43,7 @@ from .metrics import (
     score_predictive_task,
 )
 from .tasks import (
+    _derive_seed,
     generate_training_tasks,
     make_banana_d8_task,
     make_blind_hetero_heavy_ppd,
@@ -187,7 +190,15 @@ def build_benchmark_tasks(
     bvm_logistic: list[PosteriorTask] = []
     for s in bvm_seeds:
         bvm_linear.extend(make_bvm_linear_ladder(s, p.n_grid_bvm, d=8, n_ref_draws=p.n_ref_draws))
-        bvm_logistic.extend(make_bvm_logistic_ladder(s + 500, p.n_grid_bvm, d=8, n_ref_draws=p.n_ref_draws))
+        bvm_logistic.extend(
+            make_bvm_logistic_ladder(
+                _derive_seed(s, "bvm_logistic"),
+                p.n_grid_bvm,
+                d=8,
+                n_ref_draws=p.n_ref_draws,
+                use_cascade=include_cascade_tasks,
+            )
+        )
     track_a["r2_bvm_linear_d8"] = bvm_linear
     track_a["r2_bvm_logistic_d8"] = bvm_logistic
 
@@ -204,15 +215,26 @@ def build_benchmark_tasks(
         "concrete", n_folds=p.real_folds, m_queries=16, miss_rate=0.30, seed=seed + 13
     )
     track_b["r4_hetero_heavy_interact"] = [
-        make_blind_hetero_heavy_ppd(seed + 4000 + i) for i in range(max(6, p.k_param // 2))
+        make_blind_hetero_heavy_ppd(_derive_seed(seed, "hetero_heavy", i))
+        for i in range(max(6, p.k_param // 2))
     ]
     track_b["r3_covariate_shift"] = [
-        make_r3_covariate_and_confounder_ppd(s + 5000, kind="covariate_shift", shift_level=lvl)
+        make_r3_covariate_and_confounder_ppd(
+            _derive_seed(s, "cov_shift", lvl),
+            base_seed=_derive_seed(s, "cov_shift", "base"),
+            kind="covariate_shift",
+            shift_level=lvl,
+        )
         for s in ood_seeds
         for lvl in (0.0, 1.5, 3.0)
     ]
     track_b["r3_unmodeled_confounder"] = [
-        make_r3_covariate_and_confounder_ppd(s + 6000, kind="unmodeled_confounder", shift_level=lvl)
+        make_r3_covariate_and_confounder_ppd(
+            _derive_seed(s, "confounder", lvl),
+            base_seed=_derive_seed(s, "confounder", "base"),
+            kind="unmodeled_confounder",
+            shift_level=lvl,
+        )
         for s in ood_seeds
         for lvl in (0.0, 0.5, 1.5)
     ]
@@ -225,6 +247,65 @@ def _agg_mean(vals: Sequence[float | None]) -> float | None:
     return float(np.mean(clean)) if clean else None
 
 
+def _task_view_for_solver(solver: PFNSolver, task: PosteriorTask) -> PosteriorTask:
+    """Enforce strict structural zero-leakage boundary before invoking any Track-A solver."""
+    if solver.access_contract in ("analytic_oracle", "likelihood_oracle"):
+        return task.stripped_for_oracle()
+    if solver.access_contract == "negative_control":
+        return task.stripped_for_solver(keep_prior_draws=True)
+    return task.stripped_for_solver(keep_prior_draws=False)
+
+
+def _spot_check_density_norm(
+    draws: np.ndarray,
+    log_q_fn: Any,
+    rng: np.random.Generator,
+) -> dict[str, Any]:
+    """Verify integral q(theta|y) dtheta == 1 using a Student-t(df=6) proposal around solver draws."""
+    try:
+        mu = np.mean(draws, axis=0)
+        cov = np.cov(draws, rowvar=False) if draws.shape[1] > 1 else np.array([[np.var(draws, ddof=1)]])
+        d = mu.shape[0]
+        cov = 0.5 * (cov + cov.T) + 1e-4 * np.eye(d)
+        L = np.linalg.cholesky(cov)
+        df = 6.0
+
+        def _prop_sample(n: int, r: np.random.Generator) -> np.ndarray:
+            z = r.normal(size=(n, d))
+            chi = r.chisquare(df, size=n)
+            return mu[None, :] + (z @ L.T) * np.sqrt(df / chi)[:, None]
+
+        L_inv = np.linalg.inv(L)
+        logdet_L = float(np.sum(np.log(np.diag(L))))
+        c_const = (
+            math.lgamma(0.5 * (df + d))
+            - math.lgamma(0.5 * df)
+            - 0.5 * d * math.log(df * math.pi)
+            - logdet_L
+        )
+
+        def _prop_log_pdf(pts: np.ndarray) -> np.ndarray:
+            diff = (np.atleast_2d(pts) - mu[None, :]) @ L_inv.T
+            quad = np.sum(diff * diff, axis=1)
+            return c_const - 0.5 * (df + d) * np.log1p(quad / df)
+
+        res = diag.check_density_normalization(
+            log_q_fn,
+            proposal_sample=_prop_sample,
+            proposal_log_pdf=_prop_log_pdf,
+            n_samples=2048,
+            rng=rng,
+        )
+        return {
+            "integral_est": float(res.integral_est),
+            "mc_se": float(res.mc_se),
+            "z_score": float(res.z_score),
+            "passed": bool(res.passed),
+        }
+    except Exception as exc:
+        return {"passed": False, "error": str(exc)}
+
+
 def _summarize_task_scores(
     scores: Sequence[TaskScore],
     *,
@@ -232,6 +313,7 @@ def _summarize_task_scores(
     bvm: dict[str, Any] | None = None,
     ood_audc: float | None = None,
     ood_det: dict[str, Any] | None = None,
+    density_norm: dict[str, Any] | None = None,
     failures: int = 0,
     total_tasks: int = 0,
     train_wall_s: float = 0.0,
@@ -258,6 +340,7 @@ def _summarize_task_scores(
         "cov90_marginal": _agg_mean([s.cov90_marginal for s in scores]),
         "cov90_joint_box": _agg_mean([s.cov90_joint_box for s in scores]),
         "mean_rmse": _agg_mean([s.mean_rmse for s in scores]),
+        "truth_rmse": _agg_mean([s.truth_rmse for s in scores]),
         "cov_frob_rel": _agg_mean([s.cov_frob_rel for s in scores]),
         "sliced_w1": _agg_mean([s.sliced_w1 for s in scores]),
         "bures_w2": _agg_mean([s.bures_w2 for s in scores]),
@@ -268,6 +351,7 @@ def _summarize_task_scores(
         "bvm_scaling": bvm,
         "ood_audc_energy": ood_audc,
         "ood_detection": ood_det,
+        "density_normalization": density_norm,
     }
 
 
@@ -289,35 +373,81 @@ def evaluate_track_a(
         mid = solver.method_id
         results[mid] = {}
         prepared: dict[str, float] = {}
+        prepare_errors: dict[str, str] = {}
         id_ood_scores: dict[str, list[float | None]] = {}
 
         for fam_id, tasks in track_a_tasks.items():
             if not tasks:
                 continue
             nom_fam = tasks[0].nominal_family_id or fam_id
-            if nom_fam not in prepared and solver.access_contract == "amortized_in_context":
+            if nom_fam not in prepared and nom_fam not in prepare_errors and solver.access_contract == "amortized_in_context":
                 if nom_fam not in train_cache:
                     train_cache[nom_fam] = generate_training_tasks(
                         nom_fam, preset.train_tasks, seed=seed + 100_000
                     )
-                t_info = solver.prepare(nom_fam, train_cache[nom_fam], seed=seed)
-                prepared[nom_fam] = float(t_info.get("train_wall_s", 0.0))
+                try:
+                    t_info = solver.prepare(nom_fam, train_cache[nom_fam], seed=seed)
+                    prepared[nom_fam] = float(t_info.get("train_wall_s", 0.0))
+                except Exception as exc:
+                    prepare_errors[nom_fam] = f"prepare_error: {exc}"
+
+            if nom_fam in prepare_errors:
+                summary = _summarize_task_scores([], failures=len(tasks), total_tasks=len(tasks))
+                summary["status"] = prepare_errors[nom_fam]
+                results[mid][fam_id] = summary
+                continue
 
             scores: list[TaskScore] = []
             draws_for_cal: list[np.ndarray] = []
             truths_for_cal: list[np.ndarray] = []
             y_ref_for_cal: list[np.ndarray] = []
+            density_norm: dict[str, Any] | None = None
             failures = 0
             fail_reason = ""
 
             for idx, task in enumerate(tasks):
                 task_rng = np.random.default_rng(seed * 997 + idx * 17)
+                solver_task = _task_view_for_solver(solver, task)
                 t0 = time.perf_counter()
                 try:
                     est = solver.infer_posterior(
-                        task, n_draws=preset.n_draws, rng=task_rng, loop_budget=loop_budget
+                        solver_task, n_draws=preset.n_draws, rng=task_rng, loop_budget=loop_budget
                     )
                     wall_ms = (time.perf_counter() - t0) * 1000.0
+                    if est.capability != solver.capability:
+                        raise ValueError(
+                            f"capability mismatch: estimate={est.capability!r} != solver={solver.capability!r}"
+                        )
+                    if est.draws.shape[1] != task.theta_dim:
+                        raise ValueError(
+                            f"draws dim {est.draws.shape[1]} != theta_dim {task.theta_dim}"
+                        )
+                    sc = score_posterior_task(
+                        task_id=task.task_id,
+                        family_id=fam_id,
+                        n_context=task.n_context,
+                        shift_level=task.shift_level,
+                        draws=est.draws,
+                        theta_true=task.theta_true,
+                        reference_draws=task.reference_draws,
+                        reference_mean=task.reference_mean,
+                        reference_cov=task.reference_cov,
+                        prior_draws=task.prior_draws,
+                        mode_centers=task.mode_centers,
+                        log_q_fn=est.log_q_fn,
+                        ood_score=est.ood_score,
+                        wall_ms=wall_ms,
+                        rng=np.random.default_rng(seed * 131 + idx),
+                        compute_c2st=preset.compute_c2st and (idx < preset.c2st_max_tasks),
+                    )
+                    if (
+                        density_norm is None
+                        and est.capability == "normalized_posterior"
+                        and est.log_q_fn is not None
+                    ):
+                        density_norm = _spot_check_density_norm(
+                            est.draws, est.log_q_fn, np.random.default_rng(seed * 257 + idx)
+                        )
                 except NotImplementedError as exc:
                     failures += 1
                     fail_reason = f"unsupported: {exc}"
@@ -326,26 +456,9 @@ def evaluate_track_a(
                     failures += 1
                     fail_reason = f"error: {exc}"
                     continue
-                sc = score_posterior_task(
-                    task_id=task.task_id,
-                    family_id=fam_id,
-                    n_context=task.n_context,
-                    shift_level=task.shift_level,
-                    draws=est.draws,
-                    theta_true=task.theta_true,
-                    reference_draws=task.reference_draws,
-                    reference_mean=task.reference_mean,
-                    reference_cov=task.reference_cov,
-                    prior_draws=task.prior_draws,
-                    mode_centers=task.mode_centers,
-                    log_q_fn=est.log_q_fn,
-                    ood_score=est.ood_score,
-                    wall_ms=wall_ms,
-                    rng=np.random.default_rng(seed * 131 + idx),
-                    compute_c2st=preset.compute_c2st and (idx < preset.c2st_max_tasks),
-                )
                 scores.append(sc)
-                if task.theta_true is not None:
+                # Only pool nominal shift_level == 0.0 tasks into SBC/TARP calibration
+                if task.theta_true is not None and (not fam_id.startswith("r3_") or task.shift_level == 0.0):
                     draws_for_cal.append(est.draws)
                     truths_for_cal.append(task.theta_true)
                     if task.reference_mean is not None:
@@ -367,10 +480,13 @@ def evaluate_track_a(
                 for s in scores:
                     by_n.setdefault(s.n_context, []).append(s)
                 ns = sorted(by_n)
-                rmses = [_agg_mean([x.mean_rmse for x in by_n[n]]) or float("nan") for n in ns]
+                truth_rmses = [_agg_mean([x.truth_rmse for x in by_n[n]]) or float("nan") for n in ns]
+                ref_rmses = [_agg_mean([x.mean_rmse for x in by_n[n]]) or float("nan") for n in ns]
                 stds = [_agg_mean([x.post_mean_std for x in by_n[n]]) or float("nan") for n in ns]
                 ms = [float(np.median([x.wall_ms for x in by_n[n]])) for n in ns]
-                bvm = compute_bvm_scaling_summary(ns, rmses, stds, ms)
+                bvm = compute_bvm_scaling_summary(ns, truth_rmses, stds, ms)
+                bvm_ref = compute_bvm_scaling_summary(ns, ref_rmses, stds, ms)
+                bvm["bvm_ref_rmse_slope"] = bvm_ref.get("bvm_rmse_slope")
 
             ood_audc = None
             ood_det = None
@@ -395,6 +511,7 @@ def evaluate_track_a(
                 bvm=bvm,
                 ood_audc=ood_audc,
                 ood_det=ood_det,
+                density_norm=density_norm,
                 failures=failures,
                 total_tasks=len(tasks),
                 train_wall_s=prepared.get(nom_fam, 0.0),
@@ -413,7 +530,7 @@ def evaluate_track_b(
     seed: int = 2027,
     loop_budget: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Run all Track-B (`PFN-Raw`) solvers over strictly raw tabular tasks."""
+    """Run all Track-B (`PFN-Raw`) solvers over strictly stripped raw tabular tasks."""
     results: dict[str, dict[str, Any]] = {}
     for solver in solvers:
         if not solver.supports_raw_ppd:
@@ -426,12 +543,37 @@ def evaluate_track_b(
             fail_reason = ""
             for idx, task in enumerate(tasks):
                 task_rng = np.random.default_rng(seed * 991 + idx * 23)
+                solver_task = task.stripped_for_solver()
                 t0 = time.perf_counter()
                 try:
                     est = solver.infer_predictive(
-                        task, n_draws=preset.n_draws, rng=task_rng, loop_budget=loop_budget
+                        solver_task, n_draws=preset.n_draws, rng=task_rng, loop_budget=loop_budget
                     )
                     wall_ms = (time.perf_counter() - t0) * 1000.0
+                    if est.capability != solver.capability:
+                        raise ValueError(
+                            f"capability mismatch: estimate={est.capability!r} != solver={solver.capability!r}"
+                        )
+                    if est.draws.shape[1] != task.n_queries:
+                        raise ValueError(
+                            f"draws dim {est.draws.shape[1]} != n_queries {task.n_queries}"
+                        )
+                    assert task.y_query_true is not None
+                    sc = score_predictive_task(
+                        task_id=task.task_id,
+                        family_id=fam_id,
+                        n_context=task.n_context,
+                        shift_level=task.shift_level,
+                        draws=est.draws,
+                        y_query_true=task.y_query_true,
+                        reference_pred_draws=task.reference_pred_draws,
+                        prior_pred_draws=task.prior_pred_draws,
+                        joint_log_prob_fn=est.joint_log_prob_fn,
+                        marginal_log_prob_fn=est.marginal_log_prob_fn,
+                        ood_score=est.ood_score,
+                        wall_ms=wall_ms,
+                        rng=np.random.default_rng(seed * 137 + idx),
+                    )
                 except NotImplementedError as exc:
                     failures += 1
                     fail_reason = f"unsupported: {exc}"
@@ -440,21 +582,6 @@ def evaluate_track_b(
                     failures += 1
                     fail_reason = f"error: {exc}"
                     continue
-                sc = score_predictive_task(
-                    task_id=task.task_id,
-                    family_id=fam_id,
-                    n_context=task.n_context,
-                    shift_level=task.shift_level,
-                    draws=est.draws,
-                    y_query_true=task.y_query_true,
-                    reference_pred_draws=task.reference_pred_draws,
-                    prior_pred_draws=task.prior_pred_draws,
-                    joint_log_prob_fn=est.joint_log_prob_fn,
-                    marginal_log_prob_fn=est.marginal_log_prob_fn,
-                    ood_score=est.ood_score,
-                    wall_ms=wall_ms,
-                    rng=np.random.default_rng(seed * 137 + idx),
-                )
                 scores.append(sc)
 
             ood_audc = None
@@ -512,52 +639,73 @@ def evaluate_loop_scaling(
         sw1_vals: list[float | None] = []
         ms_vals: list[float] = []
         last_resids: list[float] = []
+        n_fail = 0
         for idx, task in enumerate(tasks):
             rng = np.random.default_rng(seed * 997 + idx * 17)
             t0 = time.perf_counter()
-            if is_track_a:
-                assert isinstance(task, PosteriorTask)
-                est = solver.infer_posterior(task, n_draws=n_draws, rng=rng, loop_budget=k)
-                wall_ms = (time.perf_counter() - t0) * 1000.0
-                sc = score_posterior_task(
-                    task_id=task.task_id,
-                    family_id=task.family_id,
-                    n_context=task.n_context,
-                    shift_level=task.shift_level,
-                    draws=est.draws,
-                    theta_true=task.theta_true,
-                    reference_draws=task.reference_draws,
-                    reference_mean=task.reference_mean,
-                    reference_cov=task.reference_cov,
-                    prior_draws=task.prior_draws,
-                    mode_centers=task.mode_centers,
-                    log_q_fn=est.log_q_fn,
-                    ood_score=est.ood_score,
-                    wall_ms=wall_ms,
-                    rng=np.random.default_rng(seed * 131 + idx),
-                    compute_c2st=False,
-                )
-                sw1_vals.append(sc.sliced_w1)
-            else:
-                assert isinstance(task, PredictiveTask)
-                est = solver.infer_predictive(task, n_draws=n_draws, rng=rng, loop_budget=k)
-                wall_ms = (time.perf_counter() - t0) * 1000.0
-                sc = score_predictive_task(
-                    task_id=task.task_id,
-                    family_id=task.family_id,
-                    n_context=task.n_context,
-                    shift_level=task.shift_level,
-                    draws=est.draws,
-                    y_query_true=task.y_query_true,
-                    reference_pred_draws=task.reference_pred_draws,
-                    prior_pred_draws=task.prior_pred_draws,
-                    joint_log_prob_fn=est.joint_log_prob_fn,
-                    marginal_log_prob_fn=est.marginal_log_prob_fn,
-                    ood_score=est.ood_score,
-                    wall_ms=wall_ms,
-                    rng=np.random.default_rng(seed * 137 + idx),
-                )
-                sw1_vals.append(None)
+            try:
+                if is_track_a:
+                    assert isinstance(task, PosteriorTask)
+                    est = solver.infer_posterior(
+                        _task_view_for_solver(solver, task),
+                        n_draws=n_draws,
+                        rng=rng,
+                        loop_budget=k,
+                    )
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    if est.capability != solver.capability:
+                        raise ValueError(f"capability mismatch: {est.capability!r} != {solver.capability!r}")
+                    if est.draws.shape[1] != task.theta_dim:
+                        raise ValueError(f"draws dim {est.draws.shape[1]} != theta_dim {task.theta_dim}")
+                    sc = score_posterior_task(
+                        task_id=task.task_id,
+                        family_id=task.family_id,
+                        n_context=task.n_context,
+                        shift_level=task.shift_level,
+                        draws=est.draws,
+                        theta_true=task.theta_true,
+                        reference_draws=task.reference_draws,
+                        reference_mean=task.reference_mean,
+                        reference_cov=task.reference_cov,
+                        prior_draws=task.prior_draws,
+                        mode_centers=task.mode_centers,
+                        log_q_fn=est.log_q_fn,
+                        ood_score=est.ood_score,
+                        wall_ms=wall_ms,
+                        rng=np.random.default_rng(seed * 131 + idx),
+                        compute_c2st=False,
+                    )
+                    sw1_vals.append(sc.sliced_w1)
+                else:
+                    assert isinstance(task, PredictiveTask)
+                    est = solver.infer_predictive(
+                        task.stripped_for_solver(), n_draws=n_draws, rng=rng, loop_budget=k
+                    )
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    if est.capability != solver.capability:
+                        raise ValueError(f"capability mismatch: {est.capability!r} != {solver.capability!r}")
+                    if est.draws.shape[1] != task.n_queries:
+                        raise ValueError(f"draws dim {est.draws.shape[1]} != n_queries {task.n_queries}")
+                    assert task.y_query_true is not None
+                    sc = score_predictive_task(
+                        task_id=task.task_id,
+                        family_id=task.family_id,
+                        n_context=task.n_context,
+                        shift_level=task.shift_level,
+                        draws=est.draws,
+                        y_query_true=task.y_query_true,
+                        reference_pred_draws=task.reference_pred_draws,
+                        prior_pred_draws=task.prior_pred_draws,
+                        joint_log_prob_fn=est.joint_log_prob_fn,
+                        marginal_log_prob_fn=est.marginal_log_prob_fn,
+                        ood_score=est.ood_score,
+                        wall_ms=wall_ms,
+                        rng=np.random.default_rng(seed * 137 + idx),
+                    )
+                    sw1_vals.append(None)
+            except Exception:
+                n_fail += 1
+                continue
             es_vals.append(sc.energy_score)
             ms_vals.append(wall_ms)
             if est.loop_residuals:
@@ -566,18 +714,27 @@ def evaluate_loop_scaling(
         per_k.append(
             {
                 "k": k,
-                "energy_score": float(np.mean(es_vals)),
+                "n_ok": len(es_vals),
+                "n_fail": n_fail,
+                "energy_score": float(np.mean(es_vals)) if es_vals else None,
                 "sliced_w1": _agg_mean(sw1_vals),
-                "warm_ms_median": float(np.median(ms_vals[1:] if len(ms_vals) > 1 else ms_vals)),
+                "warm_ms_median": float(np.median(ms_vals[1:] if len(ms_vals) > 1 else ms_vals)) if ms_vals else None,
                 "last_loop_residual": float(np.mean(last_resids)) if last_resids else None,
             }
         )
 
-    es_seq = [row["energy_score"] for row in per_k]
-    best_es = min(es_seq)
-    k_mid_idx = max((i for i, row in enumerate(per_k) if row["k"] <= 8), default=len(per_k) - 1)
-    improves = len(es_seq) >= 2 and es_seq[k_mid_idx] < es_seq[0] - 1e-4
-    stable = es_seq[-1] <= best_es * 1.02 + 1e-4
+    valid_rows = [row for row in per_k if row["energy_score"] is not None]
+    es_seq = [float(row["energy_score"]) for row in valid_rows]
+    if len(valid_rows) >= 2:
+        best_es = min(es_seq)
+        k_mid_idx = max((i for i, row in enumerate(valid_rows) if row["k"] <= 8), default=len(valid_rows) - 1)
+        if k_mid_idx == 0:
+            k_mid_idx = len(valid_rows) - 1
+        improves = es_seq[k_mid_idx] < es_seq[0] - 1e-4
+        stable = es_seq[-1] <= best_es * 1.02 + 1e-4
+    else:
+        improves = False
+        stable = False
     r0 = per_k[0]["last_loop_residual"]
     r_last = per_k[-1]["last_loop_residual"]
     resid_ratio = (r_last / max(r0, 1e-12)) if (r0 is not None and r_last is not None) else None
@@ -612,14 +769,15 @@ def run_suite(
     preset: SuitePreset = built["preset"]
     res_a = evaluate_track_a(solvers, built["track_a"], preset, seed=seed)
     res_b = evaluate_track_b(solvers, built["track_b"], preset, seed=seed)
-    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_rss_mb = (rss_raw / (1024.0 * 1024.0)) if sys.platform == "darwin" else (rss_raw / 1024.0)
     payload = sanitize_json(
         {
             "schema_version": SUITE_SCHEMA_VERSION,
             "preset": preset_name,
             "seed": seed,
             "hardware_profile": f"cpu-{infer_effective_cpu_cores()}",
-            "peak_rss_mb": rss_kb / 1024.0,
+            "peak_rss_mb": peak_rss_mb,
             "peak_vram_mb": 0.0,
             "elapsed_seconds": time.perf_counter() - t0,
             "solvers": [

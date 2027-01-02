@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -80,6 +81,14 @@ class CascadeSampleResult:
     ok: bool
 
 
+def _binary_signature(binary: Path) -> str:
+    try:
+        st = binary.stat()
+        return f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return "missing"
+
+
 def _cache_key(
     num_source: str,
     data: Mapping[str, Any],
@@ -88,6 +97,7 @@ def _cache_key(
     warmup: int,
     draws: int,
     seed: int,
+    binary_sig: str,
 ) -> str:
     payload = json.dumps(
         {
@@ -98,6 +108,7 @@ def _cache_key(
             "warmup": int(warmup),
             "draws": int(draws),
             "seed": int(seed),
+            "binary_sig": binary_sig,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -105,48 +116,21 @@ def _cache_key(
     return hashlib.sha256(payload).hexdigest()
 
 
-def sample_numenomics_cascade(
+def _run_cascade_once(
+    binary: Path,
     num_source: str,
     data: Mapping[str, Any],
     param_order: Sequence[str],
     *,
-    chains: int = 4,
-    warmup: int = 500,
-    draws: int = 500,
-    seed: int = 42,
-    timeout: float = 60.0,
-    cache_dir: Path | str | None = None,
-    strict_convergence: bool = False,
-    max_rhat_limit: float = 1.05,
-    min_ess_limit: float = 100.0,
+    chains: int,
+    warmup: int,
+    draws: int,
+    seed: int,
+    timeout: float,
+    max_rhat_limit: float,
+    min_ess_limit: float,
+    max_divergences_frac: float,
 ) -> CascadeSampleResult:
-    """Run compiled Numenomics Cascade MCMC on a `.num` model and return ordered `(S, d)` draws."""
-    cache_path: Path | None = None
-    if cache_dir is not None:
-        cdir = Path(cache_dir)
-        cdir.mkdir(parents=True, exist_ok=True)
-        key = _cache_key(num_source, data, param_order, chains, warmup, draws, seed)
-        cache_path = cdir / f"cascade_{key[:24]}.npz"
-        if cache_path.is_file():
-            loaded = np.load(cache_path, allow_pickle=False)
-            meta = json.loads(str(loaded["meta_json"]))
-            return CascadeSampleResult(
-                draws=np.array(loaded["draws"], dtype=np.float64),
-                param_names=tuple(param_order),
-                wall_seconds=float(meta["wall_seconds"]),
-                sample_ms=float(meta["sample_ms"]),
-                divergences=int(meta["divergences"]),
-                max_rhat=float(meta["max_rhat"]),
-                min_ess_bulk=float(meta["min_ess_bulk"]),
-                ok=bool(meta["ok"]),
-            )
-
-    binary = resolve_numenomics_bin()
-    if not binary.is_file():
-        raise FileNotFoundError(
-            f"compiled numenomics binary not found at {binary}; set NUMENOMICS_BIN"
-        )
-
     with tempfile.TemporaryDirectory(prefix="pfn_cascade_") as td:
         tdir = Path(td)
         model_path = tdir / "model.num"
@@ -156,30 +140,33 @@ def sample_numenomics_cascade(
         data_path.write_text(json.dumps(data, allow_nan=False), encoding="utf-8")
 
         t0 = time.perf_counter()
-        proc = subprocess.run(
-            [
-                str(binary),
-                "sample",
-                str(model_path),
-                "--data",
-                str(data_path),
-                "--chains",
-                str(chains),
-                "--warmup",
-                str(warmup),
-                "--draws",
-                str(draws),
-                "--seed",
-                str(seed),
-                "--save-fit",
-                str(fit_path),
-                "--json",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    str(binary),
+                    "sample",
+                    str(model_path),
+                    "--data",
+                    str(data_path),
+                    "--chains",
+                    str(chains),
+                    "--warmup",
+                    str(warmup),
+                    "--draws",
+                    str(draws),
+                    "--seed",
+                    str(seed),
+                    "--save-fit",
+                    str(fit_path),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"numenomics sample timed out after {timeout:.1f}s") from exc
         wall = time.perf_counter() - t0
         if proc.returncode != 0:
             raise RuntimeError(
@@ -201,34 +188,22 @@ def sample_numenomics_cascade(
     summary_map = {s["name"]: s for s in fit_obj.get("summaries", [])}
     rhats = [float(summary_map[p]["rhat"]) for p in param_order if p in summary_map]
     esses = [float(summary_map[p]["ess_bulk"]) for p in param_order if p in summary_map]
+    summaries_complete = len(rhats) == len(param_order) and len(esses) == len(param_order)
     max_rhat = max(rhats) if rhats else float("nan")
     min_ess = min(esses) if esses else float("nan")
     divergences = int(fit_obj.get("divergences", stdout_obj.get("divergences", 0)))
     sample_ms = float(stdout_obj.get("sample_ms", wall * 1000.0))
+    total_draws = max(1, int(ordered.shape[0]))
+    max_div = max(2, int(round(max_divergences_frac * total_draws)))
     ok = (
-        np.isfinite(ordered).all()
-        and (not rhats or max_rhat <= max_rhat_limit)
-        and (not esses or min_ess >= min_ess_limit)
+        bool(np.isfinite(ordered).all())
+        and summaries_complete
+        and math.isfinite(max_rhat)
+        and math.isfinite(min_ess)
+        and max_rhat <= max_rhat_limit
+        and min_ess >= min_ess_limit
+        and divergences <= max_div
     )
-    if strict_convergence and not ok:
-        raise RuntimeError(
-            f"Cascade reference failed convergence gate: max_rhat={max_rhat:.4f}, "
-            f"min_ess={min_ess:.1f}, divergences={divergences}"
-        )
-
-    if cache_path is not None:
-        meta = {
-            "wall_seconds": wall,
-            "sample_ms": sample_ms,
-            "divergences": divergences,
-            "max_rhat": max_rhat,
-            "min_ess_bulk": min_ess,
-            "ok": ok,
-        }
-        tmp = cache_path.with_name(cache_path.name + ".tmp.npz")
-        np.savez_compressed(tmp, draws=ordered, meta_json=json.dumps(meta))
-        tmp.replace(cache_path)
-
     return CascadeSampleResult(
         draws=ordered,
         param_names=tuple(param_order),
@@ -239,6 +214,110 @@ def sample_numenomics_cascade(
         min_ess_bulk=min_ess,
         ok=ok,
     )
+
+
+def sample_numenomics_cascade(
+    num_source: str,
+    data: Mapping[str, Any],
+    param_order: Sequence[str],
+    *,
+    chains: int = 4,
+    warmup: int = 500,
+    draws: int = 500,
+    seed: int = 42,
+    timeout: float = 60.0,
+    cache_dir: Path | str | None = None,
+    strict_convergence: bool = False,
+    max_rhat_limit: float = 1.05,
+    min_ess_limit: float = 100.0,
+    max_divergences_frac: float = 0.02,
+    retry_on_nonconvergence: bool = True,
+) -> CascadeSampleResult:
+    """Run compiled Numenomics Cascade MCMC on a `.num` model and return ordered `(S, d)` draws."""
+    binary = resolve_numenomics_bin()
+    bin_sig = _binary_signature(binary)
+    cache_path: Path | None = None
+    if cache_dir is not None:
+        cdir = Path(cache_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        key = _cache_key(num_source, data, param_order, chains, warmup, draws, seed, bin_sig)
+        cache_path = cdir / f"cascade_{key[:24]}.npz"
+        if cache_path.is_file():
+            loaded = np.load(cache_path, allow_pickle=False)
+            meta = json.loads(str(loaded["meta_json"]))
+            cached_res = CascadeSampleResult(
+                draws=np.array(loaded["draws"], dtype=np.float64),
+                param_names=tuple(param_order),
+                wall_seconds=float(meta["wall_seconds"]),
+                sample_ms=float(meta["sample_ms"]),
+                divergences=int(meta["divergences"]),
+                max_rhat=float(meta["max_rhat"]),
+                min_ess_bulk=float(meta["min_ess_bulk"]),
+                ok=bool(meta["ok"]),
+            )
+            if not strict_convergence or cached_res.ok:
+                return cached_res
+
+    if not binary.is_file():
+        raise FileNotFoundError(
+            f"compiled numenomics binary not found at {binary}; set NUMENOMICS_BIN"
+        )
+
+    res = _run_cascade_once(
+        binary,
+        num_source,
+        data,
+        param_order,
+        chains=chains,
+        warmup=warmup,
+        draws=draws,
+        seed=seed,
+        timeout=timeout,
+        max_rhat_limit=max_rhat_limit,
+        min_ess_limit=min_ess_limit,
+        max_divergences_frac=max_divergences_frac,
+    )
+    if not res.ok and retry_on_nonconvergence:
+        res_retry = _run_cascade_once(
+            binary,
+            num_source,
+            data,
+            param_order,
+            chains=chains,
+            warmup=warmup * 2,
+            draws=draws * 2,
+            seed=seed + 17,
+            timeout=timeout * 1.5,
+            max_rhat_limit=max_rhat_limit,
+            min_ess_limit=min_ess_limit,
+            max_divergences_frac=max_divergences_frac,
+        )
+        if res_retry.ok or (
+            math.isfinite(res_retry.max_rhat)
+            and (not math.isfinite(res.max_rhat) or res_retry.max_rhat < res.max_rhat)
+        ):
+            res = res_retry
+
+    if strict_convergence and not res.ok:
+        raise RuntimeError(
+            f"Cascade reference failed convergence gate: max_rhat={res.max_rhat:.4f}, "
+            f"min_ess={res.min_ess_bulk:.1f}, divergences={res.divergences}"
+        )
+
+    if cache_path is not None:
+        meta = {
+            "wall_seconds": res.wall_seconds,
+            "sample_ms": res.sample_ms,
+            "divergences": res.divergences,
+            "max_rhat": res.max_rhat,
+            "min_ess_bulk": res.min_ess_bulk,
+            "ok": res.ok,
+        }
+        tmp = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.{time.time_ns()}.tmp.npz")
+        np.savez_compressed(tmp, draws=res.draws, meta_json=json.dumps(meta))
+        tmp.replace(cache_path)
+
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -325,27 +404,6 @@ NUM_MISSING_MAR_REGRESSION = """model missing_mar_regr[N, D](
         v_i = C_chol[i] @ beta
         sd_i = sqrt(sigma_obs * sigma_obs + dot(v_i, v_i))
         observe y[i] ~ normal(mu_i, sd_i)
-    }
-}
-"""
-
-NUM_LOTKA_VOLTERRA = """model lotka_volterra_ode[T, seq S = 2, seq P = 4](
-    ts: real[T],
-    y0: positive[S],
-    y: real[T, S],
-    prior_mu: real[P],
-    prior_sd: positive[P],
-    sigma_obs: positive
-) {
-    plate j in P {
-        log_theta[j] ~ normal(prior_mu[j], prior_sd[j])
-    }
-    theta = exp(log_theta)
-    sol = ode_rk45_lotka_volterra(y0, 0.0, ts, theta)
-    plate k in T {
-        plate s in S {
-            observe y[k, s] ~ normal(sol[k, s], sigma_obs)
-        }
     }
 }
 """
